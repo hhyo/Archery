@@ -95,6 +95,7 @@ class MysqlForkType(Enum):
 class MysqlEngine(EngineBase):
     name = "MySQL"
     info = "MySQL engine"
+    support_data_masking = True
     test_query = "SELECT 1"
     _server_version = None
     _server_fork_type = None
