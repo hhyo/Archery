@@ -862,6 +862,129 @@
             }
         }
 
+        // null/undefined 与 bootstrap-table 的 undefinedText 保持一致，统一显示为 (null)
+        function query_result_cell_text(value) {
+            if (value === null || typeof value === 'undefined') {
+                return '(null)';
+            }
+            if (value instanceof Array || value instanceof Object) {
+                return JSON.stringify(value);
+            }
+            return String(value);
+        }
+
+        function query_result_data(query_result_id) {
+            var table = $("#" + query_result_id);
+            return {
+                columns: table.bootstrapTable('getVisibleColumns'),
+                rows: table.bootstrapTable('getData')
+            };
+        }
+
+        function query_result_active_sql_cache() {
+            var tabs = document.querySelectorAll('#nav-tabs li');
+            for (var i = 0; i < tabs.length; i++) {
+                if (tabs[i].getAttribute('class') === 'active' && tabs[i].children[1]) {
+                    return tabs[i].children[1].getAttribute('sql_cache');
+                }
+            }
+            return '';
+        }
+
+        function query_result_copy(content) {
+            // 内网 HTTP 部署中 clipboard API 不可用时，回退到 execCommand 复制纯文本。
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                return navigator.clipboard.writeText(content).catch(function () {
+                    return query_result_copy_by_exec_command(content);
+                });
+            }
+            return query_result_copy_by_exec_command(content);
+        }
+
+        function query_result_copy_by_exec_command(content) {
+            var textarea = document.createElement('textarea');
+            var active_element = document.activeElement;
+            textarea.value = content;
+            textarea.setAttribute('readonly', '');
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            var copied = document.execCommand('copy');
+            document.body.removeChild(textarea);
+            if (active_element && active_element.isConnected) {
+                active_element.focus();
+            }
+            return Promise.resolve(copied);
+        }
+
+        function query_result_copy_markdown(query_result_id, button) {
+            try {
+                var result = query_result_data(query_result_id);
+                var markdown_rows = [];
+                var titles = [];
+                $.each(result.columns, function (index, column) {
+                    titles.push(query_result_cell_text(column.title).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' '));
+                });
+                markdown_rows.push('| ' + titles.join(' | ') + ' |');
+                markdown_rows.push('| ' + $.map(titles, function () { return '---'; }).join(' | ') + ' |');
+                $.each(result.rows, function (row_index, row) {
+                    var values = [];
+                    $.each(result.columns, function (column_index, column) {
+                        values.push(query_result_cell_text(row[column.field]).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' '));
+                    });
+                    markdown_rows.push('| ' + values.join(' | ') + ' |');
+                });
+                query_result_copy(markdown_rows.join('\n')).then(function (copied) {
+                    button.prop('disabled', false).text(copied === false ? '复制失败' : '已复制');
+                    if (copied !== false) {
+                        $.ajax({
+                            type: 'post',
+                            url: '/audit/input/',
+                            dataType: 'json',
+                            data: {
+                                action: '复制Markdown',
+                                extra_info: $('#instance_name').val() + '/' + $('#db_name').val() + '|' + query_result_active_sql_cache() + '|' + result.rows.length
+                            }
+                        });
+                    }
+                    setTimeout(function () {
+                        button.text('复制为Markdown');
+                    }, 1500);
+                }).catch(function () {
+                    button.prop('disabled', false).text('复制失败');
+                    setTimeout(function () {
+                        button.text('复制为Markdown');
+                    }, 1500);
+                });
+            } catch (e) {
+                button.prop('disabled', false).text('复制失败');
+                setTimeout(function () {
+                    button.text('复制为Markdown');
+                }, 1500);
+            }
+        }
+
+        function query_result_build_buttons(showExport, query_result_id) {
+            if (!showExport) {
+                return {};
+            }
+            return {
+                copyMarkdown: {
+                    html: '<button class="btn btn-default" type="button" name="copyMarkdown" title="复制查询结果为Markdown表格">复制为Markdown</button>',
+                    event: function () {
+                        var button = $(this.$toolbar).find('button[name="copyMarkdown"]');
+                        button.prop('disabled', true).text('复制中…');
+                        try {
+                            query_result_copy_markdown(query_result_id, button);
+                        } catch (e) {
+                            button.prop('disabled', false).text('复制失败');
+                        }
+                    }
+                }
+            };
+        }
+
         //添加执行结果页面
         function tab_add(tab_title) {
             var tab_number = sessionStorage.getItem('tab_num');
@@ -1100,7 +1223,8 @@
                 if (result['full_sql'].match(/^show\s+create\s+table\s+(.*)/)) {
                     need_describe_display = true
                     if (data.is_describe===undefined || !data.is_describe) {
-                        tb_name = result['full_sql'].match(/^show\s+create\s+table\s+(.*);/)[1];
+                        let m = result['full_sql'].match(/^show\s+create\s+table\s+([^;\s]+)/);
+                        tb_name = m ? m[1] : '';
                     }
                 }
                 if (data.is_describe || need_describe_display) {
@@ -1129,6 +1253,7 @@
                 $("#execute_result_tab"+n).append("<p style=\"display:none\">"+query_str+"</p>");
 
                 //显示查询结果
+                var can_download_flag = {{can_download}}===1;
                 if (result['column_list']) {
                     //异步获取要动态生成的列
                     let columns = [];
@@ -1186,6 +1311,7 @@
                                     },
                                 }
                                 ],
+                                buttons: query_result_build_buttons(can_download_flag, "query_result" + n),
                                 locale: 'zh-CN'
                             }
                         );
@@ -1196,7 +1322,7 @@
                         if (optgroup === 'Mongo' || optgroup === 'Redis') {
                             isdetail = true
                         }
-                        var showExport = {{can_download}}===1
+                        var showExport = can_download_flag;
                         var query_result_id=(`query_result${n}`);
                         $(`#${query_result_id}`).bootstrapTable('destroy').bootstrapTable({
                             escape: true,
@@ -1205,6 +1331,7 @@
                             showExport: showExport,
                             exportDataType: "all",
                             exportTypes: ['json', 'sql', 'csv', 'txt', 'xml', 'xlsx'],
+                            buttons: query_result_build_buttons(showExport, query_result_id),
                             exportOptions: {
                                 //ignoreColumn: [0],  //忽略某些列的索引数组
                                 fileName: function () {
@@ -1710,7 +1837,7 @@
                 else if (sql === 'show create table') {
                     sqlContent = "desc " + $("#table_name").val() + ";"
                 }
-            } else if (optgroup === "MySQL" || optgroup === "PgSQL" ) {
+            } else if (optgroup === "MySQL" || optgroup === "PgSQL" || optgroup === "GaussDB") {
                 //查看执行计划
                 if (sql === 'explain') {
                     sqlContent = 'explain ' + sqlContent
@@ -1909,6 +2036,7 @@
                 showExplain: false
             }),
             "PgSQL": createDisplayConfig({showSchemaName: true}),
+            "GaussDB": createDisplayConfig({showSchemaName: true}),
             "Mongo": createDisplayConfig({showFormat: false, showMongoHint: true}),
             "Phoenix": createDisplayConfig({showExplain: false}),
             "Cassandra": createDisplayConfig({showExplain: false}),
@@ -1977,6 +2105,10 @@
         });
 
         function get_instance(async) {
+            var instance_name = $("#instance_name").val();
+            if (!instance_name) {
+                return;
+            }
             optgroup_control(true);
             $("#db_name").empty();
             $('#db_name').selectpicker('render');
@@ -2033,16 +2165,20 @@
         $("#db_name").change(function () {
             // 清空表名列表
             tb_name_list = [];
+            var db_name = $("#db_name").val();
+            if (!db_name) {
+                return;
+            }
             $("#table_name").empty();
             $('#table_name').selectpicker('render');
             $('#table_name').selectpicker('refresh');
             $("#schema_name").empty();
             $('#schema_name').selectpicker('render');
             $('#schema_name').selectpicker('refresh');
-            // PgSQL需要选择模式再获取表
+            // PgSQL/GaussDB需要选择模式再获取表
             var optgroup = $('#instance_name :selected').parent().attr('label');
             var resource_type = "table";
-            if (optgroup === "PgSQL") {
+            if (optgroup === "PgSQL" || optgroup === "GaussDB") {
                 //获取schema
                 resource_type = "schema"
             }
@@ -2056,7 +2192,7 @@
                     resource_type: resource_type
                 },
                 complete: function () {
-                    if (optgroup === "PgSQL") {
+                    if (optgroup === "PgSQL" || optgroup === "GaussDB") {
                         //获取schema
                         $("#div-schema_name").show();
                         $("#schema_name").selectpicker('val', db_name);
@@ -2155,6 +2291,37 @@
             if (current_tb_name && tb_name_list.indexOf(current_tb_name) === -1) {
                 tb_name_list.push(current_tb_name);
             }
+
+            // 关系型数据库选择表后，自动在编辑器第一行插入 SELECT 查询语句
+            var optgroup = $('#instance_name :selected').parent().attr('label');
+            var relationalDbs = ['MySQL', 'MsSQL', 'PgSQL', 'Oracle', 'ClickHouse', 'Doris'];
+            if (current_tb_name && relationalDbs.indexOf(optgroup) !== -1) {
+                var autoSelectSql = '';
+                if (optgroup === 'Oracle') {
+                    autoSelectSql = 'SELECT * FROM ' + current_tb_name + ' WHERE ROWNUM <= 100;';
+                } else if (optgroup === 'MsSQL') {
+                    autoSelectSql = 'SELECT TOP 100 * FROM ' + current_tb_name + ';';
+                } else {
+                    // MySQL, PgSQL, ClickHouse, Doris
+                    autoSelectSql = 'SELECT * FROM ' + current_tb_name + ' LIMIT 100;';
+                }
+                var currentContent = editor.getValue();
+                var lines = currentContent.split('\n');
+                // 判断第一行是否为之前自动生成的 SELECT 语句，如果是则替换，否则插入
+                var autoSelectPattern = /^SELECT\s+(TOP\s+\d+\s+)?\*\s+FROM\s+\S+(\s+WHERE\s+ROWNUM\s*<=\s*\d+)?(\s+LIMIT\s+\d+)?;$/i;
+                if (lines.length > 0 && autoSelectPattern.test(lines[0].trim())) {
+                    lines[0] = autoSelectSql;
+                    editor.setValue(lines.join('\n'));
+                } else if (currentContent.trim()) {
+                    editor.setValue(autoSelectSql + '\n' + currentContent);
+                } else {
+                    editor.setValue(autoSelectSql + '\n');
+                }
+                // 将光标移动到第一行末尾
+                editor.moveCursorTo(0, autoSelectSql.length);
+                editor.clearSelection();
+            }
+
             $.ajax({
                 type: "post",
                 url: "/api/v1/sqlquery/describetable/",
