@@ -137,8 +137,9 @@ class RabbitmqEngine(EngineBase):
         return result
 
     def get_all_databases(self, **kwargs):
-        vhost = self._vhost()
-        return ResultSet(rows=[{"value": vhost, "text": vhost}])
+        # Plain names for queryapplylist.html (concatenates each row into
+        # <option value="…">); sqlquery.html already accepts strings too.
+        return ResultSet(rows=[self._vhost()])
 
     def get_all_tables(self, db_name, **kwargs):
         return ResultSet(rows=[])

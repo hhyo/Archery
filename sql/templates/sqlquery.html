@@ -1652,18 +1652,52 @@
             }
         }
 
+        // Shared DRF user throttle is 600/min. Cap status polls so concurrent
+        // MQ jobs leave headroom for cancel POSTs and other API calls (Codex).
+        var MQ_POLL_BUDGET_PER_MIN = 240;
+        var MQ_POLL_MIN_INTERVAL_MS = 1000;
+        var MQ_POLL_MAX_INTERVAL_MS = 10000;
+
+        function mqPollIntervalMs() {
+            var n = Math.max(1, Object.keys(mqJobs).length);
+            var ms = Math.ceil((60000 * n) / MQ_POLL_BUDGET_PER_MIN);
+            return Math.min(MQ_POLL_MAX_INTERVAL_MS, Math.max(MQ_POLL_MIN_INTERVAL_MS, ms));
+        }
+
+        function clearMqPollTimer(jobId) {
+            if (mqPollTimers[jobId]) {
+                clearTimeout(mqPollTimers[jobId]);
+                delete mqPollTimers[jobId];
+            }
+        }
+
         function cancelAllMqJobs() {
-            Object.keys(mqJobs).forEach(function (jobId) {
-                cancelMqJob(jobId, false);
+            // Stop polls before cancel POSTs so status GETs cannot exhaust the
+            // shared throttle and leave Stop returning HTTP 429.
+            var ids = Object.keys(mqJobs);
+            ids.forEach(function (jobId) {
+                clearMqPollTimer(jobId);
             });
+            ids.forEach(function (jobId) {
+                var meta = mqJobs[jobId];
+                cancelMqJob(jobId, false);
+                if (meta) {
+                    display_mq_job_result({
+                        status: 'cancelled',
+                        column_list: [],
+                        rows: [],
+                        warning: ''
+                    }, meta.tabN);
+                }
+            });
+            mqJobs = {};
+            mqPollTimers = {};
+            finishMqQuerySession();
         }
 
         function onPageLeaveCancelMqJobs() {
             Object.keys(mqJobs).forEach(function (jobId) {
-                if (mqPollTimers[jobId]) {
-                    clearInterval(mqPollTimers[jobId]);
-                    delete mqPollTimers[jobId];
-                }
+                clearMqPollTimer(jobId);
                 cancelMqJob(jobId, true);
             });
             mqJobs = {};
@@ -1674,6 +1708,14 @@
         window.addEventListener('beforeunload', onPageLeaveCancelMqJobs);
 
         function startMqPoll(jobId) {
+            function scheduleNext(delayMs) {
+                if (!mqJobs[jobId]) {
+                    return;
+                }
+                clearMqPollTimer(jobId);
+                mqPollTimers[jobId] = setTimeout(tick, delayMs);
+            }
+
             function tick() {
                 if (!mqJobs[jobId]) {
                     return;
@@ -1706,25 +1748,28 @@
                     }
                     meta.status = job.status;
                     if (job.status === 'done' || job.status === 'cancelled' || job.status === 'failed') {
-                        if (mqPollTimers[jobId]) {
-                            clearInterval(mqPollTimers[jobId]);
-                            delete mqPollTimers[jobId];
-                        }
+                        clearMqPollTimer(jobId);
                         delete mqJobs[jobId];
                         if (!hasActiveMqJobs()) {
                             finishMqQuerySession();
                         }
+                        return;
                     }
-                }).fail(function () {
-                    // 轮询短暂失败时继续，由用户停止或离开页取消
+                    scheduleNext(mqPollIntervalMs());
+                }).fail(function (xhr) {
+                    if (!mqJobs[jobId]) {
+                        return;
+                    }
+                    // Back off harder on 429 so cancel can still get through.
+                    var delay = mqPollIntervalMs();
+                    if (xhr && xhr.status === 429) {
+                        delay = Math.min(MQ_POLL_MAX_INTERVAL_MS, Math.max(delay * 2, 5000));
+                    }
+                    scheduleNext(delay);
                 });
             }
 
-            if (mqPollTimers[jobId]) {
-                clearInterval(mqPollTimers[jobId]);
-            }
-            mqPollTimers[jobId] = setInterval(tick, 500);
-            tick();
+            scheduleNext(0);
         }
 
         function createAndPollMqJob(line) {

@@ -21,6 +21,15 @@ class TestMqttEngine(TestCase):
             db_name="default",
         )
 
+    def test_get_all_databases_returns_plain_names(self):
+        engine = MqttEngine(instance=self.ins)
+        result = engine.get_all_databases()
+        self.assertEqual(result.rows, ["default"])
+        self.ins.db_name = "broker-a"
+        self.assertEqual(
+            MqttEngine(instance=self.ins).get_all_databases().rows, ["broker-a"]
+        )
+
     def test_query_check_allows_subscribe(self):
         engine = MqttEngine(instance=self.ins)
         result = engine.query_check(sql="sub -t archery/test -C 5")

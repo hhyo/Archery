@@ -41,6 +41,14 @@ class TestRabbitmqEngine(TestCase):
         self.assertIn("必须同时配置", result.error)
         mock_conn_cls.assert_not_called()
 
+    def test_get_all_databases_returns_plain_names(self):
+        engine = RabbitmqEngine(instance=self.ins)
+        self.assertEqual(engine.get_all_databases().rows, ["/"])
+        self.ins.db_name = "app"
+        self.assertEqual(
+            RabbitmqEngine(instance=self.ins).get_all_databases().rows, ["app"]
+        )
+
     def test_query_check_allows_get(self):
         engine = RabbitmqEngine(instance=self.ins)
         result = engine.query_check(sql="get queue=archery_test_queue count=1")

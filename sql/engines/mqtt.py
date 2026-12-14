@@ -174,8 +174,10 @@ class MqttEngine(EngineBase):
         return result
 
     def get_all_databases(self, **kwargs):
+        # Plain names for queryapplylist.html (concatenates each row into
+        # <option value="…">); sqlquery.html already accepts strings too.
         db_name = self.db_name or "default"
-        return ResultSet(rows=[{"value": db_name, "text": db_name}])
+        return ResultSet(rows=[db_name])
 
     def get_all_tables(self, db_name, **kwargs):
         return ResultSet(rows=[])
