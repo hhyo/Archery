@@ -345,6 +345,19 @@ def test_redact_unknown_engine_masks_both_short_forms():
     assert "a" not in out.split() and "b" not in out.split()
 
 
+def test_redact_strips_trailing_terminator_before_requote():
+    # Without stripping, shlex.quote would persist demo; / count=1; into
+    # QueryLog and break re_query (Codex).
+    mqtt_out = redact_mq_credentials("sub -t demo;", "mqtt")
+    assert mqtt_out == "sub -t demo"
+    rabbit_out = redact_mq_credentials("get queue=q count=1;", "rabbitmq")
+    assert rabbit_out == "get queue=q count=1"
+    with_secret = redact_mq_credentials("mqttx -P secret sub -t demo;", "mqtt")
+    assert "secret" not in with_secret
+    assert "demo;" not in with_secret
+    assert "demo" in with_secret
+
+
 # --- Codex review: bound message payloads before caching job snapshots ---
 
 

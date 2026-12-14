@@ -148,7 +148,11 @@ def redact_mq_credentials(line: str, engine: str | None = None) -> str:
     out of QueryLog / audit views (Codex review). ``-p``/``-P`` have opposite
     meanings per engine (mqtt: -P=password/-p=port; rabbitmq: -p=password/
     -P=port), so the engine selects which short flag is the password.
+
+    Strip a trailing ``;`` before tokenize/re-quote so history re_query does
+    not replay a corrupted last argument (``sub -t 'demo;'`` / ``count=1;``).
     """
+    line = _strip_statement_terminator(line)
     if engine == "mqtt":
         password_flags = {"-P", "--password"}
     elif engine == "rabbitmq":
