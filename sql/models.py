@@ -188,6 +188,7 @@ DB_TYPE_CHOICES = (
     ("tdengine", "TDengine"),
     ("mqtt", "MQTT"),
     ("rabbitmq", "RabbitMQ"),
+    ("iotdb", "IoTDB"),
 )
 
 
