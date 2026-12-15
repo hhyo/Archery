@@ -1,7 +1,6 @@
 # -*- coding: UTF-8 -*-
 """IoTDB 引擎单元测试（Table 模型只读查询）。"""
 
-from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 import pytest
@@ -10,9 +9,10 @@ from iotdb.utils.Field import Field
 from iotdb.utils.IoTDBConstants import TSDataType
 from iotdb.utils.RowRecord import RowRecord
 
-from sql.engines import engine_map
+from sql.engines import engine_map, get_workflow_engine_map
 from sql.engines.iotdb import IoTDBEngine
 from sql.engines.models import ResultSet
+from sql_api.renderers import SimpleJSONRenderer
 
 
 class FakeDataSet:
@@ -66,11 +66,17 @@ def test_engine_base_info(engine):
     assert engine.name == "IoTDB"
     assert engine.info == "Apache IoTDB engine (Table model, read-only)"
     assert engine.test_query == "SHOW DATABASES"
+    assert engine.read_only is True
 
 
 def test_engine_is_registered(engine):
     assert engine_map.get("iotdb") is IoTDBEngine
     assert engine.auto_backup is False
+
+
+def test_workflow_engine_map_excludes_read_only_engine():
+    assert "iotdb" in engine_map
+    assert "iotdb" not in get_workflow_engine_map()
 
 
 @patch("sql.engines.iotdb.TableSession")
@@ -210,6 +216,17 @@ def test_query_check_marks_select_star(engine):
             100,
             "select * from sensor offset 10 limit 100;",
         ),
+        (
+            "select * from sensor limit all offset 10",
+            100,
+            "select * from sensor limit 100 offset 10;",
+        ),
+        (
+            "select * from sensor offset 10 limit all",
+            100,
+            "select * from sensor offset 10 limit 100;",
+        ),
+        ("select * from sensor LIMIT ALL", 100, "select * from sensor LIMIT 100;"),
         ("show tables", 100, "show tables;"),
         ("select * from sensor", 0, "select * from sensor;"),
         ("select * from sensor -- note", 100, "select * from sensor LIMIT 100;"),
@@ -227,8 +244,8 @@ def test_query_maps_table_rows_and_time_values(engine):
                 [
                     Field(
                         TSDataType.TIMESTAMP,
-                        1700000000000,
-                        timezone="UTC",
+                        1700000000123,
+                        timezone="Asia/Shanghai",
                         precision="ms",
                     ),
                     Field(TSDataType.STRING, b"device-1"),
@@ -265,13 +282,13 @@ def test_query_maps_table_rows_and_time_values(engine):
     ]
     assert result.rows == [
         (
-            datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
+            "2023-11-15T06:13:20.123+08:00",
             "device-1",
             21.5,
             3,
             None,
             True,
-            "0x102",
+            "0x0102",
         )
     ]
     assert result.affected_rows == 1
@@ -283,7 +300,82 @@ def test_query_maps_table_rows_and_time_values(engine):
     assert engine.conn is None
 
 
-def test_query_respects_row_limit(engine):
+def test_query_timestamp_precision_survives_api_renderer(engine):
+    dataset = FakeDataSet(
+        ["time", "value"],
+        [
+            make_row(
+                [
+                    Field(
+                        TSDataType.TIMESTAMP,
+                        1700000000123,
+                        timezone="Asia/Shanghai",
+                        precision="ms",
+                    ),
+                    Field(TSDataType.INT32, 1),
+                ]
+            ),
+            make_row(
+                [
+                    Field(
+                        TSDataType.TIMESTAMP,
+                        1700000000124,
+                        timezone="Asia/Shanghai",
+                        precision="ms",
+                    ),
+                    Field(TSDataType.INT32, 2),
+                ]
+            ),
+        ],
+    )
+    session = Mock()
+    session.execute_query_statement.return_value = dataset
+    engine.conn = session
+    engine._connected_db_name = "demo"
+
+    result = engine.query(
+        db_name="demo",
+        sql="SELECT time, value FROM readings ORDER BY time",
+        limit_num=10,
+    )
+
+    payload = {
+        "status": 0,
+        "msg": "ok",
+        "data": {"column_list": result.column_list, "rows": result.rows},
+    }
+    rendered = SimpleJSONRenderer().render(payload, renderer_context={}).decode()
+
+    assert "2023-11-15T06:13:20.123+08:00" in rendered
+    assert "2023-11-15T06:13:20.124+08:00" in rendered
+
+
+def test_query_blob_preserves_all_bytes(engine):
+    dataset = FakeDataSet(
+        ["payload"],
+        [
+            make_row([Field(TSDataType.BLOB, b"\x00\x01")]),
+            make_row([Field(TSDataType.BLOB, b"\x01")]),
+            make_row([Field(TSDataType.BLOB, b"")]),
+            make_row([Field(TSDataType.BLOB)]),
+        ],
+    )
+    session = Mock()
+    session.execute_query_statement.return_value = dataset
+    engine.conn = session
+    engine._connected_db_name = "demo"
+
+    result = engine.query(
+        db_name="demo",
+        sql="SELECT payload FROM readings",
+        limit_num=10,
+        close_conn=False,
+    )
+
+    assert result.rows == [("0x0001",), ("0x01",), ("0x",), (None,)]
+
+
+def test_query_respects_row_limit_even_with_limit_all(engine):
     dataset = FakeDataSet(
         ["value"],
         [
@@ -299,13 +391,16 @@ def test_query_respects_row_limit(engine):
 
     result = engine.query(
         db_name="demo",
-        sql="SELECT value FROM sensor",
+        sql="SELECT value FROM sensor LIMIT ALL",
         limit_num=2,
         close_conn=False,
     )
 
     assert result.rows == [(1,), (2,)]
     assert result.affected_rows == 2
+    session.execute_query_statement.assert_called_once_with(
+        "SELECT value FROM sensor LIMIT ALL", timeout_in_ms=0
+    )
     session.close.assert_not_called()
 
 
@@ -357,6 +452,89 @@ def test_query_reports_driver_error_and_closes(engine):
     assert "boom" in result.error
     session.close.assert_called_once()
     assert engine.conn is None
+
+
+@patch("sql.engines.iotdb.simple_column_mask")
+def test_query_masking_uses_existing_column_mask(mock_simple_column_mask, engine):
+    resultset = ResultSet(
+        column_list=["tag_id"],
+        rows=[("13812345678",)],
+        full_sql="select tag_id from readings",
+    )
+    mock_simple_column_mask.return_value = resultset
+
+    result = engine.query_masking(
+        db_name="demo", sql="select tag_id from readings", resultset=resultset
+    )
+
+    mock_simple_column_mask.assert_called_once_with(engine.instance, resultset)
+    assert result is resultset
+    assert result.is_masked is True
+
+
+@patch("sql.engines.iotdb.simple_column_mask")
+def test_query_masking_skips_non_select(mock_simple_column_mask, engine):
+    resultset = ResultSet(column_list=["value"], rows=[(1,)], full_sql="show tables")
+
+    result = engine.query_masking(
+        db_name="demo", sql="show tables", resultset=resultset
+    )
+
+    mock_simple_column_mask.assert_not_called()
+    assert result is resultset
+    assert result.is_masked is False
+
+
+@patch("sql.engines.iotdb.simple_column_mask")
+def test_query_masking_requires_column_list(mock_simple_column_mask, engine):
+    resultset = ResultSet(
+        column_list=[],
+        rows=[("tag_id",)],
+        full_sql="select tag_id from readings",
+    )
+
+    result = engine.query_masking(
+        db_name="demo", sql="select tag_id from readings", resultset=resultset
+    )
+
+    mock_simple_column_mask.assert_not_called()
+    assert "列名" in result.error
+    assert result.is_masked is False
+
+
+@patch("sql.engines.iotdb.simple_column_mask")
+def test_query_masking_reports_helper_error(mock_simple_column_mask, engine):
+    resultset = ResultSet(
+        column_list=["tag_id"],
+        rows=[("13812345678",)],
+        full_sql="select tag_id from readings",
+    )
+    resultset.error = "bad masking rule"
+    mock_simple_column_mask.return_value = resultset
+
+    result = engine.query_masking(
+        db_name="demo", sql="select tag_id from readings", resultset=resultset
+    )
+
+    assert result.error == "bad masking rule"
+    assert result.is_masked is False
+
+
+@patch("sql.engines.iotdb.simple_column_mask")
+def test_query_masking_wraps_unexpected_error(mock_simple_column_mask, engine):
+    resultset = ResultSet(
+        column_list=["tag_id"],
+        rows=[("13812345678",)],
+        full_sql="select tag_id from readings",
+    )
+    mock_simple_column_mask.side_effect = RuntimeError("mask failed")
+
+    result = engine.query_masking(
+        db_name="demo", sql="select tag_id from readings", resultset=resultset
+    )
+
+    assert "mask failed" in result.error
+    assert result.is_masked is False
 
 
 @patch.object(IoTDBEngine, "query")
@@ -421,4 +599,14 @@ def test_execute_check_rejects_workflow(engine):
 def test_execute_rejects_writes(engine):
     result = engine.execute(db_name="demo", sql="DROP TABLE sensor")
 
+    assert "只读" in result.error
+
+
+def test_execute_workflow_rejects_execution(engine):
+    workflow = Mock()
+    workflow.sqlworkflowcontent.sql_content = "DROP TABLE sensor"
+
+    result = engine.execute_workflow(workflow)
+
+    assert result.full_sql == "DROP TABLE sensor"
     assert "只读" in result.error

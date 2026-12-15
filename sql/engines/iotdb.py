@@ -8,6 +8,7 @@ from iotdb.utils.IoTDBConstants import TSDataType
 
 from . import EngineBase
 from .models import ResultSet, ReviewResult, ReviewSet
+from sql.utils.data_masking import simple_column_mask
 
 logger = logging.getLogger("default")
 
@@ -18,12 +19,16 @@ class IoTDBEngine(EngineBase):
     test_query = "SHOW DATABASES"
     name = "IoTDB"
     info = "Apache IoTDB engine (Table model, read-only)"
+    read_only = True
 
     _DEFAULT_FETCH_SIZE = 5000
     _CONNECTION_TIMEOUT_MS = 10000
     _SYSTEM_DATABASES = {"information_schema", "__internal"}
     _READ_ONLY_RE = re.compile(r"^(?:select|show|desc|describe)\b", re.I)
     _SELECT_RE = re.compile(r"^select\b", re.I)
+    _LIMIT_ALL_RE = re.compile(r"\blimit\s+(all)\s*$", re.I)
+    _LIMIT_ALL_OFFSET_RE = re.compile(r"\blimit\s+(all)\s+offset\s+(\d+)\s*$", re.I)
+    _OFFSET_LIMIT_ALL_RE = re.compile(r"\boffset\s+(\d+)\s+limit\s+(all)\s*$", re.I)
     _LIMIT_N_RE = re.compile(r"\blimit\s+(\d+)\s*$", re.I)
     _LIMIT_OFFSET_RE = re.compile(r"\blimit\s+(\d+)\s+offset\s+(\d+)\s*$", re.I)
     _OFFSET_LIMIT_RE = re.compile(r"\boffset\s+(\d+)\s+limit\s+(\d+)\s*$", re.I)
@@ -85,11 +90,14 @@ class IoTDBEngine(EngineBase):
         if data_type == TSDataType.DOUBLE:
             return float(field.get_double_value())
         if data_type == TSDataType.TIMESTAMP:
-            value = field.get_timestamp_value()
-            return value.to_pydatetime() if hasattr(value, "to_pydatetime") else value
+            # Keep the server precision and timezone offset for every renderer.
+            return field.get_string_value()
         if data_type == TSDataType.DATE:
             return field.get_date_value()
-        # TEXT, STRING and BLOB are returned as JSON-safe strings.
+        if data_type == TSDataType.BLOB:
+            value = field.get_binary_value()
+            return f"0x{value.hex()}" if value is not None else None
+        # TEXT and STRING are returned as JSON-safe strings.
         return field.get_string_value()
 
     def _row_to_tuple(self, row):
@@ -175,6 +183,18 @@ class IoTDBEngine(EngineBase):
         if limit_num <= 0:
             return f"{statement};"
 
+        for pattern, limit_group in (
+            (self._LIMIT_ALL_OFFSET_RE, 1),
+            (self._OFFSET_LIMIT_ALL_RE, 2),
+            (self._LIMIT_ALL_RE, 1),
+        ):
+            match = pattern.search(statement)
+            if match:
+                statement = self._replace_limit_value(
+                    statement, match, limit_group, limit_num
+                )
+                return f"{statement};"
+
         patterns = (
             (self._LIMIT_N_RE, 1),
             (self._LIMIT_OFFSET_RE, 1),
@@ -184,13 +204,34 @@ class IoTDBEngine(EngineBase):
             match = pattern.search(statement)
             if match:
                 limit = min(int(match.group(limit_group)), limit_num)
-                statement = (
-                    statement[: match.start(limit_group)]
-                    + str(limit)
-                    + statement[match.end(limit_group) :]
+                statement = self._replace_limit_value(
+                    statement, match, limit_group, limit
                 )
                 return f"{statement};"
         return f"{statement} LIMIT {limit_num};"
+
+    @staticmethod
+    def _replace_limit_value(statement, match, group, value):
+        return (
+            statement[: match.start(group)] + str(value) + statement[match.end(group) :]
+        )
+
+    def query_masking(self, db_name=None, sql="", resultset=None):
+        """使用 Archery 已有的列脱敏规则；无法执行时返回明确错误。"""
+        if not resultset or not self._SELECT_RE.match((sql or "").lstrip()):
+            return resultset
+        if not resultset.column_list:
+            resultset.error = "查询结果缺少列名，无法执行数据脱敏"
+            return resultset
+        try:
+            masked_result = simple_column_mask(self.instance, resultset)
+        except Exception as e:
+            resultset.error = str(e) or "IoTDB 数据脱敏失败"
+            return resultset
+        if masked_result.error:
+            return masked_result
+        masked_result.is_masked = True
+        return masked_result
 
     def get_all_databases(self):
         result = self.query(sql="SHOW DATABASES")
@@ -248,4 +289,9 @@ class IoTDBEngine(EngineBase):
     def execute(self, **kwargs):
         result = ReviewSet(full_sql=kwargs.get("sql", ""))
         result.error = "IoTDB 引擎当前仅支持只读 SQL 查询，不支持执行语句！"
+        return result
+
+    def execute_workflow(self, workflow):
+        result = ReviewSet(full_sql=workflow.sqlworkflowcontent.sql_content)
+        result.error = "IoTDB 引擎当前仅支持只读 SQL 查询，不支持执行工单！"
         return result

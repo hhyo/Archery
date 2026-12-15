@@ -11,7 +11,7 @@ from django.http import HttpResponseRedirect, FileResponse, Http404, JsonRespons
 from django.conf import settings
 from django.utils.translation import gettext as _, get_language
 from common.config import SysConfig
-from sql.engines import get_engine, engine_map
+from sql.engines import get_engine, engine_map, get_workflow_engine_map
 from common.utils.permission import superuser_required
 from common.utils.convert import Convert
 from sql.utils.tasks import task_info
@@ -226,7 +226,7 @@ def submit_sql(request):
     context = {
         "group_list": group_list,
         "enable_backup_switch": archer_config.get("enable_backup_switch"),
-        "engines": engine_map,
+        "engines": get_workflow_engine_map(),
     }
     return render(request, "sqlsubmit.html", context)
 
