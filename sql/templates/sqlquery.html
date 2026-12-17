@@ -1776,14 +1776,21 @@
             scheduleNext(0);
         }
 
-        function createAndPollMqJob(line) {
+        function selectedQueryTarget() {
+            return {
+                instance_name: $("#instance_name").val(),
+                db_name: $("#db_name").val() || ""
+            };
+        }
+
+        function createAndPollMqJob(line, target) {
             return $.ajax({
                 type: "post",
                 url: "/api/v1/sqlquery/mq-jobs/",
                 dataType: "json",
                 data: {
-                    instance_name: $("#instance_name").val(),
-                    db_name: $("#db_name").val() || "",
+                    instance_name: target.instance_name,
+                    db_name: target.db_name,
                     sql_line: line
                 }
             }).done(function (data) {
@@ -1817,14 +1824,15 @@
             });
         }
 
-        function sqlquerySyncAjax(sqlContent) {
+        function sqlquerySyncAjax(sqlContent, target) {
+            target = target || selectedQueryTarget();
             return $.ajax({
                 type: "post",
                 url: "/api/v1/sqlquery/execute/",
                 dataType: "json",
                 data: {
-                    instance_name: $("#instance_name").val(),
-                    db_name: $("#db_name").val(),
+                    instance_name: target.instance_name,
+                    db_name: target.db_name,
                     schema_name: $("#schema_name").val(),
                     tb_name: $("#table_name").val(),
                     sql_content: sqlContent,
@@ -1835,6 +1843,9 @@
 
         function runMqQueryLines(lines, dbType) {
             var i = 0;
+            // The selectors stay editable while a batch runs; every line must
+            // still go to the instance/vhost the batch was submitted against.
+            var target = selectedQueryTarget();
 
             function next() {
                 if (i >= lines.length) {
@@ -1845,13 +1856,12 @@
                 }
                 var line = lines[i++];
                 if (isMqAsyncLine(line, dbType)) {
-                    createAndPollMqJob(line).always(function () {
+                    createAndPollMqJob(line, target).always(function () {
                         next();
                     });
                 } else {
-                    sqlquerySyncAjax(line).done(function (data) {
-                        var target = $("#instance_name").val() + "/" + $("#db_name").val();
-                        display_data(data, target);
+                    sqlquerySyncAjax(line, target).done(function (data) {
+                        display_data(data, target.instance_name + "/" + target.db_name);
                     }).fail(function (XMLHttpRequest, textStatus, errorThrown) {
                         alert(errorThrown);
                     }).always(function () {

@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 QUERY_TEMPLATE = ROOT / "sql" / "templates" / "sqlquery.html"
 SUBMIT_TEMPLATE = ROOT / "sql" / "templates" / "sqlsubmit.html"
+CONFIG_TEMPLATE = ROOT / "common" / "templates" / "config.html"
 
 # Spec §6.2 / §6.3 示例下限 + 关键文案锚点（两页都必须出现）
 REQUIRED_SNIPPETS = [
@@ -72,3 +73,12 @@ def test_query_and_submit_contain_required_mq_help_snippets():
         if snippet not in submit:
             missing.append(f"sqlsubmit.html missing: {snippet!r}")
     assert not missing, "\n".join(missing)
+
+
+def test_system_settings_page_submits_mq_timeout_keys():
+    """Saving system settings goes through SysConfig.replace(), which purges
+    every key the page does not submit, so each documented MQ timeout needs a
+    control on the page."""
+    config = CONFIG_TEMPLATE.read_text(encoding="utf-8")
+    for key in ("mq_query_timeout_default", "mq_query_timeout_max"):
+        assert f'key="{key}"' in config, key
