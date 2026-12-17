@@ -26,6 +26,10 @@ MAX_SUBSCRIBE_COUNT = 100
 # Bound for wait_for_publish so a broker that stalls the QoS 1/2 handshake
 # cannot block a workflow worker forever (Codex review).
 PUBLISH_TIMEOUT_SEC = 10
+PUBLISH_TIMEOUT_MSG = (
+    "发布确认超时（{}s），消息投递状态未知：broker 可能已接收该消息。"
+    "请先到 broker 核实，不要直接重新提交，以免重复投递。"
+).format(PUBLISH_TIMEOUT_SEC)
 
 
 class _SniMqttClient(mqtt.Client):
@@ -149,9 +153,9 @@ class MqttEngine(EngineBase):
             if is_failure:
                 raise ConnectionError(f"MQTT 连接被拒绝：{reason_code}")
         except Exception:
+            client.disconnect()
             if loop_started:
                 client.loop_stop()
-            client.disconnect()
             raise
 
     def test_connection(self):
@@ -169,8 +173,8 @@ class MqttEngine(EngineBase):
             result.error = str(exc)
         finally:
             if client is not None and connected:
-                client.loop_stop()
                 client.disconnect()
+                client.loop_stop()
         return result
 
     def get_all_databases(self, **kwargs):
@@ -348,10 +352,10 @@ class MqttEngine(EngineBase):
             logger.warning("MQTT 订阅执行失败: %s", exc)
             result.error = str(exc)
         finally:
-            if client is not None and loop_started:
-                client.loop_stop()
             if client is not None and connected and close_conn:
                 client.disconnect()
+            if client is not None and loop_started:
+                client.loop_stop()
         return result
 
     def query(
@@ -477,7 +481,7 @@ class MqttEngine(EngineBase):
         except (RuntimeError, ValueError) as exc:
             raise ValueError(f"MQTT 发布超时或失败：{exc}") from exc
         if not publish_info.is_published():
-            raise ValueError(f"MQTT 发布未完成，返回码：{publish_info.rc}")
+            raise ValueError(PUBLISH_TIMEOUT_MSG)
 
     def execute_workflow(self, workflow):
         """执行 MQTT 上线工单。"""
@@ -547,8 +551,11 @@ class MqttEngine(EngineBase):
                 )
                 line += 1
         finally:
-            if client is not None and loop_started:
-                client.loop_stop()
+            # Disconnect before joining: Paho's network thread keeps running
+            # while a QoS 1/2 message awaits PUBACK/PUBCOMP, so loop_stop()
+            # first would block forever on a broker that withholds it.
             if client is not None and connected:
                 client.disconnect()
+            if client is not None and loop_started:
+                client.loop_stop()
         return execute_result

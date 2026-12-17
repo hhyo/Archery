@@ -1,4 +1,6 @@
 # -*- coding: UTF-8 -*-
+import socket
+import threading
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -6,6 +8,63 @@ import paho.mqtt.client as mqtt
 
 from sql.engines.mqtt import MqttEngine
 from sql.models import Instance
+
+
+class _PubackWithholdingBroker:
+    """Minimal MQTT 3.1.1 broker on localhost: answers CONNECT and PINGREQ but
+    never acknowledges a QoS 1/2 PUBLISH, while keeping the connection open."""
+
+    def __init__(self):
+        self._server = socket.create_server(("127.0.0.1", 0))
+        self.port = self._server.getsockname()[1]
+        self.disconnected = threading.Event()
+        self._stopped = False
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while not self._stopped:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _read_packet(conn):
+        header = conn.recv(1)
+        if not header:
+            return None
+        remaining, shift = 0, 0
+        while True:
+            byte = conn.recv(1)[0]
+            remaining |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                break
+        while remaining:
+            remaining -= len(conn.recv(remaining))
+        return header[0] >> 4
+
+    def _session(self, conn):
+        with conn:
+            while True:
+                try:
+                    packet_type = self._read_packet(conn)
+                except OSError:
+                    return
+                if packet_type is None:
+                    return
+                if packet_type == 1:  # CONNECT
+                    conn.sendall(b"\x20\x02\x00\x00")
+                elif packet_type == 12:  # PINGREQ
+                    conn.sendall(b"\xd0\x00")
+                elif packet_type == 14:  # DISCONNECT
+                    self.disconnected.set()
+                    return
+
+    def stop(self):
+        self._stopped = True
+        self._server.close()
 
 
 class TestMqttEngine(TestCase):
@@ -481,6 +540,69 @@ class TestMqttEngine(TestCase):
 
         self.assertTrue(result.error)
         self.assertEqual(result.rows[0].errlevel, 2)
+
+    @patch("sql.engines.mqtt._SniMqttClient")
+    def test_unacked_publish_reports_unknown_outcome_and_disconnects_first(
+        self, mock_client_cls
+    ):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        mock_client.loop_start.side_effect = lambda: mock_client.on_connect(
+            mock_client, None, None, 0, None
+        )
+        publish_info = MagicMock()
+        publish_info.is_published.return_value = False
+        mock_client.publish.return_value = publish_info
+        workflow = MagicMock()
+        workflow.db_name = "default"
+        workflow.sqlworkflowcontent.sql_content = 'pub -t archery/test -m "hi" -q 1'
+
+        result = MqttEngine(instance=self.ins).execute_workflow(workflow)
+
+        self.assertIn("投递状态未知", result.rows[0].errormessage)
+        mock_client.publish.assert_called_once()
+        cleanup = [
+            name
+            for name, *_ in mock_client.mock_calls
+            if name in ("disconnect", "loop_stop")
+        ]
+        self.assertEqual(cleanup, ["disconnect", "loop_stop"])
+
+    @patch("sql.engines.mqtt.PUBLISH_TIMEOUT_SEC", 0.5)
+    def test_withheld_puback_frees_worker_for_next_job(self):
+        """Real Paho client against a broker that keeps the session alive but
+        never sends PUBACK: the workflow must return instead of hanging in
+        cleanup, and the next workflow on the same worker must run."""
+        broker = _PubackWithholdingBroker()
+        self.addCleanup(broker.stop)
+        self.ins.port = broker.port
+        engine = MqttEngine(instance=self.ins)
+
+        def run(sql):
+            workflow = MagicMock()
+            workflow.db_name = "default"
+            workflow.sqlworkflowcontent.sql_content = sql
+            outcome = {}
+            worker = threading.Thread(
+                target=lambda: outcome.update(result=engine.execute_workflow(workflow)),
+                daemon=True,
+            )
+            worker.start()
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive(), "workflow worker is stuck")
+            return outcome["result"]
+
+        stalled = run('pub -t archery/test -m "hi" -q 1\npub -t archery/test -m "x"')
+
+        self.assertEqual(stalled.rows[0].stagestatus, "Execute Failed")
+        self.assertIn("投递状态未知", stalled.rows[0].errormessage)
+        self.assertEqual(stalled.rows[1].errormessage, "前序语句失败, 未执行")
+        self.assertTrue(broker.disconnected.wait(2), "no DISCONNECT sent")
+
+        next_job = run('pub -t archery/test -m "hi" -q 0')
+
+        self.assertFalse(next_job.error)
+        self.assertEqual(next_job.rows[0].stagestatus, "Execute Successfully")
 
     # --- Codex review: a mid-subscribe disconnect must fail, not look successful ---
 
