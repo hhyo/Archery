@@ -1252,6 +1252,41 @@ class OracleEngine(EngineBase):
                 self.close()
         return execute_result
 
+    def _mine_11g_rollback(self, cursor, logmnr_start_sql, logmnr_end_sql):
+        cursor.execute(logmnr_start_sql)
+        try:
+            # 保留 redo 缺口标记，其余记录只读取当前工单会话。
+            cursor.execute("""select sql_redo, sql_undo, csf, status
+                from v$logmnr_contents
+                where operation_code = 34 or (
+                    seg_owner not in ('SYS')
+                    and session# = (select sid from v$mystat where rownum = 1)
+                    and serial# = (select serial# from v$session
+                        where sid = (select sid from v$mystat where rownum = 1))
+                )
+                order by scn, rs_id, ssn, rownum""")
+            rows = []
+            redo_parts = []
+            undo_parts = []
+            # CSF 为 1 表示语句还有分片，拼接完整后按执行顺序的倒序保存。
+            for redo, undo, continued, status in cursor:
+                if status != 0:
+                    raise ValueError(
+                        f"Oracle 11g LogMiner 回滚记录无效 (STATUS={status})"
+                    )
+                redo_parts.append(redo or "")
+                undo_parts.append(undo or "")
+                if not continued:
+                    rows.append(("".join(redo_parts), "".join(undo_parts) or " "))
+                    redo_parts.clear()
+                    undo_parts.clear()
+            if redo_parts:
+                raise ValueError("Oracle 11g LogMiner 返回了不完整的回滚 SQL")
+            rows.reverse()
+            return rows
+        finally:
+            cursor.execute(logmnr_end_sql)
+
     def backup(self, workflow, cursor, begin_time, end_time):
         """
         :param workflow: 工单对象，作为备份记录与工单的关联列
@@ -1286,6 +1321,22 @@ class OracleEngine(EngineBase):
                                         endtime=>to_date('{end_time}','yyyy/mm/dd hh24:mi:ss'),
                                         options=>dbms_logmnr.dict_from_online_catalog + dbms_logmnr.continuous_mine);
                                     end;"""
+            logmnr_end_sql = f"""begin
+                                    dbms_logmnr.end_logmnr;
+                                 end;"""
+            # 11g 工单直接拼接 SQL 分片，避免 XML 聚合和逐条写入。
+            if cursor.connection.version.split(".", 1)[0] == "11":
+                rows = self._mine_11g_rollback(cursor, logmnr_start_sql, logmnr_end_sql)
+                if rows:
+                    # 全部分片读取成功后再写入，连接关闭时撤销未提交的备份。
+                    backup_cursor.execute("START TRANSACTION")
+                    backup_cursor.executemany(
+                        "insert into sql_rollback(redo_sql,undo_sql,workflow_id) values (%s,%s,%s)",
+                        [(redo, undo, workflow_id) for redo, undo in rows],
+                    )
+                    conn.commit()
+                return True
+
             undo_sql = f"""select 
                            xmlagg(xmlparse(content sql_redo wellformed)  order by  scn,rs_id,ssn,rownum).getclobval() ,
                            xmlagg(xmlparse(content sql_undo wellformed)  order by  scn,rs_id,ssn,rownum).getclobval() 
@@ -1294,9 +1345,6 @@ class OracleEngine(EngineBase):
                            and session# = (select sid from v$mystat where rownum = 1)
                            and serial# = (select serial# from v$session s where s.sid = (select sid from v$mystat where rownum = 1 ))  
                            group by  scn,rs_id,ssn  order by scn desc"""
-            logmnr_end_sql = f"""begin
-                                    dbms_logmnr.end_logmnr;
-                                 end;"""
             cursor.execute(logmnr_start_sql)
             cursor.execute(undo_sql)
             rows = cursor.fetchall()

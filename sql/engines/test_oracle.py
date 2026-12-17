@@ -1,13 +1,87 @@
 from datetime import datetime, timedelta
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import sqlparse
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 
 from common.config import SysConfig
 from sql.engines.models import ResultSet, ReviewResult, ReviewSet
 from sql.engines.oracle import OracleEngine
 from sql.models import Instance, SqlWorkflow, SqlWorkflowContent
+
+
+class TestOracleLogMinerBackup(SimpleTestCase):
+    def setUp(self):
+        self.engine = OracleEngine()
+        self.cursor = MagicMock()
+        self.cursor.connection.version = "11.2.0.3.0"
+        self.backup_conn = MagicMock()
+        self.backup_cursor = self.backup_conn.cursor.return_value
+        self.backup_connection = patch.object(
+            self.engine, "get_backup_connection", return_value=self.backup_conn
+        )
+        self.backup_connection.start()
+        self.addCleanup(self.backup_connection.stop)
+
+    def backup(self, syntax_type):
+        return self.engine.backup(
+            SimpleNamespace(id=7, syntax_type=syntax_type),
+            self.cursor,
+            datetime(2026, 1, 1, 10),
+            datetime(2026, 1, 1, 10, 0, 5),
+        )
+
+    def test_11g_assembles_fragments_and_stores_each_change_in_reverse_order(self):
+        for syntax_type in (1, 2):
+            with self.subTest(syntax_type=syntax_type):
+                self.cursor.reset_mock()
+                self.backup_conn.reset_mock()
+                self.cursor.__iter__.return_value = [
+                    ("update notes ", "update notes ", 1, 0),
+                    ("set text = '甲&乙';", "set text = '旧值';", 0, 0),
+                    ("alter table notes add flag number;", None, 0, 0),
+                ]
+                self.assertTrue(self.backup(syntax_type))
+                self.assertIn(
+                    "sql_redo, sql_undo, csf, status",
+                    self.cursor.execute.call_args_list[1].args[0],
+                )
+                self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
+                self.backup_cursor.executemany.assert_called_once()
+                self.assertEqual(
+                    self.backup_cursor.executemany.call_args.args[1],
+                    [
+                        ("alter table notes add flag number;", " ", 7),
+                        (
+                            "update notes set text = '甲&乙';",
+                            "update notes set text = '旧值';",
+                            7,
+                        ),
+                    ],
+                )
+                self.backup_conn.commit.assert_called_once()
+
+    def test_11g_discards_incomplete_results_and_ends_logminer(self):
+        for invalid_row in [(None, None, 0, 1291), ("fragment", None, 1, 0)]:
+            with self.subTest(invalid_row=invalid_row):
+                self.cursor.__iter__.return_value = [
+                    ("redo", "undo", 0, 0),
+                    invalid_row,
+                ]
+                self.assertFalse(self.backup(2))
+                self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
+                self.backup_cursor.executemany.assert_not_called()
+                self.backup_conn.commit.assert_not_called()
+
+    def test_other_versions_use_original_backup_query(self):
+        for version in ("12.2.0.1.0", "18.0.0.0.0", "19.29.0.0.0"):
+            with self.subTest(version=version):
+                self.cursor.reset_mock()
+                self.cursor.connection.version = version
+                self.assertTrue(self.backup(2))
+                self.assertIn("xmlagg", self.cursor.execute.call_args_list[1].args[0])
+                self.backup_cursor.executemany.assert_not_called()
 
 
 class TestOracle(TestCase):
