@@ -451,6 +451,50 @@ def test_cancel_racing_finalize_keeps_terminal_snapshot(
 
 
 @pytest.mark.django_db
+def test_cancel_check_does_not_reload_job_rows(mqtt_instance, query_user, monkeypatch):
+    """The engines poll cancel_check every 50 ms while waiting; it must read
+    only the cancel key, not the job payload with all accumulated rows."""
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 2"
+    )["job_id"]
+    key = svc.job_cache_key(job_id)
+    real_cache = svc.cache
+    reads = {"job": 0}
+
+    class CountingCache:
+        def get(self, k, *args, **kwargs):
+            if k == key:
+                reads["job"] += 1
+            return real_cache.get(k, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(real_cache, name)
+
+    observed = {}
+
+    def fake_run_subscribe(self, topic, qos, max_msgs, timeout_sec, **kwargs):
+        kwargs["on_message"](["demo", "a", 0, False])
+        before = reads["job"]
+        for _ in range(20):
+            assert kwargs["cancel_check"]() is False
+        observed["job_reads_while_waiting"] = reads["job"] - before
+        real_cache.set(svc.cancel_cache_key(job_id), True, svc.JOB_CACHE_TTL)
+        observed["cancelled"] = kwargs["cancel_check"]()
+        result = ResultSet(full_sql=kwargs.get("full_sql", ""))
+        result.column_list = svc.MQTT_COLUMN_LIST
+        result.rows = [["demo", "a", 0, False]]
+        return result
+
+    monkeypatch.setattr(svc, "cache", CountingCache())
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
+    svc.run_mq_query_job(job_id)
+
+    assert observed == {"job_reads_while_waiting": 0, "cancelled": True}
+    assert real_cache.get(key)["status"] == "cancelled"
+
+
+@pytest.mark.django_db
 def test_run_mq_query_job_passes_ackmode_to_run_get(
     rabbitmq_instance, query_user, monkeypatch
 ):

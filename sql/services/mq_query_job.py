@@ -161,12 +161,11 @@ def _update_job(job_id: str, mutator, ttl: int | None = None) -> dict:
 
 
 def _is_cancelled(job_id: str, job: dict | None = None) -> bool:
+    # Only the small cancel key is read: this runs every 50 ms in the engines'
+    # wait loops, and reloading the job would fetch all accumulated rows.
     if cache.get(cancel_cache_key(job_id)):
         return True
-    if job is not None and job.get("cancel"):
-        return True
-    current = cache.get(job_cache_key(job_id))
-    return bool(current and current.get("cancel"))
+    return bool(job is not None and job.get("cancel"))
 
 
 def create_mq_query_job(user, instance_id, db_name, sql_line) -> dict:
