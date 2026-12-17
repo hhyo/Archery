@@ -98,6 +98,18 @@ def test_sync_results_never_reuse_mq_job_tabs():
     assert 'n = active_li_id.split("execute_result_tab")[1]' not in body
 
 
+def test_closing_mq_tab_stops_its_job_and_polls_check_ownership():
+    """Tab numbers are reused after tab_remove(), so a closed job must stop
+    polling and a poll must not render into a tab another result now owns."""
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    start = query.index("function tab_remove(")
+    tab_remove = query[start : query.index("function sqlquery_validate(")]
+    assert "discardMqJob(mqJobId)" in tab_remove
+    start = query.index("function startMqPoll(")
+    poll = query[start : query.index("function selectedQueryTarget(")]
+    assert "ownsResultTab(jobId, meta.tabN)" in poll
+
+
 def test_system_settings_page_submits_mq_timeout_keys():
     """Saving system settings goes through SysConfig.replace(), which purges
     every key the page does not submit, so each documented MQ timeout needs a

@@ -1051,7 +1051,11 @@
                 //sqlquery_result的tab数量大于0才执行
                 if (Number(tab_number) > 0) {
                     var n = active_li_id.split("execute_result_tab")[1];
+                    var mqJobId = $("#" + active_li_id).attr("data-mq-job");
                     $("#" + active_li_id).remove();
+                    if (mqJobId) {
+                        discardMqJob(mqJobId);
+                    }
                     $("#" + 'sqlquery_result' + n).remove();
 
                     //激活最后一个tab
@@ -1685,6 +1689,24 @@
             }
         }
 
+        // 结果页编号会被复用：任务的结果页关闭后必须停止轮询，
+        // 否则旧任务的结果会写进占用同一编号的新结果页
+        function discardMqJob(jobId) {
+            if (!mqJobs[jobId]) {
+                return;
+            }
+            clearMqPollTimer(jobId);
+            delete mqJobs[jobId];
+            cancelMqJob(jobId, false);
+            if (!hasActiveMqJobs()) {
+                finishMqQuerySession();
+            }
+        }
+
+        function ownsResultTab(jobId, tabN) {
+            return $("#execute_result_tab" + tabN).attr("data-mq-job") === jobId;
+        }
+
         function cancelAllMqJobs() {
             // Stop polls before cancel POSTs so status GETs cannot exhaust the
             // shared throttle and leave Stop returning HTTP 429.
@@ -1695,7 +1717,7 @@
             ids.forEach(function (jobId) {
                 var meta = mqJobs[jobId];
                 cancelMqJob(jobId, false);
-                if (meta) {
+                if (meta && ownsResultTab(jobId, meta.tabN)) {
                     display_mq_job_result({
                         status: 'cancelled',
                         column_list: [],
@@ -1743,6 +1765,10 @@
                         return;
                     }
                     var meta = mqJobs[jobId];
+                    if (!ownsResultTab(jobId, meta.tabN)) {
+                        discardMqJob(jobId);
+                        return;
+                    }
                     var rowCount = (job.rows || []).length;
                     var refreshStatuses = {
                         partial: true,
