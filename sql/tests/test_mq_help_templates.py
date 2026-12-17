@@ -75,6 +75,18 @@ def test_query_and_submit_contain_required_mq_help_snippets():
     assert not missing, "\n".join(missing)
 
 
+def test_mq_poll_interval_has_no_ceiling():
+    """The per-job poll interval must keep growing with the number of jobs;
+    any ceiling lets enough concurrent jobs exceed the shared API throttle and
+    starve the cancel POSTs."""
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    start = query.index("function mqPollIntervalMs()")
+    body = query[start : query.index("}", start)]
+    assert "MQ_POLL_BUDGET_PER_MIN" in body
+    assert "Math.min" not in body
+    assert "MQ_POLL_MAX_INTERVAL_MS" not in query
+
+
 def test_system_settings_page_submits_mq_timeout_keys():
     """Saving system settings goes through SysConfig.replace(), which purges
     every key the page does not submit, so each documented MQ timeout needs a

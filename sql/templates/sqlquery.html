@@ -1658,14 +1658,15 @@
 
         // Shared DRF user throttle is 600/min. Cap status polls so concurrent
         // MQ jobs leave headroom for cancel POSTs and other API calls (Codex).
+        // No upper bound on the interval: any ceiling breaks the aggregate
+        // budget once enough jobs are outstanding.
         var MQ_POLL_BUDGET_PER_MIN = 240;
         var MQ_POLL_MIN_INTERVAL_MS = 1000;
-        var MQ_POLL_MAX_INTERVAL_MS = 10000;
 
         function mqPollIntervalMs() {
             var n = Math.max(1, Object.keys(mqJobs).length);
             var ms = Math.ceil((60000 * n) / MQ_POLL_BUDGET_PER_MIN);
-            return Math.min(MQ_POLL_MAX_INTERVAL_MS, Math.max(MQ_POLL_MIN_INTERVAL_MS, ms));
+            return Math.max(MQ_POLL_MIN_INTERVAL_MS, ms);
         }
 
         function clearMqPollTimer(jobId) {
@@ -1767,7 +1768,7 @@
                     // Back off harder on 429 so cancel can still get through.
                     var delay = mqPollIntervalMs();
                     if (xhr && xhr.status === 429) {
-                        delay = Math.min(MQ_POLL_MAX_INTERVAL_MS, Math.max(delay * 2, 5000));
+                        delay = Math.max(delay * 2, 5000);
                     }
                     scheduleNext(delay);
                 });

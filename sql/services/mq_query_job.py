@@ -240,6 +240,8 @@ def create_mq_query_job(user, instance_id, db_name, sql_line) -> dict:
 def get_mq_query_job(user, job_id: str) -> dict:
     job = _load_job(job_id)
     _assert_job_owner(user, job)
+    if not job.get("cancel") and cache.get(cancel_cache_key(job_id)):
+        job["cancel"] = True
     return job
 
 
@@ -247,13 +249,11 @@ def cancel_mq_query_job(user, job_id: str) -> dict:
     job = _load_job(job_id)
     _assert_job_owner(user, job)
     _, ttl = _resolve_timeout_sec()
-    # Dedicated cancel key so cancel_check survives job payload RMW races.
+    # Only the dedicated cancel key is written: rewriting the job payload here
+    # could overwrite a terminal snapshot the worker publishes concurrently.
     cache.set(cancel_cache_key(job_id), True, ttl)
-
-    def mark_cancel(current):
-        current["cancel"] = True
-
-    return _update_job(job_id, mark_cancel, ttl)
+    job["cancel"] = True
+    return job
 
 
 def _discard_stale_db_connection() -> None:

@@ -404,6 +404,53 @@ def test_cancel_key_survives_stale_job_overwrite(
 
 
 @pytest.mark.django_db
+def test_cancel_racing_finalize_keeps_terminal_snapshot(
+    mqtt_instance, query_user, monkeypatch
+):
+    """Cancel must not overwrite a terminal snapshot the worker writes concurrently."""
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo"
+    )["job_id"]
+    key = svc.job_cache_key(job_id)
+    partial = cache.get(key)
+    partial["status"] = "partial"
+    partial["rows"] = [["demo", "a", 0, False]]
+    cache.set(key, partial, svc.JOB_CACHE_TTL)
+
+    final = dict(partial, status="done", rows=[["demo", "a", 0, False]] * 2)
+    real_cache = svc.cache
+
+    class RacingCache:
+        """Every job read during cancel sees the partial snapshot, and the
+        worker publishes its final snapshot right after the first read."""
+
+        def __init__(self):
+            self.finalized = False
+
+        def get(self, k, *args, **kwargs):
+            if k == key:
+                if not self.finalized:
+                    self.finalized = True
+                    real_cache.set(key, final, svc.JOB_CACHE_TTL)
+                return dict(partial)
+            return real_cache.get(k, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(real_cache, name)
+
+    monkeypatch.setattr(svc, "cache", RacingCache())
+    svc.cancel_mq_query_job(query_user, job_id)
+    monkeypatch.setattr(svc, "cache", real_cache)
+
+    stored = cache.get(key)
+    assert stored["status"] == "done"
+    assert len(stored["rows"]) == 2
+    assert cache.get(svc.cancel_cache_key(job_id)) is True
+    assert svc.get_mq_query_job(query_user, job_id)["cancel"] is True
+
+
+@pytest.mark.django_db
 def test_run_mq_query_job_passes_ackmode_to_run_get(
     rabbitmq_instance, query_user, monkeypatch
 ):
