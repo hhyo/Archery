@@ -33,6 +33,41 @@ RABBITMQ_HELP_ROWS = [
 DEFAULT_QUERY_TIMEOUT_SEC = 60
 MAX_QUERY_TIMEOUT_SEC = 3600
 MAX_GET_COUNT = 100
+# Bound for the publisher-confirm wait. socket_timeout only covers connection
+# setup and blocked_connection_timeout only covers Connection.Blocked; a broker
+# that keeps heartbeating but withholds Basic.Ack (e.g. a quorum queue without
+# quorum) would otherwise block the workflow worker forever.
+PUBLISH_CONFIRM_TIMEOUT_SEC = 10
+PUBLISH_CONFIRM_TIMEOUT_MSG = (
+    "发布确认超时（{}s），消息投递状态未知：broker 可能已接收该消息。"
+    "请先到 broker 核实，不要直接重新提交，以免重复投递。"
+).format(PUBLISH_CONFIRM_TIMEOUT_SEC)
+
+
+class PublishConfirmTimeout(Exception):
+    """The broker did not confirm a publish in time; the outcome is unknown."""
+
+
+def _publish_with_confirm_deadline(channel, **publish_kwargs):
+    """basic_publish in confirm mode, aborting the connection at the deadline.
+
+    pika 1.3.x BlockingChannel.basic_publish has no timeout: it spins in
+    BlockingConnection._flush_output until the confirm arrives, processing the
+    underlying ioloop's timers on every pass. A timer on that ioloop therefore
+    still fires during the wait; it terminates the stream the same way pika's
+    own heartbeat timeout does (no close handshake with the stalled broker), so
+    basic_publish raises PublishConfirmTimeout and the connection ends closed.
+    """
+    impl = channel.connection._impl
+
+    def on_deadline():
+        impl._terminate_stream(PublishConfirmTimeout(PUBLISH_CONFIRM_TIMEOUT_MSG))
+
+    timer = impl.ioloop.call_later(PUBLISH_CONFIRM_TIMEOUT_SEC, on_deadline)
+    try:
+        channel.basic_publish(**publish_kwargs)
+    finally:
+        impl.ioloop.remove_timeout(timer)
 
 
 class RabbitmqEngine(EngineBase):
@@ -428,7 +463,8 @@ class RabbitmqEngine(EngineBase):
         if action == "publish":
             channel.confirm_delivery()
             try:
-                channel.basic_publish(
+                _publish_with_confirm_deadline(
+                    channel,
                     exchange=args.get("exchange", ""),
                     routing_key=args["routing_key"],
                     body=args["payload"],

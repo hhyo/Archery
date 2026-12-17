@@ -1581,7 +1581,8 @@
                     columns: [{field: 'error', title: 'Error'}],
                     data: [{error: job.error || '任务失败'}]
                 });
-                $("#time" + n).text(job.status || 'failed');
+                $("#time" + n).text((job.status || 'failed') +
+                    (job.audit_error ? ' | ' + job.audit_error : ''));
                 $("#masking_time" + n).text('-');
                 return;
             }
@@ -1631,6 +1632,9 @@
             var timeLabel = job.status || '';
             if (job.warning) {
                 timeLabel += (timeLabel ? ' | ' : '') + job.warning;
+            }
+            if (job.audit_error) {
+                timeLabel += (timeLabel ? ' | ' : '') + job.audit_error;
             }
             $("#time" + n).text(timeLabel);
             $("#masking_time" + n).text('-');

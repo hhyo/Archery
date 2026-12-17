@@ -602,6 +602,112 @@ def test_async_job_writes_query_log(mqtt_instance, query_user, monkeypatch):
     assert log.instance_name == "mqtt_ins"
     assert log.effect_row == 1
     assert log.username == query_user.username
+    job = cache.get(svc.job_cache_key(job_id))
+    assert job["audit_logged"] is True
+    assert job["audit_error"] == ""
+
+
+def _one_message_subscribe(during_wait=None):
+    def fake_run_subscribe(self, topic, qos, max_msgs, timeout_sec, **kwargs):
+        if during_wait:
+            during_wait()
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.rows = [["demo", "hi", 0, False]]
+        result.affected_rows = 1
+        return result
+
+    return fake_run_subscribe
+
+
+@pytest.mark.django_db(transaction=True)
+def test_audit_written_after_metadata_connection_dies_during_wait(
+    mqtt_instance, query_user, monkeypatch
+):
+    """The server drops the idle metadata connection (MySQL wait_timeout) while
+    the worker waits on the broker; the audit record must still be written."""
+    from django.db import connection, connections
+
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 1"
+    )["job_id"]
+
+    def kill_metadata_connection():
+        # Tests run with CONN_MAX_AGE=0, under which close_old_connections()
+        # would discard any connection; treat it as not yet expired, as with
+        # the CONN_MAX_AGE=50 used in production.
+        connection.close_at = None
+        thread_id = connection.connection.thread_id()
+        killer = connections.create_connection("default")
+        try:
+            with killer.cursor() as cursor:
+                cursor.execute(f"KILL {thread_id}")
+        finally:
+            killer.close()
+        assert not connection.is_usable()
+
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe",
+        _one_message_subscribe(during_wait=kill_metadata_connection),
+    )
+    svc.run_mq_query_job(job_id)
+
+    job = cache.get(svc.job_cache_key(job_id))
+    assert job["status"] == "done"
+    assert job["audit_logged"] is True
+    assert job["audit_error"] == ""
+    assert QueryLog.objects.filter(
+        sqllog="sub -t demo -C 1", instance_name="mqtt_ins", effect_row=1
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_unpersisted_audit_is_surfaced_separately_from_query_result(
+    mqtt_instance, query_user, monkeypatch
+):
+    from django.db import OperationalError
+
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 1"
+    )["job_id"]
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _one_message_subscribe()
+    )
+
+    def audit_store_down(**kwargs):
+        raise OperationalError(2006, "MySQL server has gone away")
+
+    monkeypatch.setattr(QueryLog.objects, "create", audit_store_down)
+    svc.run_mq_query_job(job_id)
+
+    job = cache.get(svc.job_cache_key(job_id))
+    assert job["status"] == "done"
+    assert job["error"] == ""
+    assert job["rows"] == [["demo", "hi", 0, False]]
+    assert job["audit_logged"] is False
+    assert job["audit_error"] == svc.AUDIT_NOT_PERSISTED_MSG
+
+
+@pytest.mark.django_db
+def test_failed_query_reports_audit_state_once(mqtt_instance, query_user, monkeypatch):
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 1"
+    )["job_id"]
+
+    def broker_down(self, *args, **kwargs):
+        raise ConnectionError("broker down")
+
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", broker_down)
+    before = QueryLog.objects.count()
+    svc.run_mq_query_job(job_id)
+
+    job = cache.get(svc.job_cache_key(job_id))
+    assert job["status"] == "failed"
+    assert job["audit_logged"] is True
+    assert QueryLog.objects.count() == before + 1
+    assert QueryLog.objects.latest("id").effect_row == 0
 
 
 # --- Codex review: cancellation requested before the worker starts is honored ---

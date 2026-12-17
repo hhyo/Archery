@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
+import time
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from sql.engines.rabbitmq import RabbitmqEngine
 from sql.models import Instance
@@ -392,6 +393,79 @@ class TestRabbitmqEngine(TestCase):
         self.assertEqual(result.rows[0].errlevel, 0)
         mock_conn.close.assert_called_once()
 
+    @staticmethod
+    def _connection_with_withheld_confirm():
+        """A BlockingConnection stand-in whose broker never confirms a publish.
+
+        Uses pika's real select IOLoop; basic_publish spins on it the way
+        BlockingConnection._flush_output waits for a Basic.Ack, and only ends
+        when the stream is terminated.
+        """
+        from pika.adapters.select_connection import IOLoop
+
+        ioloop = IOLoop()
+        terminated = {}
+        impl = MagicMock()
+        impl.ioloop = ioloop
+        impl._terminate_stream.side_effect = lambda error: terminated.update(
+            error=error
+        )
+        channel = MagicMock()
+        channel.connection._impl = impl
+
+        def basic_publish(**kwargs):
+            give_up = time.monotonic() + 5
+            while "error" not in terminated:
+                if time.monotonic() > give_up:
+                    raise AssertionError("publisher-confirm wait was not bounded")
+                ioloop.process_timeouts()
+                time.sleep(0.01)
+            raise terminated["error"]
+
+        channel.basic_publish.side_effect = basic_publish
+        conn = MagicMock()
+        conn.channel.return_value = channel
+        type(conn).is_open = PropertyMock(side_effect=lambda: "error" not in terminated)
+        return conn, channel, ioloop
+
+    @patch("sql.engines.rabbitmq.PUBLISH_CONFIRM_TIMEOUT_SEC", 0.05)
+    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
+    def test_withheld_publish_confirm_frees_worker_for_next_job(self, mock_conn_cls):
+        stalled_conn, stalled_ch, ioloop = self._connection_with_withheld_confirm()
+        self.addCleanup(ioloop.close)
+        healthy_conn = MagicMock()
+        healthy_conn.is_open = True
+        mock_conn_cls.side_effect = [stalled_conn, healthy_conn]
+        engine = RabbitmqEngine(instance=self.ins)
+
+        stalled = engine.execute_workflow(
+            self._workflow('publish routing_key=q payload="x"\npurge queue name=q')
+        )
+
+        self.assertTrue(stalled.error)
+        self.assertEqual(stalled.rows[0].stagestatus, "Execute Failed")
+        self.assertIn("投递状态未知", stalled.rows[0].errormessage)
+        self.assertEqual(stalled.rows[1].errormessage, "前序语句失败, 未执行")
+        # The outcome is unknown, so the publish is attempted exactly once and
+        # the following purge never runs.
+        stalled_ch.basic_publish.assert_called_once()
+        stalled_ch.queue_purge.assert_not_called()
+        # The stream was aborted; no close handshake with the stalled broker.
+        stalled_conn.close.assert_not_called()
+
+        next_job = engine.execute_workflow(self._workflow("purge queue name=q"))
+
+        self.assertFalse(next_job.error)
+        self.assertEqual(next_job.rows[0].stagestatus, "Execute Successfully")
+        healthy_conn.channel.return_value.queue_purge.assert_called_once_with(queue="q")
+
+    @staticmethod
+    def _workflow(sql):
+        workflow = MagicMock()
+        workflow.db_name = "/"
+        workflow.sqlworkflowcontent.sql_content = sql
+        return workflow
+
     @patch("sql.engines.rabbitmq.pika.BlockingConnection")
     def test_execute_workflow_declare_and_purge(self, mock_conn_cls):
         mock_conn = MagicMock()
@@ -510,6 +584,7 @@ class TestRabbitmqEngine(TestCase):
         class Ch:
             def __init__(self):
                 self.confirmed = False
+                self.connection = MagicMock()
 
             def confirm_delivery(self):
                 self.confirmed = True

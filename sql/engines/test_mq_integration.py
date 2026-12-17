@@ -167,6 +167,62 @@ def test_rabbitmq_plaintext_roundtrip():
     _rabbitmq_roundtrip(engine)
 
 
+def test_rabbitmq_withheld_publish_confirm_frees_workflow_worker(monkeypatch):
+    """A broker that never confirms a publish must not hold the worker.
+
+    The real broker is reachable and heartbeating; only the Basic.Ack is
+    swallowed inside pika. The workflow must fail as "outcome unknown" without
+    replaying the publish, and the next workflow on the same worker must run.
+    """
+    import pika.channel
+
+    import sql.engines.rabbitmq as rabbitmq_module
+
+    engine = _rabbitmq_engine()
+    queue = f"archery.integration.{uuid.uuid4().hex}"
+    original_confirm_delivery = pika.channel.Channel.confirm_delivery
+
+    def swallow_confirms(self, ack_nack_callback, callback=None):
+        return original_confirm_delivery(
+            self, ack_nack_callback=lambda _frame: None, callback=callback
+        )
+
+    monkeypatch.setattr(rabbitmq_module, "PUBLISH_CONFIRM_TIMEOUT_SEC", 1)
+    monkeypatch.setattr(pika.channel.Channel, "confirm_delivery", swallow_confirms)
+    try:
+        started = time.monotonic()
+        stalled = engine.execute_workflow(
+            _workflow(
+                engine.db_name,
+                f"declare queue name={queue} durable=true\n"
+                f'publish routing_key={queue} payload="x"\n'
+                f"purge queue name={queue}",
+            )
+        )
+        assert time.monotonic() - started < 10
+        assert stalled.error
+        assert [row.stagestatus for row in stalled.rows] == [
+            "Execute Successfully",
+            "Execute Failed",
+            "Audit completed",
+        ]
+        assert "投递状态未知" in stalled.rows[1].errormessage
+        assert stalled.rows[2].errormessage == "前序语句失败, 未执行"
+
+        monkeypatch.setattr(
+            pika.channel.Channel, "confirm_delivery", original_confirm_delivery
+        )
+        next_job = engine.execute_workflow(
+            _workflow(engine.db_name, f"purge queue name={queue}")
+        )
+        assert not next_job.error, next_job.error
+    finally:
+        monkeypatch.setattr(
+            pika.channel.Channel, "confirm_delivery", original_confirm_delivery
+        )
+        engine.execute_workflow(_workflow(engine.db_name, f"delete queue name={queue}"))
+
+
 def test_mqtt_plaintext_roundtrip():
     engine = _mqtt_engine()
     _assert_connection(engine)

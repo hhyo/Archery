@@ -11,6 +11,7 @@ import uuid
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.db import connection
 from django_q.tasks import async_task
 
 from common.config import SysConfig
@@ -33,6 +34,7 @@ DEFAULT_TIMEOUT_SEC = 60
 DEFAULT_TIMEOUT_MAX_SEC = 3600
 JOB_CACHE_TTL = DEFAULT_TIMEOUT_MAX_SEC + 600
 
+AUDIT_NOT_PERSISTED_MSG = "审计记录写入失败：本次查询未进入查询历史/审计，请联系管理员"
 MQTT_COLUMN_LIST = ["topic", "payload", "qos", "retain"]
 RABBITMQ_COLUMN_LIST = ["queue", "routing_key", "body"]
 
@@ -224,6 +226,8 @@ def create_mq_query_job(user, instance_id, db_name, sql_line) -> dict:
         "rows": [],
         "warning": "",
         "error": "",
+        "audit_logged": None,
+        "audit_error": "",
         "cancel": False,
         "timeout_sec": timeout_sec,
         "limit_num": limit_num,
@@ -252,14 +256,35 @@ def cancel_mq_query_job(user, job_id: str) -> dict:
     return _update_job(job_id, mark_cancel, ttl)
 
 
-def _write_query_log(job, instance_name, effect_row, cost_time, db_type=None) -> None:
+def _discard_stale_db_connection() -> None:
+    """Drop the metadata DB connection if it died during the broker wait.
+
+    The worker opens it for re-authorization, then may wait up to
+    mq_query_timeout_max with it idle, past MySQL wait_timeout. Unlike
+    close_old_connections(), this closes an unusable connection even before
+    CONN_MAX_AGE expires, so the next ORM call reconnects.
+    """
+    if connection.connection is not None and not connection.is_usable():
+        connection.close()
+
+
+def _audit_fields(audit_logged: bool) -> dict:
+    return {
+        "audit_logged": audit_logged,
+        "audit_error": "" if audit_logged else AUDIT_NOT_PERSISTED_MSG,
+    }
+
+
+def _write_query_log(job, instance_name, effect_row, cost_time, db_type=None) -> bool:
     """Mirror the sync path's QueryLog for async MQ reads (Codex #4).
 
     Without this, sub/get executed through the mq-jobs endpoint never reach
-    execute_sql_query, so they are absent from query history/audit. Logging
-    must never break the job itself.
+    execute_sql_query, so they are absent from query history/audit. Returns
+    whether the record was persisted; a failure must not change the query's
+    own outcome, but the caller surfaces it on the job.
     """
     try:
+        _discard_stale_db_connection()
         user = get_user_model().objects.filter(pk=job.get("user_id")).first()
         # Redact any password connection flags the user wrote into the command
         # (they are ignored for execution) so broker passwords do not leak into
@@ -278,7 +303,9 @@ def _write_query_log(job, instance_name, effect_row, cost_time, db_type=None) ->
             masking=False,
         )
     except Exception as exc:
-        logger.warning("MQ 查询日志写入失败：%s", exc)
+        logger.error("MQ 查询日志写入失败：%s", exc)
+        return False
+    return True
 
 
 def run_mq_query_job(job_id: str) -> None:
@@ -317,6 +344,7 @@ def run_mq_query_job(job_id: str) -> None:
 
     instance_name = ""
     db_type = ""
+    audit_logged = None
     query_started = time.monotonic()
     try:
         instance = Instance.objects.get(pk=job["instance_id"])
@@ -402,6 +430,16 @@ def run_mq_query_job(job_id: str) -> None:
         else:
             raise ValueError("仅 MQTT/RabbitMQ 支持异步查询任务")
 
+        # Persist the audit record before publishing the terminal status so a
+        # client that stops polling at "done" still sees whether it was written.
+        audit_logged = _write_query_log(
+            job,
+            instance_name,
+            effect_row=len(result.rows or []),
+            cost_time=round(time.monotonic() - query_started, 3),
+            db_type=db_type,
+        )
+
         def finalize(current):
             current["column_list"] = list(result.column_list or [])
             # Prefer engine rows as authoritative. On an engine error the
@@ -412,6 +450,7 @@ def run_mq_query_job(job_id: str) -> None:
             current["rows"] = list(result.rows or current.get("rows") or [])
             current["warning"] = result.warning or ""
             current["error"] = result.error or ""
+            current.update(_audit_fields(audit_logged))
             if _is_cancelled(job_id, current):
                 current["cancel"] = True
                 current["status"] = "cancelled"
@@ -421,18 +460,20 @@ def run_mq_query_job(job_id: str) -> None:
                 current["status"] = "done"
 
         _update_job(job_id, finalize, ttl)
-        _write_query_log(
-            job,
-            instance_name,
-            effect_row=len(result.rows or []),
-            cost_time=round(time.monotonic() - query_started, 3),
-            db_type=db_type,
-        )
     except Exception as exc:
         logger.warning("mq query job failed: %s %s", job_id, exc)
+        if audit_logged is None:
+            audit_logged = _write_query_log(
+                job,
+                instance_name,
+                effect_row=0,
+                cost_time=round(time.monotonic() - query_started, 3),
+                db_type=db_type,
+            )
 
         def mark_failed(current):
             current["error"] = str(exc)
+            current.update(_audit_fields(audit_logged))
             if _is_cancelled(job_id, current):
                 current["cancel"] = True
                 current["status"] = "cancelled"
@@ -443,10 +484,3 @@ def run_mq_query_job(job_id: str) -> None:
             _update_job(job_id, mark_failed, ttl)
         except KeyError:
             pass
-        _write_query_log(
-            job,
-            instance_name,
-            effect_row=0,
-            cost_time=round(time.monotonic() - query_started, 3),
-            db_type=db_type,
-        )
