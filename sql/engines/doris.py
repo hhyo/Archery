@@ -22,6 +22,12 @@ class DorisEngine(MysqlEngine):
     auto_backup = False
 
     @property
+    def seconds_behind_master(self):
+        # MySQL replication status does not apply to Doris. Reading it can
+        # close the selected-database connection while fetching server_version.
+        return None
+
+    @property
     def server_version(self):
         sql = "show frontends"
         result = self.query(sql=sql)
