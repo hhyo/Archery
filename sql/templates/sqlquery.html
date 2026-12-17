@@ -1209,6 +1209,15 @@
             });
         }
 
+        // 当前激活的执行结果页可复用时返回其编号；MQ 异步任务的结果页不复用，
+        // 否则同一批次里的同步语句会覆盖已收到的消息
+        function reusableResultTabN(active_li_id, active_li_title) {
+            if (active_li_title.match(/^执行结果\d$/) && !$("#" + active_li_id).attr("data-mq-job")) {
+                return active_li_id.split("execute_result_tab")[1];
+            }
+            return null;
+        }
+
         // 展示数据
         function display_data(data, target='') {
             var result = data.data;
@@ -1240,8 +1249,8 @@
                     }
                 }
                 // 执行结果页默认不新增
-                else if (active_li_title.match(/^执行结果\d$/)) {
-                    n = active_li_id.split("execute_result_tab")[1];
+                else if (reusableResultTabN(active_li_id, active_li_title) !== null) {
+                    n = reusableResultTabN(active_li_id, active_li_title);
                 } else {
                     tab_add();
                     n = sessionStorage.getItem('tab_num');
@@ -1443,8 +1452,8 @@
 
             } else {
                 //查询报错失败信息
-                if (active_li_title.match(/^执行结果\d$/)) {
-                    n = active_li_id.split("execute_result_tab")[1];
+                if (reusableResultTabN(active_li_id, active_li_title) !== null) {
+                    n = reusableResultTabN(active_li_id, active_li_title);
                 } else {
                     tab_add();
                     n = sessionStorage.getItem('tab_num');
@@ -1801,6 +1810,7 @@
                 }
                 tab_add();
                 var tabN = sessionStorage.getItem('tab_num');
+                $("#execute_result_tab" + tabN).attr("data-mq-job", data.job_id);
                 mqJobs[data.job_id] = {
                     tabN: tabN,
                     sql_line: line,

@@ -87,6 +87,17 @@ def test_mq_poll_interval_has_no_ceiling():
     assert "MQ_POLL_MAX_INTERVAL_MS" not in query
 
 
+def test_sync_results_never_reuse_mq_job_tabs():
+    """A synchronous line in an MQ batch must not overwrite the tab that shows
+    an async job's received messages."""
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    assert '.attr("data-mq-job", data.job_id)' in query
+    start = query.index("function display_data(")
+    body = query[start : query.index("function display_mq_job_result(")]
+    assert body.count("reusableResultTabN(active_li_id, active_li_title)") >= 4
+    assert 'n = active_li_id.split("execute_result_tab")[1]' not in body
+
+
 def test_system_settings_page_submits_mq_timeout_keys():
     """Saving system settings goes through SysConfig.replace(), which purges
     every key the page does not submit, so each documented MQ timeout needs a
