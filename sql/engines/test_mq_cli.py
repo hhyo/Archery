@@ -5,6 +5,7 @@ from sql.engines.mq_cli import (
     MAX_MESSAGE_BYTES,
     parse_mqtt_line,
     parse_rabbitmq_line,
+    rabbitmq_review_sql,
     redact_mq_credentials,
     split_mq_lines,
     truncate_payload,
@@ -70,6 +71,26 @@ def test_old_dsl_rejected():
         parse_mqtt_line('publish archery/test "hello"')
     with pytest.raises(ValueError):
         parse_rabbitmq_line("basic_get q1")
+
+
+def test_rabbitmq_review_sql_drops_binary_and_conn_flags():
+    assert (
+        rabbitmq_review_sql("rabbitmqadmin -H 127.0.0.1 delete queue name=orders")
+        == "delete queue name=orders"
+    )
+    assert (
+        rabbitmq_review_sql(
+            'rabbitmqadmin -u "user name" -p secret delete queue name=orders;'
+        )
+        == "delete queue name=orders"
+    )
+    assert (
+        rabbitmq_review_sql('rabbitmqadmin publish routing_key=q payload="hello world"')
+        == 'publish routing_key=q payload="hello world"'
+    )
+    assert (
+        rabbitmq_review_sql("delete queue name=orders;") == "delete queue name=orders;"
+    )
 
 
 def test_rabbitmq_leading_conn_flags_ignored():

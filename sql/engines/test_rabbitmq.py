@@ -123,6 +123,30 @@ class TestRabbitmqEngine(TestCase):
         )
         self.assertEqual(result.rows[0].errlevel, 2)
 
+    def test_execute_check_review_sql_keeps_delete_visible_to_auto_review(self):
+        """A rabbitmqadmin / connection-flag prefix must not hide ^delete."""
+        import re
+
+        engine = RabbitmqEngine(instance=self.ins)
+        pattern = re.compile(
+            r"^alter|^create|^drop|^truncate|^rename|^delete|^del"
+            r"|^flushdb|^flushall|^lpop|^rpop",
+            re.I,
+        )
+        prefixed = engine.execute_check(
+            sql="rabbitmqadmin -H 127.0.0.1 -u guest -p guest delete queue name=orders"
+        )
+        bare = engine.execute_check(sql="delete queue name=orders")
+        self.assertEqual(prefixed.rows[0].errlevel, 0)
+        self.assertEqual(prefixed.rows[0].sql, "delete queue name=orders")
+        self.assertEqual(bare.rows[0].sql, "delete queue name=orders")
+        self.assertIsNotNone(pattern.match(prefixed.rows[0].sql))
+        self.assertIsNotNone(pattern.match(bare.rows[0].sql))
+        publish = engine.execute_check(
+            sql='rabbitmqadmin publish routing_key=q payload="hello"'
+        )
+        self.assertFalse(pattern.match(publish.rows[0].sql))
+
     def test_execute_check_rejects_get(self):
         engine = RabbitmqEngine(instance=self.ins)
         result = engine.execute_check(sql="get queue=myqueue count=1")

@@ -116,6 +116,53 @@ def _skip_leading_conn_flags(
     return tokens[i:]
 
 
+def _drop_leading_shell_words(text: str, count: int) -> str:
+    """Return ``text`` with ``count`` leading POSIX shell words removed.
+
+    The remainder keeps the user's original spelling and quotes. shlex's
+    stream position lands on the next word, so this does not re-quote.
+    """
+    if count <= 0:
+        return text
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    for _ in range(count):
+        token = lexer.get_token()
+        if token == lexer.eof:
+            return text
+    rest = text[lexer.instream.tell() :]
+    return rest.lstrip()
+
+
+def rabbitmq_review_sql(line: str) -> str:
+    """Command text the auto-review regex should see.
+
+    ``AuditV2.is_auto_review`` matches an anchored pattern (the default
+    includes ``^delete``) against the stored review SQL. The parser also
+    accepts an optional ``rabbitmqadmin`` binary and leading connection
+    flags, so ``rabbitmqadmin -H 127.0.0.1 delete queue name=orders`` would
+    miss ``^delete`` and be auto-approved. Drop that prefix and keep the
+    action onward, with the original spelling of the rest.
+    """
+    stripped = _strip_statement_terminator(line).strip()
+    try:
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError:
+        return line
+    if not tokens:
+        return line
+    binary = 0
+    if tokens[0] == "rabbitmqadmin":
+        binary = 1
+        tokens = tokens[1:]
+    kept = _skip_leading_conn_flags(tokens, RABBITMQ_CONN_FLAGS)
+    dropped = binary + (len(tokens) - len(kept))
+    if dropped <= 0:
+        return line
+    return _drop_leading_shell_words(stripped, dropped)
+
+
 def _strip_statement_terminator(line: str) -> str:
     """Drop a single trailing SQL terminator (`;`).
 

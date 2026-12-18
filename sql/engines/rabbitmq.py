@@ -10,7 +10,7 @@ from pika.credentials import ExternalCredentials
 from common.utils.timer import FuncTimer
 from . import EngineBase
 from .models import ResultSet, ReviewResult, ReviewSet
-from .mq_cli import parse_rabbitmq_line, split_mq_lines
+from .mq_cli import parse_rabbitmq_line, rabbitmq_review_sql, split_mq_lines
 
 logger = logging.getLogger("default")
 
@@ -300,6 +300,10 @@ class RabbitmqEngine(EngineBase):
         for line, statement in enumerate(statements, start=1):
             try:
                 cmd = parse_rabbitmq_line(statement)
+                # Store the command from the action onward. A leading
+                # `rabbitmqadmin` or connection flags would hide `delete`
+                # from the anchored auto-review regex and skip approval.
+                review_sql = rabbitmq_review_sql(statement)
                 if cmd.action in {"get", "list", "help"}:
                     errlevel = 2
                     status = "Audit failed"
@@ -310,6 +314,7 @@ class RabbitmqEngine(EngineBase):
                     status = "Audit completed"
                     message = "暂不支持显示影响行数"
             except ValueError:
+                review_sql = statement
                 errlevel = 2
                 status = "Audit failed"
                 message = "禁止执行该命令！"
@@ -320,7 +325,7 @@ class RabbitmqEngine(EngineBase):
                     errlevel=errlevel,
                     stagestatus=status,
                     errormessage=message,
-                    sql=statement,
+                    sql=review_sql,
                     affected_rows=0,
                     execute_time=0,
                 )
