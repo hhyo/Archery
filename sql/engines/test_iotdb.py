@@ -996,6 +996,97 @@ def test_execute_check_accepts_ddl_dml_and_comments():
     assert all(row.errlevel == 0 for row in result.rows)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD) junk;",
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD) COMMENT 'ok' junk;",
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD) WITH (TTL = 1000) junk;",
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD,);",
+        "CREATE DATABASE new_db WITH (TTL);",
+        "CREATE DATABASE new_db WITH (TTL = 1000) junk;",
+        "CREATE DATABASE new_db WITH (TTL = 1000,);",
+        "ALTER DATABASE demo SET PROPERTIES garbage;",
+        "ALTER DATABASE demo SET PROPERTIES TTL = 1000 junk;",
+        "ALTER TABLE demo.sensor SET PROPERTIES garbage;",
+        "ALTER TABLE demo.sensor SET PROPERTIES TTL = 1000 junk;",
+        "ALTER TABLE demo.sensor ADD COLUMN x INT32 FIELD junk;",
+        "ALTER TABLE demo.sensor ADD COLUMN x TAG junk;",
+        "COMMENT ON TABLE demo.sensor IS 'ok' junk;",
+        "COMMENT ON COLUMN demo.sensor.x IS 'ok' junk;",
+    ],
+)
+def test_execute_check_rejects_malformed_ddl_tails(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    assert "语法不正确" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE TABLE demo.new_sensor (x UNKNOWN_TYPE);",
+        "ALTER TABLE demo.sensor ADD COLUMN x FIELD;",
+    ],
+)
+def test_execute_check_rejects_invalid_column_definitions(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    assert "语法不正确" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_accepts_detailed_ddl_options_and_column_definitions():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            CREATE TABLE demo.new_table (
+                time TIMESTAMP TIME,
+                tag_id STRING TAG COMMENT 'tag, one',
+                attr STRING ATTRIBUTE,
+                flag ATTRIBUTE,
+                value INT32 FIELD,
+                reading DOUBLE FIELD COMMENT 'value'
+            ) DEFAULT CHARSET utf8 COMMENT 'table comment'
+              WITH (TTL = 1000, need_last_cache = false);
+            ALTER TABLE demo.sensor
+                ADD COLUMN IF NOT EXISTS tag2 TAG COMMENT 'tag2';
+            ALTER TABLE demo.sensor
+                ADD COLUMN IF NOT EXISTS attr2 STRING ATTRIBUTE CHARSET utf8;
+            ALTER TABLE demo.sensor
+                SET PROPERTIES TTL = 1000, need_last_cache = false;
+            ALTER DATABASE demo
+                SET PROPERTIES TTL = 1000, need_last_cache = false;
+            CREATE DATABASE IF NOT EXISTS demo
+                WITH (TTL = 1000, need_last_cache = false);
+        """,
+    )
+
+    assert result.error_count == 0
+    assert len(result.rows) == 6
+    assert all(row.errlevel == 0 for row in result.rows)
+
+
 def test_execute_check_accepts_quoted_table_name_with_dot():
     engine = make_audit_engine(
         databases=("information_schema", "demo"),
