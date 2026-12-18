@@ -14,6 +14,7 @@ import time
 
 from django.utils.translation import gettext as _
 
+import pymysql
 import simplejson as json
 from django.conf import settings
 from django.contrib.auth.decorators import permission_required
@@ -342,7 +343,14 @@ def add_archive_task(archive_ids=None):
 
 def _archive_charset(instance, db_name, table_name):
     engine = get_engine(instance)
-    conn = engine.get_connection()
+    # Keep the metadata lookup on TCP even when the configured host is localhost.
+    conn = pymysql.connect(
+        host=engine.host,
+        port=engine.port,
+        user=engine.user,
+        password=engine.password,
+        charset=engine.instance.charset or "utf8mb4",
+    )
     try:
         with conn.cursor() as cursor:
             cursor.execute(
@@ -364,7 +372,7 @@ def _archive_charset(instance, db_name, table_name):
             collation, db_charset = row
             return collation.partition("_")[0] if collation else db_charset
     finally:
-        engine.close()
+        conn.close()
 
 
 def archive(archive_id):
