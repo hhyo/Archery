@@ -1085,10 +1085,11 @@ def test_execute_workflow_stops_after_failed_statement(mock_execute, engine):
     assert [row.stagestatus for row in result.rows] == [
         "Execute Successfully",
         "Execute Failed",
-        "Audit completed",
+        "Not Executed",
     ]
     assert result.rows[0].affected_rows == 2
     assert "execute failed" in result.rows[1].errormessage
+    assert "已执行的语句不会自动回滚" in result.rows[1].errormessage
     assert result.rows[2].errormessage == "前序语句失败, 未执行"
 
 
