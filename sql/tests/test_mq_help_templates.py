@@ -120,6 +120,18 @@ def test_mq_action_token_uses_shell_words():
     body = query[start : query.index("function isMqAsyncLine(")]
     assert "splitMqShellWords(line)" in body
     assert "split(/\\s+/)" not in body
+    splitter = query[query.index("function splitMqShellWords(") : start]
+    assert "inWord" in splitter
+    assert "if (current.length)" not in splitter
+
+
+def test_missing_mq_job_stops_polling():
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    start = query.index("function startMqPoll(")
+    body = query[start : query.index("function selectedQueryTarget(")]
+    assert "xhr.status === 404" in body
+    assert "finishMqQuerySession()" in body
+    assert "任务不存在或已过期" in body
 
 
 def test_sync_line_restores_stop_mode_while_jobs_remain():

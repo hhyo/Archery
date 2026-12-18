@@ -1516,11 +1516,14 @@
 
         // POSIX-ish shell words so a quoted connection value cannot be split
         // into the action. `mqttx -P "two words" sub -t demo` must route as
-        // `sub`, matching shlex on the backend.
+        // `sub`, matching shlex on the backend. An opening quote starts a
+        // word even when the value is empty (`-P ""`), otherwise the next
+        // token (`sub`) is consumed as the flag value.
         function splitMqShellWords(line) {
             var words = [];
             var current = '';
             var quote = '';
+            var inWord = false;
             var s = String(line || '').trim();
             var i;
             for (i = 0; i < s.length; i++) {
@@ -1539,22 +1542,26 @@
                 if (ch === '\\' && i + 1 < s.length) {
                     i += 1;
                     current += s.charAt(i);
+                    inWord = true;
                     continue;
                 }
                 if (ch === '"' || ch === "'") {
                     quote = ch;
+                    inWord = true;
                     continue;
                 }
                 if (ch === ' ' || ch === '\t') {
-                    if (current.length) {
+                    if (inWord) {
                         words.push(current);
                         current = '';
+                        inWord = false;
                     }
                     continue;
                 }
                 current += ch;
+                inWord = true;
             }
-            if (current.length) {
+            if (inWord) {
                 words.push(current);
             }
             return words;
@@ -1833,6 +1840,25 @@
                     scheduleNext(mqPollIntervalMs());
                 }).fail(function (xhr) {
                     if (!mqJobs[jobId]) {
+                        return;
+                    }
+                    // 404 means the cached job is gone. Retrying cannot bring
+                    // it back and would leave Stop up for the rest of the page.
+                    if (xhr && xhr.status === 404) {
+                        var lost = mqJobs[jobId];
+                        clearMqPollTimer(jobId);
+                        delete mqJobs[jobId];
+                        if (lost && ownsResultTab(jobId, lost.tabN)) {
+                            display_mq_job_result({
+                                status: 'failed',
+                                error: (xhr.responseJSON && xhr.responseJSON.msg) || '任务不存在或已过期',
+                                column_list: [],
+                                rows: []
+                            }, lost.tabN);
+                        }
+                        if (!hasActiveMqJobs()) {
+                            finishMqQuerySession();
+                        }
                         return;
                     }
                     // Back off harder on 429 so cancel can still get through.
