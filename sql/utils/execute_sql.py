@@ -16,6 +16,57 @@ from sql.offlinedownload import OffLineDownLoad
 logger = logging.getLogger("default")
 
 
+def _format_execution_row_ids(ids):
+    shown = "、".join(f"第{row_id}条" for row_id in ids[:10])
+    if len(ids) > 10:
+        shown += "、..."
+    return shown
+
+
+def summarize_execution_result(execute_result):
+    """Summarize per-statement execution status for the workflow audit log."""
+    rows = getattr(execute_result, "rows", None) or []
+    if not rows:
+        return ""
+
+    executed, failed, warning, unexecuted = [], [], [], []
+    for position, row in enumerate(rows, start=1):
+        row_id = getattr(row, "id", None) or position
+        try:
+            errlevel = int(getattr(row, "errlevel", 0) or 0)
+        except (TypeError, ValueError):
+            errlevel = 0
+        errormessage = str(getattr(row, "errormessage", "") or "")
+        stagestatus = str(getattr(row, "stagestatus", "") or "")
+
+        if errlevel >= 2:
+            failed.append(row_id)
+        elif "未执行" in errormessage or stagestatus in (
+            "Not Executed",
+            "Audit completed",
+        ):
+            unexecuted.append(row_id)
+        elif errlevel == 1:
+            warning.append(row_id)
+        else:
+            executed.append(row_id)
+
+    def describe(label, ids):
+        detail = f"{label} {len(ids)} 条"
+        if ids:
+            detail += f"（{_format_execution_row_ids(ids)}）"
+        return detail
+
+    parts = [
+        describe("已执行", executed),
+        describe("失败", failed),
+        describe("未执行", unexecuted),
+    ]
+    if warning:
+        parts.append(describe("告警", warning))
+    return "执行明细：" + "，".join(parts) + "。已执行的语句不会自动回滚。"
+
+
 def execute(workflow_id, user=None):
     """为延时或异步任务准备的execute, 传入工单ID和执行人信息"""
     # 使用当前读防止重复执行
@@ -65,6 +116,7 @@ def execute_callback(task):
 
     workflow.finish_time = task.stopped
 
+    execution_detail = ""
     if not task.success:
         # 不成功会返回错误堆栈信息，构造一个错误信息
         workflow.status = "workflow_exception"
@@ -81,6 +133,7 @@ def execute_callback(task):
     elif task.result.warning or task.result.error:
         execute_result = task.result
         workflow.status = "workflow_exception"
+        execution_detail = summarize_execution_result(execute_result)
     else:
         execute_result = task.result
         workflow.status = "workflow_finish"
@@ -101,11 +154,14 @@ def execute_callback(task):
     audit_id = Audit.detail_by_workflow_id(
         workflow_id=workflow_id, workflow_type=WorkflowType.SQL_REVIEW
     ).audit_id
+    execution_info = "执行结果：{}".format(workflow.get_status_display())
+    if execution_detail:
+        execution_info = f"{execution_info}；{execution_detail}"
     Audit.add_log(
         audit_id=audit_id,
         operation_type=6,
         operation_type_desc="执行结束",
-        operation_info="执行结果：{}".format(workflow.get_status_display()),
+        operation_info=execution_info,
         operator="",
         operator_display="系统",
     )
