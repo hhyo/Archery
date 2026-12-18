@@ -503,7 +503,7 @@ def test_run_mq_query_job_passes_ackmode_to_run_get(
         query_user,
         rabbitmq_instance.id,
         "/",
-        "get queue=demo.q count=1 ackmode=reject_requeue_true",
+        "get queue=demo.q count=1 ackmode=ack_requeue_true",
     )["job_id"]
     captured = {}
 
@@ -523,7 +523,7 @@ def test_run_mq_query_job_passes_ackmode_to_run_get(
     svc.run_mq_query_job(job_id)
     assert captured["queue"] == "demo.q"
     assert captured["count"] == 1
-    assert captured["ackmode"] == "reject_requeue_true"
+    assert captured["ackmode"] == "ack_requeue_true"
     job = svc.get_mq_query_job(query_user, job_id)
     assert job["status"] == "done"
 
@@ -874,15 +874,16 @@ def test_query_log_redacts_mqtt_password(mqtt_instance, query_user, monkeypatch)
 @pytest.mark.django_db
 def test_create_rejects_destructive_ackmode(rabbitmq_instance, query_user, monkeypatch):
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    for ackmode in ("ack_requeue_false", "reject_requeue_false"):
-        with pytest.raises(ValueError, match="回队模式"):
+    # reject_requeue_true counts towards a quorum queue's delivery-limit.
+    for ackmode in ("ack_requeue_false", "reject_requeue_false", "reject_requeue_true"):
+        with pytest.raises(ValueError, match="ack_requeue_true"):
             svc.create_mq_query_job(
                 query_user,
                 rabbitmq_instance.id,
                 "/",
                 f"get queue=q ackmode={ackmode}",
             )
-    # requeue modes are still allowed on the query path
+    # nack-requeue is still allowed on the query path
     job_id = svc.create_mq_query_job(
         query_user, rabbitmq_instance.id, "/", "get queue=q ackmode=ack_requeue_true"
     )["job_id"]

@@ -33,6 +33,12 @@ RABBITMQ_HELP_ROWS = [
 DEFAULT_QUERY_TIMEOUT_SEC = 60
 MAX_QUERY_TIMEOUT_SEC = 3600
 MAX_GET_COUNT = 100
+# get is a read-only query, so only nack-requeue is allowed: ack/reject without
+# requeue remove messages, and basic.reject(requeue=True) counts as a failed
+# delivery towards a quorum queue's delivery-limit (default 20 since 4.0), past
+# which the message is dropped or dead-lettered.
+QUERY_ACKMODE = "ack_requeue_true"
+QUERY_ACKMODE_ONLY_MSG = "查询仅支持 ackmode=ack_requeue_true"
 # Bound for the publisher-confirm wait. socket_timeout only covers connection
 # setup and blocked_connection_timeout only covers Connection.Blocked; a broker
 # that keeps heartbeating but withholds Basic.Ack (e.g. a quorum queue without
@@ -190,6 +196,8 @@ class RabbitmqEngine(EngineBase):
         count = cmd.args.get("count", 1)
         if not isinstance(count, int) or count <= 0:
             raise ValueError("count 必须为正整数")
+        if cmd.args.get("ackmode", QUERY_ACKMODE) != QUERY_ACKMODE:
+            raise ValueError(QUERY_ACKMODE_ONLY_MSG)
 
     @classmethod
     def _validate_write_command(cls, cmd):

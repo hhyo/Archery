@@ -353,7 +353,23 @@ class TestRabbitmqEngine(TestCase):
         mock_ch.basic_reject.assert_called_once_with(delivery_tag=7, requeue=False)
 
     @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_query_passes_ackmode_to_run_get(self, mock_conn_cls):
+    def test_query_rejects_ackmodes_that_can_remove_messages(self, mock_conn_cls):
+        """get is read-only: ack/reject without requeue delete the message, and
+        reject with requeue counts towards a quorum queue's delivery-limit."""
+        engine = RabbitmqEngine(instance=self.ins)
+        for ackmode in (
+            "ack_requeue_false",
+            "reject_requeue_false",
+            "reject_requeue_true",
+        ):
+            sql = f"get queue=q count=1 ackmode={ackmode}"
+            self.assertTrue(engine.query_check(sql=sql)["bad_query"], ackmode)
+            result = engine.query(sql=sql)
+            self.assertIn("ack_requeue_true", result.error, ackmode)
+        mock_conn_cls.assert_not_called()
+
+    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
+    def test_query_nacks_with_requeue(self, mock_conn_cls):
         mock_conn = MagicMock()
         mock_ch = MagicMock()
         mock_conn.channel.return_value = mock_ch
@@ -363,9 +379,11 @@ class TestRabbitmqEngine(TestCase):
         mock_ch.basic_get.return_value = (method, MagicMock(), b"x")
         engine = RabbitmqEngine(instance=self.ins)
 
-        engine.query(sql="get queue=q count=1 ackmode=ack_requeue_false")
+        engine.query(sql="get queue=q count=1 ackmode=ack_requeue_true")
 
-        mock_ch.basic_ack.assert_called_once_with(delivery_tag=1)
+        mock_ch.basic_nack.assert_called_once_with(delivery_tag=1, requeue=True)
+        mock_ch.basic_ack.assert_not_called()
+        mock_ch.basic_reject.assert_not_called()
 
     @patch("sql.engines.rabbitmq.pika.BlockingConnection")
     def test_execute_workflow_publish(self, mock_conn_cls):
