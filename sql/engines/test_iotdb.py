@@ -10,7 +10,7 @@ from iotdb.utils.Field import Field
 from iotdb.utils.IoTDBConstants import TSDataType
 from iotdb.utils.RowRecord import RowRecord
 
-from sql.engines import engine_map
+from sql.engines import engine_map, get_workflow_engine_map
 from sql.engines.iotdb import IoTDBEngine
 from sql.engines.models import ResultSet
 from sql_api.renderers import SimpleJSONRenderer
@@ -100,6 +100,10 @@ def test_engine_base_info(engine):
 def test_engine_is_registered(engine):
     assert engine_map.get("iotdb") is IoTDBEngine
     assert engine.auto_backup is False
+
+
+def test_workflow_engine_map_includes_iotdb():
+    assert get_workflow_engine_map().get("iotdb") is IoTDBEngine
 
 
 @patch("sql.engines.iotdb.TableSession")

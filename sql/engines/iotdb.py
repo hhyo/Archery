@@ -286,6 +286,8 @@ class IoTDBEngine(EngineBase):
     test_query = "SHOW DATABASES"
     name = "IoTDB"
     info = "Apache IoTDB engine (Table model)"
+    # 工单语句逐条执行、逐条生效；中途失败时，此前已执行的语句不会回滚。
+    commits_each_statement = True
 
     _DEFAULT_FETCH_SIZE = 5000
     _CONNECTION_TIMEOUT_MS = 10000
