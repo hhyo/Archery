@@ -40,9 +40,9 @@
 | OpenSearch | √ | ×  | √  | × | × | × | × | × | × | × |
 | Memcached  | √ | ×  | √  | × | × | × | × | × | × | × |
 | TDengine   | √ | √  | √  | × | × | × | √ | × | × | × |
-| IoTDB      | √ | ×  | ×  | × | × | × | × | × | × | × |
+| IoTDB      | √ | √  | √  | × | × | × | × | × | × | × |
 
-> IoTDB 通过原生客户端（默认端口 6667）支持 2.0.x Table 模型的只读 SQL 查询（SELECT/SHOW/DESC/DESCRIBE），不支持 Tree 模型、SQL 上线/执行等能力。
+> IoTDB 通过原生客户端（默认端口 6667）支持 2.0.x Table 模型的 SQL 查询与 SQL 上线，SQL 上线支持数据库/表 DDL 及 INSERT/UPDATE/DELETE；不支持 Tree 模型、备份、会话管理等能力，且不支持跨语句事务回滚。
 
 
 快速开始
@@ -142,4 +142,3 @@ pytest -q sql common sql_api
 - [goInception](https://github.com/hanchuanchuan/goInception) 一个集审核、执行、备份及生成回滚语句于一身的MySQL运维工具
 - [JetBrains Open Source](https://www.jetbrains.com/zh-cn/opensource/?from=archery) 为项目提供免费的 IDE 授权  
   [<img src="https://resources.jetbrains.com/storage/products/company/brand/logos/jb_beam.png" width="200"/>](https://www.jetbrains.com/opensource/)
-
