@@ -1120,8 +1120,12 @@ class OracleEngine(EngineBase):
 
         line = 1
         statement = None
+        metadata_ok = True
+        backup_ok = False
+        is_11g = False
         try:
             conn = self.get_connection()
+            is_11g = workflow.is_backup and conn.version.split(".", 1)[0] == "11"
             cursor = conn.cursor()
             conn.current_schema = workflow.db_name
             # 获取执行工单时间，用于备份SQL的日志挖掘起始时间
@@ -1143,7 +1147,8 @@ class OracleEngine(EngineBase):
                     and owner='{workflow.db_name}'
                                         """
                     cursor.execute(back_obj_sql)
-                    metdata_back_flag = self.metdata_backup(workflow, cursor, statement)
+                    if not self.metdata_backup(workflow, cursor, statement):
+                        metadata_ok = False
 
                 with FuncTimer() as t:
                     if statement != "":
@@ -1238,16 +1243,26 @@ class OracleEngine(EngineBase):
                     cursor.execute(f"select sysdate from dual")
                     rows = cursor.fetchone()
                     end_time = rows[0]
-                    self.backup(
+                    backup_ok = self.backup(
                         workflow,
                         cursor=cursor,
                         begin_time=begin_time,
                         end_time=end_time,
+                        execute_rows=execute_result.rows,
                     )
                 except Exception as e:
                     logger.error(
                         f"Oracle工单备份异常，工单id：{workflow.id}， 错误信息：{traceback.format_exc()}"
                     )
+                # 表定义和日志分开备份。失败标记随执行结果保存，不改变工单的执行状态。
+                if is_11g and execute_result.rows and not (metadata_ok and backup_ok):
+                    first = execute_result.rows[0]
+                    first.oracle_rollback_unavailable = True
+                    # 复用工单的“审核/执行信息”栏，保留 SQL 自身的报错。
+                    message = "回滚不可用：备份不完整"
+                    if first.errlevel:
+                        message = f"{first.errormessage}\n{message}"
+                    first.errormessage = message
             if close_conn:
                 self.close()
         return execute_result
@@ -1256,7 +1271,7 @@ class OracleEngine(EngineBase):
         cursor.execute(logmnr_start_sql)
         try:
             # 保留 redo 缺口标记，其余记录只读取当前工单会话。
-            cursor.execute("""select sql_redo, sql_undo, csf, status
+            cursor.execute("""select sql_redo, sql_undo, csf, status, operation_code
                 from v$logmnr_contents
                 where operation_code = 34 or (
                     seg_owner not in ('SYS')
@@ -1269,7 +1284,9 @@ class OracleEngine(EngineBase):
             redo_parts = []
             undo_parts = []
             # CSF 为 1 表示语句还有分片，拼接完整后按执行顺序的倒序保存。
-            for redo, undo, continued, status in cursor:
+            for redo, undo, continued, status, operation_code in cursor:
+                if operation_code == 34:
+                    raise ValueError("Oracle 11g LogMiner 检测到 redo 缺口")
                 if status != 0:
                     raise ValueError(
                         f"Oracle 11g LogMiner 回滚记录无效 (STATUS={status})"
@@ -1277,7 +1294,11 @@ class OracleEngine(EngineBase):
                 redo_parts.append(redo or "")
                 undo_parts.append(undo or "")
                 if not continued:
-                    rows.append(("".join(redo_parts), "".join(undo_parts) or " "))
+                    undo_sql = "".join(undo_parts)
+                    # 只检查已拼接的增删改记录，其他日志允许没有反向 SQL。
+                    if operation_code in (1, 2, 3) and not undo_sql.strip():
+                        raise ValueError("Oracle 11g DML 缺少回滚 SQL")
+                    rows.append(("".join(redo_parts), undo_sql or " "))
                     redo_parts.clear()
                     undo_parts.clear()
             if redo_parts:
@@ -1287,12 +1308,13 @@ class OracleEngine(EngineBase):
         finally:
             cursor.execute(logmnr_end_sql)
 
-    def backup(self, workflow, cursor, begin_time, end_time):
+    def backup(self, workflow, cursor, begin_time, end_time, execute_rows=()):
         """
         :param workflow: 工单对象，作为备份记录与工单的关联列
         :param cursor: 执行SQL的当前会话游标
         :param begin_time: 执行SQL开始时间
         :param end_time: 执行SQL结束时间
+        :param execute_rows: 用于确认工单只包含 DML
         :return:
         """
         # add Jan.song 2020402
@@ -1324,8 +1346,17 @@ class OracleEngine(EngineBase):
             logmnr_end_sql = f"""begin
                                     dbms_logmnr.end_logmnr;
                                  end;"""
-            # 11g 工单直接拼接 SQL 分片，避免 XML 聚合和逐条写入。
-            if cursor.connection.version.split(".", 1)[0] == "11":
+            # 审核默认类型也可能包含 PL/SQL，只对明确的 11g 纯 DML 拼接分片并批量写入。
+            is_11g = cursor.connection.version.split(".", 1)[0] == "11"
+            if (
+                is_11g
+                and workflow.syntax_type == 2
+                and execute_rows
+                and all(
+                    re.match(r"\s*(insert|update|delete|merge)\b", row.sql, re.I)
+                    for row in execute_rows
+                )
+            ):
                 rows = self._mine_11g_rollback(cursor, logmnr_start_sql, logmnr_end_sql)
                 if rows:
                     # 全部分片读取成功后再写入，连接关闭时撤销未提交的备份。
@@ -1337,18 +1368,27 @@ class OracleEngine(EngineBase):
                     conn.commit()
                 return True
 
+            # 11g 的缺口记录可能没有会话信息，原 XML 聚合也需保留缺口标记。
+            gap_column = (
+                ", count(case when operation_code = 34 then 1 end)" if is_11g else ""
+            )
+            gap_filter = "or operation_code = 34" if is_11g else ""
             undo_sql = f"""select 
                            xmlagg(xmlparse(content sql_redo wellformed)  order by  scn,rs_id,ssn,rownum).getclobval() ,
                            xmlagg(xmlparse(content sql_undo wellformed)  order by  scn,rs_id,ssn,rownum).getclobval() 
+                           {gap_column}
                            from v$logmnr_contents
                            where  SEG_OWNER not in ('SYS')
                            and session# = (select sid from v$mystat where rownum = 1)
                            and serial# = (select serial# from v$session s where s.sid = (select sid from v$mystat where rownum = 1 ))  
+                           {gap_filter}
                            group by  scn,rs_id,ssn  order by scn desc"""
             cursor.execute(logmnr_start_sql)
             cursor.execute(undo_sql)
             rows = cursor.fetchall()
             cursor.execute(logmnr_end_sql)
+            if is_11g and any(row[2] for row in rows):
+                raise ValueError("Oracle 11g LogMiner 检测到 redo 缺口")
             if len(rows) > 0:
                 for row in rows:
                     redo_sql = f"{row[0]}"
@@ -1418,8 +1458,13 @@ class OracleEngine(EngineBase):
         获取回滚语句，并且按照执行顺序倒序展示，return ['源语句'，'回滚语句']
         """
         list_execute_result = json.loads(workflow.sqlworkflowcontent.execute_result)
-        # 回滚语句倒序展示
-        list_execute_result.reverse()
+        # 查看和下载共用此入口。备份失败时，即使表定义已单独写入也不能返回部分记录。
+        if (
+            list_execute_result
+            and isinstance(list_execute_result[0], dict)
+            and list_execute_result[0].get("oracle_rollback_unavailable")
+        ):
+            raise ValueError("回滚不可用：备份不完整")
         list_backup_sql = []
         try:
             # 创建连接
