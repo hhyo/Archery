@@ -19,6 +19,7 @@ CRITICAL_DDL_REGEX_MAX_LENGTH = 2048
 CRITICAL_DDL_REGEX_TIMEOUT = 0.1
 
 _IDENTIFIER_RE = re.compile(r'\s*(?:"((?:[^"]|"")*)"|([A-Za-z_][A-Za-z0-9_]*))')
+_COLUMN_TYPE_NAMES = {data_type.name.upper() for data_type in TSDataType}
 
 
 def _read_identifier(text):
@@ -82,6 +83,201 @@ def _consume_parenthesized(text):
                 return text[1:index], text[index + 1 :]
         index += 1
     return None, text
+
+
+def _consume_string_literal(text, quote="'"):
+    """消费一个带引号的字符串，返回值和剩余文本；格式错误时返回 (None, text)。"""
+    text = text.lstrip()
+    if not text.startswith(quote):
+        return None, text
+    value = []
+    index = 1
+    while index < len(text):
+        char = text[index]
+        if char == quote:
+            if index + 1 < len(text) and text[index + 1] == quote:
+                value.append(quote)
+                index += 2
+                continue
+            return "".join(value), text[index + 1 :]
+        if char == "\\" and index + 1 < len(text):
+            value.append(text[index + 1])
+            index += 2
+            continue
+        value.append(char)
+        index += 1
+    return None, text
+
+
+def _split_top_level(text, separator=","):
+    """按顶层分隔符拆分文本，忽略引号和括号内的分隔符。"""
+    parts = []
+    start = 0
+    depth = 0
+    quote = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == separator and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+        index += 1
+    if quote is not None or depth != 0:
+        return None
+    parts.append(text[start:])
+    return parts
+
+
+def _consume_scalar_value(text):
+    text = text.lstrip()
+    if text and text[0] in ("'", '"'):
+        return _consume_string_literal(text, text[0])
+    match = re.match(r"[A-Za-z0-9_.+\-]+", text)
+    if not match:
+        return None, text
+    return match.group(0), text[match.end() :]
+
+
+def _consume_comment_value(text, allow_null=False):
+    text = text.lstrip()
+    if allow_null:
+        match = re.match(r"^null\b", text, re.I)
+        if match:
+            return text[match.end() :]
+    value, rest = _consume_string_literal(text, "'")
+    if value is None:
+        return None
+    return rest
+
+
+def _consume_charset_clause(text, allow_default=False):
+    rest = text.lstrip()
+    default_seen = False
+    if allow_default:
+        match = re.match(r"^default\b", rest, re.I)
+        if match:
+            default_seen = True
+            rest = rest[match.end() :].lstrip()
+    match = re.match(r"^(?:character\s+set|char\s+set|charset)\b", rest, re.I)
+    if not match:
+        return None if default_seen else rest
+    rest = rest[match.end() :].lstrip()
+    if rest.startswith("="):
+        rest = rest[1:].lstrip()
+    value, rest = _consume_scalar_value(rest)
+    if value is None:
+        return None
+    return rest
+
+
+def _consume_comment_clause(text):
+    rest = text.lstrip()
+    match = re.match(r"^comment\b", rest, re.I)
+    if not match:
+        return rest
+    return _consume_comment_value(rest[match.end() :], allow_null=False)
+
+
+def _consume_column_definition(text):
+    column_name, rest = _read_identifier(text)
+    if column_name is None:
+        return None
+    rest = rest.lstrip()
+    category = re.match(r"^(?:tag|attribute|time)\b", rest, re.I)
+    if category:
+        rest = rest[category.end() :]
+    else:
+        type_name, rest = _read_identifier(rest)
+        if type_name is None or type_name.upper() not in _COLUMN_TYPE_NAMES:
+            return None
+        rest = rest.lstrip()
+        category = re.match(r"^(?:tag|attribute|time|field)\b", rest, re.I)
+        if category:
+            rest = rest[category.end() :]
+    rest = _consume_charset_clause(rest)
+    if rest is None:
+        return None
+    return _consume_comment_clause(rest)
+
+
+def _consume_property_assignment(text):
+    property_name, rest = _read_identifier(text)
+    if property_name is None:
+        return None
+    rest = rest.lstrip()
+    if not rest.startswith("="):
+        return None
+    value, rest = _consume_scalar_value(rest[1:])
+    if value is None:
+        return None
+    return rest
+
+
+def _validate_column_definitions(text):
+    if not text.strip():
+        return True
+    definitions = _split_top_level(text)
+    if definitions is None:
+        return False
+    for definition in definitions:
+        definition = definition.strip()
+        if not definition:
+            return False
+        rest = _consume_column_definition(definition)
+        if rest is None or rest.strip():
+            return False
+    return True
+
+
+def _validate_property_assignments(text):
+    if not text.strip():
+        return False
+    assignments = _split_top_level(text)
+    if assignments is None:
+        return False
+    for assignment in assignments:
+        assignment = assignment.strip()
+        if not assignment:
+            return False
+        rest = _consume_property_assignment(assignment)
+        if rest is None or rest.strip():
+            return False
+    return True
+
+
+def _validate_table_options(text):
+    rest = _consume_charset_clause(text, allow_default=True)
+    if rest is None:
+        return False
+    rest = _consume_comment_clause(rest)
+    if rest is None:
+        return False
+    rest = rest.lstrip()
+    with_match = re.match(r"^with\b", rest, re.I)
+    if with_match:
+        properties, rest = _consume_parenthesized(rest[with_match.end() :])
+        if properties is None or not _validate_property_assignments(properties):
+            return False
+    return not rest.strip()
 
 
 class IoTDBEngine(EngineBase):
@@ -582,7 +778,11 @@ class IoTDBEngine(EngineBase):
                     properties, leftover = _consume_parenthesized(
                         tail[with_match.end() :]
                     )
-                    if properties is None or not properties.strip() or leftover.strip():
+                    if (
+                        properties is None
+                        or leftover.strip()
+                        or not _validate_property_assignments(properties)
+                    ):
                         return syntax_error("CREATE DATABASE 语法不正确！")
                 database = parts[0]
                 if _database_exists(database):
@@ -607,7 +807,9 @@ class IoTDBEngine(EngineBase):
                     return syntax_error("ALTER DATABASE 语法不正确！")
                 tail = rest.strip()
                 properties_match = re.match(r"^set\s+properties\b", tail, re.I)
-                if not properties_match or not tail[properties_match.end() :].strip():
+                if not properties_match or not _validate_property_assignments(
+                    tail[properties_match.end() :]
+                ):
                     return syntax_error("ALTER DATABASE 语法不正确！")
                 database = parts[0]
                 if not _database_exists(database):
@@ -647,8 +849,12 @@ class IoTDBEngine(EngineBase):
                 database, table = _resolve_table(parts)
                 if not database:
                     return syntax_error("CREATE TABLE 未指定数据库！")
-                columns, _ = _consume_parenthesized(rest)
-                if columns is None:
+                columns, tail = _consume_parenthesized(rest)
+                if (
+                    columns is None
+                    or not _validate_column_definitions(columns)
+                    or not _validate_table_options(tail)
+                ):
                     return syntax_error("CREATE TABLE 语法不正确！")
                 exists = _table_exists(database, table)
                 if exists:
@@ -689,10 +895,8 @@ class IoTDBEngine(EngineBase):
                 )
                 set_properties = re.match(r"^set\s+properties\b", action, re.I)
                 if add_column:
-                    column_name, column_tail = _read_identifier(
-                        action[add_column.end() :]
-                    )
-                    if not column_name or not column_tail.strip():
+                    column_tail = _consume_column_definition(action[add_column.end() :])
+                    if column_tail is None or column_tail.strip():
                         return syntax_error("ALTER TABLE ADD COLUMN 语法不正确！")
                 elif drop_column:
                     column_name, column_tail = _read_identifier(
@@ -701,7 +905,9 @@ class IoTDBEngine(EngineBase):
                     if not column_name or column_tail.strip():
                         return syntax_error("ALTER TABLE DROP COLUMN 语法不正确！")
                 elif set_properties:
-                    if not action[set_properties.end() :].strip():
+                    if not _validate_property_assignments(
+                        action[set_properties.end() :]
+                    ):
                         return syntax_error("ALTER TABLE SET PROPERTIES 语法不正确！")
                 else:
                     return syntax_error("不支持的 ALTER TABLE 语法！")
@@ -760,7 +966,13 @@ class IoTDBEngine(EngineBase):
                     else:
                         return syntax_error("COMMENT ON COLUMN 语法不正确！")
                 tail = rest.strip()
-                if not re.match(r"^is\b", tail, re.I) or not tail[2:].strip():
+                comment_match = re.match(r"^is\b", tail, re.I)
+                if not comment_match:
+                    return syntax_error("COMMENT ON 语法不正确！")
+                comment_rest = _consume_comment_value(
+                    tail[comment_match.end() :], allow_null=True
+                )
+                if comment_rest is None or comment_rest.strip():
                     return syntax_error("COMMENT ON 语法不正确！")
                 if not _table_exists(database, table):
                     return error("对象不存在", f"表 {database}.{table} 不存在！")
