@@ -68,114 +68,56 @@ def test_query_and_submit_contain_required_mq_help_snippets():
     assert not missing, "\n".join(missing)
 
 
-def test_mq_poll_interval_has_no_ceiling():
-    """The per-job poll interval must keep growing with the number of jobs;
-    any ceiling lets enough concurrent jobs exceed the shared API throttle and
-    starve the cancel POSTs."""
+def test_mq_controller_script_is_loaded_and_wired():
+    """MQ parsing and job control live in mq_query.js (tested under Node by
+    test_mq_query_js.py); the page only injects DOM and request functions."""
     query = QUERY_TEMPLATE.read_text(encoding="utf-8")
-    start = query.index("function mqPollIntervalMs()")
-    body = query[start : query.index("}", start)]
-    assert "MQ_POLL_BUDGET_PER_MIN" in body
-    assert "Math.min" not in body
-    assert "MQ_POLL_MAX_INTERVAL_MS" not in query
+    assert "{% static 'sqlquery/mq_query.js' %}" in query
+    assert "ArcheryMqQuery.createController(" in query
+    start = query.index("function sqlquery(sql) {")
+    head = query[start : query.index("var optgroup", start)]
+    assert "mqQuery.refuseIfActive()" in head
+    assert "mqQuery.runBatch(lines, dbType, selectedQueryTarget())" in query
+    assert "mqQuery.stop()" in query
+    assert "mqQuery.onPageLeave()" in query
+    assert "data: {since: since}" in query
+    for removed in (
+        "mqJobs",
+        "cancelAllMqJobs",
+        "pollStoppedMqJob",
+        "mqPollIntervalMs",
+    ):
+        assert removed not in query, removed
 
 
 def test_sync_results_never_reuse_mq_job_tabs():
     """A synchronous line in an MQ batch must not overwrite the tab that shows
     an async job's received messages."""
     query = QUERY_TEMPLATE.read_text(encoding="utf-8")
-    assert '.attr("data-mq-job", data.job_id)' in query
+    assert '.attr("data-mq-job", jobId)' in query
     start = query.index("function display_data(")
-    body = query[start : query.index("function display_mq_job_result(")]
+    body = query[start : query.index("function getSelectedDbType(")]
     assert body.count("reusableResultTabN(active_li_id, active_li_title)") >= 4
     assert 'n = active_li_id.split("execute_result_tab")[1]' not in body
 
 
-def test_closing_mq_tab_stops_its_job_and_polls_check_ownership():
-    """Closing a job's tab stops that job. A later tab must not reuse its id,
-    or the still-open job loses data-mq-job and its poll cancels it."""
+def test_closing_mq_tab_stops_its_job_and_tab_ids_are_not_reused():
     query = QUERY_TEMPLATE.read_text(encoding="utf-8")
     start = query.index("function tab_remove(")
     tab_remove = query[start : query.index("function sqlquery_validate(")]
-    assert "discardMqJob(mqJobId)" in tab_remove
+    assert "mqQuery.onTabClosed(mqJobId)" in tab_remove
     assert "Number(tab_number) - 1" not in tab_remove
     assert "function nextResultTabId(" in query
     assert 'document.getElementById("execute_result_tab"' in query
-    start = query.index("function startMqPoll(")
-    poll = query[start : query.index("function selectedQueryTarget(")]
-    assert "ownsResultTab(jobId, meta.tabN)" in poll
-
-
-def test_only_mqtt_subscribe_runs_asynchronously():
-    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
-    start = query.index("function isMqAsyncLine(")
-    body = query[start : query.index("function setMqStopMode(")]
-    assert "return action === 'sub'" in body
-    assert "return false" in body
-    assert "=== 'get'" not in body
-
-
-def test_mq_action_token_uses_shell_words():
-    """A quoted connection value must stay one word, or `sub` is not the action."""
-    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
-    assert "function splitMqShellWords(" in query
-    start = query.index("function mqActionToken(")
-    body = query[start : query.index("function isMqAsyncLine(")]
-    assert "splitMqShellWords(line)" in body
-    assert "split(/\\s+/)" not in body
-    splitter = query[query.index("function splitMqShellWords(") : start]
-    assert "inWord" in splitter
-    assert "if (current.length)" not in splitter
-
-
-def test_missing_mq_job_stops_polling():
-    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
-    start = query.index("function startMqPoll(")
-    body = query[start : query.index("function selectedQueryTarget(")]
-    assert "xhr.status === 404" in body
-    assert "finishMqQuerySession()" in body
-    assert "任务不存在或已过期" in body
-
-
-def test_stop_cancels_a_batch_create_that_returns_late():
-    """Stop must cover a create request that has not registered its job yet,
-    and the batch must not submit the remaining lines afterwards."""
-    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
-    start = query.index("function createAndPollMqJob(")
-    create = query[start : query.index("function sqlquerySyncAjax(")]
-    assert "mqBatchStopped" in create
-    assert "cancelMqJob(data.job_id, false)" in create
-    start = query.index("function runMqQueryLines(")
-    batch = query[start : query.index("function sqlquery(")]
-    assert "mqBatchStopped" in batch
-    start = query.index("function cancelAllMqJobs(")
-    stop = query[start : query.index("function onPageLeaveCancelMqJobs(")]
-    assert "mqBatchStopped = true" in stop
-    assert "hasActiveMqJobs()" in stop
-    assert "setMqStopMode(true)" in stop
 
 
 def test_failed_and_stopped_mq_jobs_keep_received_rows():
-    """A failed or stopped subscription must not replace messages already
-    shown with an empty error or cancellation table."""
+    """The error table replaces the result only when no message was received."""
     query = QUERY_TEMPLATE.read_text(encoding="utf-8")
     start = query.index("function display_mq_job_result(")
-    display = query[start : query.index("function cancelMqJob(")]
+    display = query[start : query.index("function mqAjaxErrorMsg(")]
     assert "rows.length === 0" in display
     assert "job.error" in display
-    start = query.index("function cancelAllMqJobs(")
-    stop = query[start : query.index("function onPageLeaveCancelMqJobs(")]
-    assert "rows: []" not in stop
-    assert "pollStoppedMqJob" in stop
-    assert "renderStoppedMqJob" in query
-
-
-def test_sync_line_restores_stop_mode_while_jobs_remain():
-    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
-    start = query.index("function runMqQueryLines(")
-    body = query[start : query.index("function sqlquery(")]
-    assert "setMqStopMode(true)" in body
-    assert "finishMqQuerySession()" in body
 
 
 def test_system_settings_page_submits_mq_timeout_keys():

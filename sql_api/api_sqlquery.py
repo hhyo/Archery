@@ -142,8 +142,16 @@ def _resolve_mq_instance_id(user, instance_id=None, instance_name=None):
 
 def _public_mq_job_payload(job: dict) -> dict:
     payload = dict(job)
-    payload.pop("cancel", None)
+    for internal in ("cancel", "audit_log_id", "started_at"):
+        payload.pop(internal, None)
     return payload
+
+
+def _row_cursor(value) -> int:
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 # Client-facing literals only — never return str(exc) (CodeQL stack-trace exposure).
@@ -222,7 +230,11 @@ class SQLQueryMqJobDetailView(views.APIView):
         if denied is not None:
             return denied
         try:
-            job = get_mq_query_job(user=request.user, job_id=job_id)
+            job = get_mq_query_job(
+                user=request.user,
+                job_id=job_id,
+                since=_row_cursor(request.query_params.get("since")),
+            )
         except KeyError:
             return Response({"msg": "任务不存在"}, status=status.HTTP_404_NOT_FOUND)
         except PermissionError:

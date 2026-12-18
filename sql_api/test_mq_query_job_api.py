@@ -148,25 +148,34 @@ def test_get_mq_job_returns_payload_without_cancel(monkeypatch, api_client, supe
         "cancel": True,
         "timeout_sec": 60,
     }
-    monkeypatch.setattr(
-        "sql_api.api_sqlquery.get_mq_query_job",
-        lambda user, job_id: job,
-    )
+    job["audit_log_id"] = 7
+    job["started_at"] = 1.0
+    cursors = []
+
+    def fake_get(user, job_id, since=0):
+        cursors.append(since)
+        return job
+
+    monkeypatch.setattr("sql_api.api_sqlquery.get_mq_query_job", fake_get)
 
     api_client.force_authenticate(user=super_user)
     response = api_client.get(MQ_JOB_DETAIL.format(job_id="j1"))
+    api_client.get(MQ_JOB_DETAIL.format(job_id="j1") + "?since=3")
+    api_client.get(MQ_JOB_DETAIL.format(job_id="j1") + "?since=bad")
 
     assert response.status_code == 200
     body = response.json()
     assert body["job_id"] == "j1"
     assert body["status"] == "running"
     assert body["rows"] == [["hi"]]
-    assert "cancel" not in body
+    for internal in ("cancel", "audit_log_id", "started_at"):
+        assert internal not in body
+    assert cursors == [0, 3, 0]
 
 
 @pytest.mark.django_db
 def test_get_mq_job_not_found(monkeypatch, api_client, super_user):
-    def raise_missing(user, job_id):
+    def raise_missing(user, job_id, since=0):
         raise KeyError(f"job not found: {job_id}")
 
     monkeypatch.setattr("sql_api.api_sqlquery.get_mq_query_job", raise_missing)
@@ -308,7 +317,7 @@ def test_create_mq_job_shared_subscription_message_passthrough(
 
 @pytest.mark.django_db
 def test_get_mq_job_permission_error_is_generic(monkeypatch, api_client, query_user):
-    def boom(user, job_id):
+    def boom(user, job_id, since=0):
         raise PermissionError("内部路径 /secret/traceback 细节")
 
     monkeypatch.setattr("sql_api.api_sqlquery.get_mq_query_job", boom)
@@ -383,4 +392,7 @@ def test_create_get_cancel_with_async_task_mocked(
 
     cancel_resp = api_client.post(MQ_JOB_CANCEL.format(job_id=job_id), format="json")
     assert cancel_resp.status_code == 200
-    assert cancel_resp.json()["status"] == "pending"
+    assert cancel_resp.json()["status"] == "cancelled"
+    assert api_client.get(MQ_JOB_DETAIL.format(job_id=job_id)).json()["status"] == (
+        "cancelled"
+    )

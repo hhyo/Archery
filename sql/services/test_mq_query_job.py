@@ -170,7 +170,8 @@ def test_create_writes_pending_job_and_queues_task(
     assert job["sql_line"] == "sub -t demo/topic -C 5"
     assert job["timeout_sec"] == 60
     assert job["cancel"] is False
-    assert job["rows"] == []
+    assert job["row_count"] == 0
+    assert "rows" not in job
     assert queued == [("sql.services.mq_query_job.run_mq_query_job", job_id, 120)]
 
 
@@ -227,7 +228,7 @@ def test_on_message_sets_column_list_while_partial(
             snapshot = cache.get(svc.job_cache_key(job_id))
             mid["status"] = snapshot["status"]
             mid["column_list"] = list(snapshot.get("column_list") or [])
-            mid["payload_rows"] = list(snapshot.get("rows") or [])
+            mid["payload_has_rows"] = "rows" in snapshot
             mid["rows"] = list(
                 svc.get_mq_query_job(query_user, job_id).get("rows") or []
             )
@@ -243,7 +244,7 @@ def test_on_message_sets_column_list_while_partial(
     svc.run_mq_query_job(job_id)
     assert mid["status"] == "partial"
     assert mid["column_list"] == ["topic", "payload", "qos", "retain"]
-    assert mid["payload_rows"] == []
+    assert mid["payload_has_rows"] is False
     assert mid["rows"] == [["demo", "hello", 0, False]]
     assert cache.get(svc.job_row_key(job_id, 0)) == ["demo", "hello", 0, False]
 
@@ -277,57 +278,38 @@ def test_timeout_sec_uses_sysconfig_default_and_clamp(
 
 
 @pytest.mark.django_db
-def test_cancel_sets_flag_and_preserves_rows(mqtt_instance, query_user, monkeypatch):
+def test_stop_during_subscribe_keeps_rows_and_audit_count(
+    mqtt_instance, query_user, monkeypatch
+):
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-
     job_id = svc.create_mq_query_job(
-        query_user, mqtt_instance.id, "default", "sub -t demo"
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 5"
     )["job_id"]
-    key = svc.job_cache_key(job_id)
-    job = cache.get(key)
-    job["status"] = "partial"
-    job["rows"] = [["demo", "payload-1", 0, False]]
-    job["column_list"] = ["topic", "payload", "qos", "retain"]
-    cache.set(key, job, svc.JOB_CACHE_TTL)
+    observed = {}
 
-    cancelled = svc.cancel_mq_query_job(query_user, job_id)
-    assert cancelled["cancel"] is True
-    assert cancelled["rows"] == [["demo", "payload-1", 0, False]]
-
-    calls = {"cancel_checks": 0}
-
-    def fake_run_subscribe(
-        self,
-        topic,
-        qos,
-        max_msgs,
-        timeout_sec,
-        cancel_check=None,
-        on_message=None,
-        **kwargs,
-    ):
-        row = ["demo", "payload-1", 0, False]
-        if on_message:
-            on_message(row)
-        if cancel_check:
-            calls["cancel_checks"] += 1
-            assert cancel_check() is True
-        result = ResultSet(
-            full_sql=kwargs.get("full_sql", ""),
-            column_list=["topic", "payload", "qos", "retain"],
-        )
-        result.rows = [row]
-        result.affected_rows = 1
+    def fake_run_subscribe(self, topic, qos, max_msgs, timeout_sec, **kwargs):
+        kwargs["on_message"](["demo", "payload-1", 0, False])
+        observed["before_stop"] = kwargs["cancel_check"]()
+        cancelled = svc.cancel_mq_query_job(query_user, job_id)
+        observed["status_on_cancel"] = cancelled["status"]
+        observed["after_stop"] = kwargs["cancel_check"]()
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.rows = [["demo", "payload-1", 0, False]]
         return result
 
     monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
     svc.run_mq_query_job(job_id)
-    final = cache.get(key)
-    assert final["status"] == "cancelled"
-    assert final["rows"] == [["demo", "payload-1", 0, False]]
-    # Cancelled before the worker started: the engine is skipped entirely (no
-    # broker connection / subscribe), so its cancel_check is never invoked.
-    assert calls["cancel_checks"] == 0
+
+    assert observed == {
+        "before_stop": False,
+        "status_on_cancel": "partial",
+        "after_stop": True,
+    }
+    job = svc.get_mq_query_job(query_user, job_id)
+    assert job["status"] == "cancelled"
+    assert job["rows"] == [["demo", "payload-1", 0, False]]
+    assert QueryLog.objects.count() == 1
+    assert QueryLog.objects.get().effect_row == 1
 
 
 @pytest.mark.django_db
@@ -412,50 +394,24 @@ def test_cancel_key_survives_stale_job_overwrite(
 
 
 @pytest.mark.django_db
-def test_cancel_racing_finalize_keeps_terminal_snapshot(
+def test_cancel_with_a_stale_pending_read_does_not_close_a_started_job(
     mqtt_instance, query_user, monkeypatch
 ):
-    """Cancel must not overwrite a terminal snapshot the worker writes concurrently."""
+    """The cancel view may read `pending` just before the worker starts. It must
+    not then close the running job, or rows arriving meanwhile miss the audit."""
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
     job_id = svc.create_mq_query_job(
         query_user, mqtt_instance.id, "default", "sub -t demo"
     )["job_id"]
-    key = svc.job_cache_key(job_id)
-    partial = cache.get(key)
-    partial["status"] = "partial"
-    partial["rows"] = [["demo", "a", 0, False]]
-    cache.set(key, partial, svc.JOB_CACHE_TTL)
+    stale = dict(cache.get(svc.job_cache_key(job_id)))
+    _, ttl = svc._resolve_timeout_sec()
+    svc._update_job(job_id, lambda current: current.update(status="running"), ttl)
+    monkeypatch.setattr(svc, "_load_job", lambda _job_id: dict(stale))
 
-    final = dict(partial, status="done", rows=[["demo", "a", 0, False]] * 2)
-    real_cache = svc.cache
-
-    class RacingCache:
-        """Every job read during cancel sees the partial snapshot, and the
-        worker publishes its final snapshot right after the first read."""
-
-        def __init__(self):
-            self.finalized = False
-
-        def get(self, k, *args, **kwargs):
-            if k == key:
-                if not self.finalized:
-                    self.finalized = True
-                    real_cache.set(key, final, svc.JOB_CACHE_TTL)
-                return dict(partial)
-            return real_cache.get(k, *args, **kwargs)
-
-        def __getattr__(self, name):
-            return getattr(real_cache, name)
-
-    monkeypatch.setattr(svc, "cache", RacingCache())
     svc.cancel_mq_query_job(query_user, job_id)
-    monkeypatch.setattr(svc, "cache", real_cache)
 
-    stored = cache.get(key)
-    assert stored["status"] == "done"
-    assert len(stored["rows"]) == 2
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "running"
     assert cache.get(svc.cancel_cache_key(job_id)) is True
-    assert svc.get_mq_query_job(query_user, job_id)["cancel"] is True
 
 
 @pytest.mark.django_db
@@ -593,8 +549,8 @@ def test_failed_engine_preserves_cached_partial_rows(
 
     monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
     svc.run_mq_query_job(job_id)
-    final = cache.get(key)
-    assert final["status"] == "failed"
+    final = svc.get_mq_query_job(query_user, job_id)
+    assert cache.get(key)["status"] == "failed"
     assert final["rows"] == [["demo", "partial-body", 0, False]]
     assert QueryLog.objects.latest("id").effect_row == 1
 
@@ -716,18 +672,20 @@ def test_audit_written_after_metadata_connection_dies_during_wait(
 
 
 @pytest.mark.django_db
-def test_unpersisted_audit_is_surfaced_separately_from_query_result(
-    mqtt_instance, query_user, monkeypatch
-):
+def test_unpersisted_audit_blocks_the_subscribe(mqtt_instance, query_user, monkeypatch):
     from django.db import OperationalError
 
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
     job_id = svc.create_mq_query_job(
         query_user, mqtt_instance.id, "default", "sub -t demo -C 1"
     )["job_id"]
-    monkeypatch.setattr(
-        "sql.engines.mqtt.MqttEngine.run_subscribe", _one_message_subscribe()
-    )
+    called = {"subscribe": False}
+
+    def fake_run_subscribe(self, *args, **kwargs):
+        called["subscribe"] = True
+        return _one_message_subscribe()(self, *args, **kwargs)
+
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
 
     def audit_store_down(**kwargs):
         raise OperationalError(2006, "MySQL server has gone away")
@@ -735,12 +693,34 @@ def test_unpersisted_audit_is_surfaced_separately_from_query_result(
     monkeypatch.setattr(QueryLog.objects, "create", audit_store_down)
     svc.run_mq_query_job(job_id)
 
-    job = cache.get(svc.job_cache_key(job_id))
-    assert job["status"] == "done"
-    assert job["error"] == ""
-    assert job["rows"] == [["demo", "hi", 0, False]]
+    job = svc.get_mq_query_job(query_user, job_id)
+    assert called["subscribe"] is False
+    assert job["status"] == "failed"
+    assert job["rows"] == []
     assert job["audit_logged"] is False
     assert job["audit_error"] == svc.AUDIT_NOT_PERSISTED_MSG
+
+
+@pytest.mark.django_db
+def test_failed_audit_row_count_update_is_surfaced(
+    mqtt_instance, query_user, monkeypatch
+):
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 1"
+    )["job_id"]
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _one_message_subscribe()
+    )
+    monkeypatch.setattr(svc, "_update_query_log", lambda *a, **k: False)
+    svc.run_mq_query_job(job_id)
+
+    job = svc.get_mq_query_job(query_user, job_id)
+    assert job["status"] == "done"
+    assert job["rows"] == [["demo", "hi", 0, False]]
+    assert job["audit_logged"] is True
+    assert job["audit_error"] == svc.AUDIT_NOT_UPDATED_MSG
+    assert QueryLog.objects.count() == 1
 
 
 @pytest.mark.django_db
@@ -930,18 +910,62 @@ def test_run_is_idempotent_under_duplicate_delivery(
     assert calls["n"] == 1
 
 
+def _subscribe_returning(rows, error=""):
+    def fake_run_subscribe(self, topic, qos, max_msgs, timeout_sec, **kwargs):
+        for row in rows:
+            kwargs["on_message"](row)
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.rows = [] if error else list(rows)
+        result.error = error
+        return result
+
+    return fake_run_subscribe
+
+
+def _queued_job(user, instance, monkeypatch, line="sub -t demo -C 5"):
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    return svc.create_mq_query_job(user, instance.id, "default", line)["job_id"]
+
+
+def _simulate_dead_worker(job_id, rows):
+    """Leave the job as a worker that died mid-subscribe would: running,
+    audit row created, some rows stored, and no owner lock."""
+    log = QueryLog.objects.create(
+        username="u",
+        db_name="default",
+        instance_name="mqtt_ins",
+        sqllog="sub -t demo",
+        effect_row=0,
+        cost_time="0",
+    )
+    _, ttl = svc._resolve_timeout_sec()
+    key = svc.job_cache_key(job_id)
+    job = cache.get(key)
+    job.update(
+        status="partial",
+        row_count=len(rows),
+        column_list=svc.MQTT_COLUMN_LIST,
+        audit_log_id=log.id,
+        started_at=time.time(),
+    )
+    cache.set(key, job, ttl)
+    for index, row in enumerate(rows):
+        cache.set(svc.job_row_key(job_id, index), row, ttl)
+    return log
+
+
+def _fail_if_subscribed(self, *args, **kwargs):
+    raise AssertionError("must not subscribe")
+
+
+ROWS = [["demo", "a", 0, False], ["demo", "b", 0, False]]
+
+
 @pytest.mark.django_db
-def test_finished_job_is_not_rerun_after_the_lock_expires(
+def test_lock_is_short_lived_and_released_after_the_run(
     mqtt_instance, query_user, monkeypatch
 ):
-    """Payload TTL covers queue wait and is refreshed on save; the lock must
-    not be the only guard. A late redelivery after the lock is gone must not
-    subscribe again or write a second audit row."""
-    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    job_id = svc.create_mq_query_job(
-        query_user, mqtt_instance.id, "default", "sub -t demo"
-    )["job_id"]
-    calls = {"n": 0}
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
     lock_timeouts = []
     real_add = cache.add
 
@@ -951,133 +975,318 @@ def test_finished_job_is_not_rerun_after_the_lock_expires(
         return real_add(key, value, timeout)
 
     monkeypatch.setattr(cache, "add", spy_add)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _subscribe_returning(ROWS)
+    )
+    svc.run_mq_query_job(job_id)
 
-    def fake_run_subscribe(self, *args, **kwargs):
-        calls["n"] += 1
-        result = ResultSet(
-            full_sql="", column_list=["topic", "payload", "qos", "retain"]
-        )
-        result.rows = []
-        result.affected_rows = 0
+    assert lock_timeouts == [svc.JOB_LOCK_SEC]
+    assert cache.get(svc.job_lock_key(job_id)) is None
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+    svc.run_mq_query_job(job_id)
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "done"
+    assert QueryLog.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_redelivery_while_owner_alive_leaves_the_job_running(
+    mqtt_instance, query_user, monkeypatch
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    _simulate_dead_worker(job_id, ROWS[:1])
+    cache.set(svc.job_lock_key(job_id), "live-owner", svc.JOB_LOCK_SEC)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+
+    svc.run_mq_query_job(job_id)
+
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "partial"
+    assert svc.get_mq_query_job(query_user, job_id)["status"] == "partial"
+    assert cache.get(svc.cancel_cache_key(job_id)) is None
+
+
+@pytest.mark.django_db
+def test_dead_worker_is_closed_by_the_next_poll(mqtt_instance, query_user, monkeypatch):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    log = _simulate_dead_worker(job_id, ROWS)
+
+    job = svc.get_mq_query_job(query_user, job_id)
+
+    assert job["status"] == "failed"
+    assert job["error"] == svc.ABANDONED_JOB_MSG
+    assert job["rows"] == ROWS
+    assert job["audit_logged"] is True
+    log.refresh_from_db()
+    assert log.effect_row == 2
+    # A worker that is in fact alive but lost its lock must stop subscribing.
+    assert cache.get(svc.cancel_cache_key(job_id)) is True
+    assert svc.get_mq_query_job(query_user, job_id)["status"] == "failed"
+    assert QueryLog.objects.count() == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "stop_requested,expected", [(False, "failed"), (True, "cancelled")]
+)
+def test_dead_worker_is_closed_by_redelivery_without_resubscribing(
+    mqtt_instance, query_user, monkeypatch, stop_requested, expected
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    log = _simulate_dead_worker(job_id, ROWS)
+    if stop_requested:
+        svc.cancel_mq_query_job(query_user, job_id)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+
+    svc.run_mq_query_job(job_id)
+
+    job = svc.get_mq_query_job(query_user, job_id)
+    assert job["status"] == expected
+    assert job["rows"] == ROWS
+    # A first worker that is alive but lost its lock must stop subscribing.
+    assert cache.get(svc.cancel_cache_key(job_id)) is True
+    log.refresh_from_db()
+    assert log.effect_row == 2
+    assert QueryLog.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_cancel_pending_job_finishes_without_a_worker(
+    mqtt_instance, query_user, monkeypatch
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+
+    assert svc.cancel_mq_query_job(query_user, job_id)["status"] == "cancelled"
+
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+    svc.run_mq_query_job(job_id)
+    assert svc.get_mq_query_job(query_user, job_id)["status"] == "cancelled"
+    assert QueryLog.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_cancel_after_the_worker_takes_the_lock_prevents_the_subscribe(
+    mqtt_instance, query_user, monkeypatch
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    real_heartbeat = svc._start_lock_heartbeat
+
+    def cancel_then_heartbeat(job_id_, token):
+        svc.cancel_mq_query_job(query_user, job_id_)
+        return real_heartbeat(job_id_, token)
+
+    monkeypatch.setattr(svc, "_start_lock_heartbeat", cancel_then_heartbeat)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+
+    svc.run_mq_query_job(job_id)
+
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "cancelled"
+    assert QueryLog.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_job_closed_while_the_audit_is_written_does_not_subscribe(
+    mqtt_instance, query_user, monkeypatch
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    real_create = svc._create_query_log
+
+    def create_then_close(job, instance):
+        log_id = real_create(job, instance)
+        _, ttl = svc._resolve_timeout_sec()
+        svc._finish(job_id, ttl, "failed", error=svc.ABANDONED_JOB_MSG)
+        return log_id
+
+    monkeypatch.setattr(svc, "_create_query_log", create_then_close)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+
+    svc.run_mq_query_job(job_id)
+
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "failed"
+    assert QueryLog.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_stop_while_the_audit_is_written_does_not_subscribe(
+    mqtt_instance, query_user, monkeypatch
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    real_create = svc._create_query_log
+
+    def create_then_stop(job, instance):
+        log_id = real_create(job, instance)
+        svc.cancel_mq_query_job(query_user, job_id)
+        return log_id
+
+    monkeypatch.setattr(svc, "_create_query_log", create_then_stop)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+
+    svc.run_mq_query_job(job_id)
+
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "cancelled"
+    assert QueryLog.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_queued_job_nobody_polls_any_more_does_not_subscribe(
+    mqtt_instance, query_user, monkeypatch
+):
+    """The page closed while its create request was in flight, so it never
+    learned the job id and could not cancel it."""
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    cache.delete(svc.job_watch_key(job_id))
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
+
+    svc.run_mq_query_job(job_id)
+
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "cancelled"
+    assert QueryLog.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_subscription_stops_once_nobody_polls(mqtt_instance, query_user, monkeypatch):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    observed = {}
+
+    def fake_run_subscribe(self, topic, qos, max_msgs, timeout_sec, **kwargs):
+        kwargs["on_message"](ROWS[0])
+        svc.get_mq_query_job(query_user, job_id)
+        observed["while_polled"] = kwargs["cancel_check"]()
+        cache.delete(svc.job_watch_key(job_id))
+        observed["after_polls_stop"] = kwargs["cancel_check"]()
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.rows = [ROWS[0]]
         return result
 
     monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
     svc.run_mq_query_job(job_id)
-    assert calls["n"] == 1
-    assert cache.get(svc.job_cache_key(job_id))["status"] == "done"
-    _, payload_ttl = svc._resolve_timeout_sec()
-    assert lock_timeouts == [payload_ttl]
-    assert payload_ttl > svc.DEFAULT_TIMEOUT_MAX_SEC + 600
-    audits = QueryLog.objects.count()
 
-    cache.delete(svc.job_lock_key(job_id))
-    svc.run_mq_query_job(job_id)
-
-    assert calls["n"] == 1
-    assert cache.get(svc.job_cache_key(job_id))["status"] == "done"
-    assert QueryLog.objects.count() == audits
+    assert observed == {"while_polled": False, "after_polls_stop": True}
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "cancelled"
+    assert QueryLog.objects.get().effect_row == 1
 
 
 @pytest.mark.django_db
-def test_abandoned_running_job_becomes_terminal_after_redelivery(
-    mqtt_instance, query_user, monkeypatch
-):
-    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    job_id = svc.create_mq_query_job(
-        query_user, mqtt_instance.id, "default", "sub -t demo"
-    )["job_id"]
-    key = svc.job_cache_key(job_id)
-    job = cache.get(key)
-    job["status"] = "running"
-    cache.set(key, job, svc.JOB_CACHE_TTL)
+def test_terminal_status_is_final(mqtt_instance, query_user, monkeypatch):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _subscribe_returning(ROWS)
+    )
+    svc.run_mq_query_job(job_id)
     _, ttl = svc._resolve_timeout_sec()
-    cache.add(svc.job_lock_key(job_id), True, ttl)
+
+    svc._finish(job_id, ttl, "failed", error="late", stop_worker=True)
+    svc._append_row(job_id, ["demo", "late", 0, False], ttl)
+    svc._update_job(job_id, lambda current: current.update(status="running"), ttl)
     svc.cancel_mq_query_job(query_user, job_id)
-    svc.run_mq_query_job(job_id)
-    after = cache.get(key)
-    assert after["status"] == "cancelled"
+
+    job = svc.get_mq_query_job(query_user, job_id)
+    assert job["status"] == "done"
+    assert job["error"] == ""
+    assert job["rows"] == ROWS
 
 
 @pytest.mark.django_db
-def test_live_worker_redelivery_does_not_close_the_job(
-    mqtt_instance, query_user, monkeypatch
-):
-    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    job_id = svc.create_mq_query_job(
-        query_user, mqtt_instance.id, "default", "sub -t demo"
-    )["job_id"]
-    key = svc.job_cache_key(job_id)
-    job = cache.get(key)
-    job["status"] = "running"
-    cache.set(key, job, svc.JOB_CACHE_TTL)
-    _, ttl = svc._resolve_timeout_sec()
-    cache.add(svc.job_lock_key(job_id), True, ttl)
-    svc._touch_job_lease(job_id)
-
+def test_poll_cursor_returns_only_new_rows(mqtt_instance, query_user, monkeypatch):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    rows = ROWS + [["demo", "c", 0, False]]
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _subscribe_returning(rows)
+    )
     svc.run_mq_query_job(job_id)
 
-    assert cache.get(key)["status"] == "running"
+    def page(since):
+        job = svc.get_mq_query_job(query_user, job_id, since=since)
+        return job["row_offset"], job["row_count"], job["rows"]
+
+    assert page(0) == (0, 3, rows)
+    assert page(2) == (2, 3, rows[2:])
+    assert page(3) == (3, 3, [])
+    assert page(99) == (3, 3, [])
+    assert page(-5) == (0, 3, rows)
+
+
+def _raise_broker_down(self, *args, **kwargs):
+    raise ConnectionError("broker down")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "subscribe,expected_status,expected_rows",
+    [
+        (_subscribe_returning(ROWS), "done", 2),
+        (_subscribe_returning(ROWS[:1], error="connection lost"), "failed", 1),
+        (_raise_broker_down, "failed", 0),
+    ],
+    ids=["done", "engine-error", "engine-exception"],
+)
+def test_exactly_one_query_log_per_subscribed_job(
+    mqtt_instance, query_user, monkeypatch, subscribe, expected_status, expected_rows
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", subscribe)
+
+    svc.run_mq_query_job(job_id)
+    svc.run_mq_query_job(job_id)
+    svc.get_mq_query_job(query_user, job_id)
+
+    job = svc.get_mq_query_job(query_user, job_id)
+    assert job["status"] == expected_status
+    assert len(job["rows"]) == expected_rows
+    assert QueryLog.objects.count() == 1
+    assert QueryLog.objects.get().effect_row == expected_rows
+    assert job["audit_logged"] is True
+
+
+@pytest.mark.django_db
+def test_poll_does_not_close_a_job_whose_worker_keeps_the_lock(
+    mqtt_instance, query_user, monkeypatch
+):
+    monkeypatch.setattr(svc, "JOB_LOCK_SEC", 1)
+    monkeypatch.setattr(svc, "JOB_HEARTBEAT_SEC", 0.2)
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    polled = {}
+
+    def slow_subscribe(self, topic, qos, max_msgs, timeout_sec, **kwargs):
+        kwargs["on_message"](ROWS[0])
+        time.sleep(1.6)
+        polled["status"] = svc.get_mq_query_job(query_user, job_id)["status"]
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.rows = [ROWS[0]]
+        return result
+
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", slow_subscribe)
+    svc.run_mq_query_job(job_id)
+
+    assert polled["status"] == "partial"
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "done"
 
 
 @pytest.mark.django_db
 def test_revoked_query_submit_does_not_start_queued_job(
     mqtt_instance, query_user, monkeypatch
 ):
-    from django.contrib.auth.models import Permission
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    query_user.user_permissions.remove(Permission.objects.get(codename="query_submit"))
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _fail_if_subscribed
+    )
 
-    perm = Permission.objects.get(codename="query_submit")
-    query_user.user_permissions.add(perm)
-    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    job_id = svc.create_mq_query_job(
-        query_user, mqtt_instance.id, "default", "sub -t demo"
-    )["job_id"]
-    query_user.user_permissions.remove(perm)
-    called = {"subscribe": False}
-
-    def fake_run_subscribe(self, *args, **kwargs):
-        called["subscribe"] = True
-        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
-        result.rows = []
-        return result
-
-    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
     svc.run_mq_query_job(job_id)
 
-    assert called["subscribe"] is False
     assert cache.get(svc.job_cache_key(job_id))["status"] == "failed"
-
-
-@pytest.mark.django_db
-def test_audit_write_does_not_let_a_poll_abandon_a_live_job(
-    mqtt_instance, query_user, monkeypatch
-):
-    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    job_id = svc.create_mq_query_job(
-        query_user, mqtt_instance.id, "default", "sub -t demo -C 1"
-    )["job_id"]
-
-    def fake_run_subscribe(self, *args, **kwargs):
-        if kwargs.get("on_message"):
-            kwargs["on_message"](["demo", "hi", 0, False])
-        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
-        result.rows = [["demo", "hi", 0, False]]
-        return result
-
-    real_write = svc._write_query_log
-
-    def write_after_lease_gap(*args, **kwargs):
-        # The subscribe loop has ended, so nothing refreshes the lease unless
-        # the worker keeps heartbeating through audit persistence.
-        cache.delete(svc.job_lease_key(job_id))
-        time.sleep(svc.JOB_LEASE_REFRESH_SEC + 0.3)
-        polled = svc.get_mq_query_job(query_user, job_id)
-        assert polled["status"] in ("running", "partial")
-        return real_write(*args, **kwargs)
-
-    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
-    monkeypatch.setattr(svc, "_write_query_log", write_after_lease_gap)
-    svc.run_mq_query_job(job_id)
-
-    job = cache.get(svc.job_cache_key(job_id))
-    assert job["status"] == "done"
-    assert job["audit_logged"] is True
+    assert QueryLog.objects.count() == 0
