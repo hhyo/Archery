@@ -287,6 +287,26 @@ def test_create_mq_job_whitelisted_value_error_passthrough(
 
 
 @pytest.mark.django_db
+def test_create_mq_job_shared_subscription_message_passthrough(
+    monkeypatch, api_client, query_user, mqtt_instance
+):
+    from sql.engines.mqtt import SHARED_SUBSCRIPTION_MSG
+
+    def boom(*a, **k):
+        raise ValueError(SHARED_SUBSCRIPTION_MSG)
+
+    monkeypatch.setattr("sql_api.api_sqlquery.create_mq_query_job", boom)
+    api_client.force_authenticate(user=query_user)
+    resp = api_client.post(
+        MQ_JOBS,
+        {"instance_id": mqtt_instance.id, "db_name": "default", "sql_line": "sub -t t"},
+        format="json",
+    )
+    assert resp.status_code == 400
+    assert resp.data["msg"] == SHARED_SUBSCRIPTION_MSG
+
+
+@pytest.mark.django_db
 def test_get_mq_job_permission_error_is_generic(monkeypatch, api_client, query_user):
     def boom(user, job_id):
         raise PermissionError("内部路径 /secret/traceback 细节")

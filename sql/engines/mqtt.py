@@ -30,6 +30,12 @@ PUBLISH_TIMEOUT_MSG = (
     "发布确认超时（{}s），消息投递状态未知：broker 可能已接收该消息。"
     "请先到 broker 核实，不要直接重新提交，以免重复投递。"
 ).format(PUBLISH_TIMEOUT_SEC)
+# Shared subscriptions join a consumer group and split its messages, so a
+# read-only query must stay an independent subscription (ADR 0002).
+SHARED_SUBSCRIPTION_PREFIXES = ("$share/", "$queue/")
+SHARED_SUBSCRIPTION_MSG = (
+    "查询不支持共享订阅：会加入消费组并分走应用的消息；请直接订阅主题本身"
+)
 
 
 class _SniMqttClient(mqtt.Client):
@@ -200,6 +206,9 @@ class MqttEngine(EngineBase):
             return
         if "topic" not in cmd.args:
             raise ValueError("sub requires topic")
+        topic = cmd.args["topic"]
+        if isinstance(topic, str) and topic.startswith(SHARED_SUBSCRIPTION_PREFIXES):
+            raise ValueError(SHARED_SUBSCRIPTION_MSG)
         cls._validate_qos(cmd.args.get("qos", 0))
         count = cmd.args.get("count", 10)
         if not isinstance(count, int) or count <= 0:

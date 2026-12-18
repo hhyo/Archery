@@ -868,6 +868,19 @@ def test_query_log_redacts_mqtt_password(mqtt_instance, query_user, monkeypatch)
     assert "***" in log.sqllog
 
 
+@pytest.mark.django_db
+def test_create_rejects_shared_mqtt_subscription(
+    mqtt_instance, query_user, monkeypatch
+):
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    for line in (
+        "sub -t '$share/orders-workers/orders/#'",
+        "sub -t '$queue/orders/#'",
+    ):
+        with pytest.raises(ValueError, match="共享订阅"):
+            svc.create_mq_query_job(query_user, mqtt_instance.id, "default", line)
+
+
 # --- Codex review: read-only query jobs must not use destructive ackmodes ---
 
 

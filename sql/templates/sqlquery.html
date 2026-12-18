@@ -293,7 +293,7 @@
                                     <i> · <code>-t/--topic</code> 订阅主题（必填）</i></br>
                                     <i> · <code>-q/--qos</code> QoS 等级，默认 0</i></br>
                                     <i> · <code>-C/--count</code> 期望接收条数，缺省 10，上限 100</i></br>
-                                    <i> · 注意：共享订阅（<code>$share/组名/主题</code>，EMQX 的 <code>$queue/主题</code>）会加入该消费组、与组内成员分摊消息。若组名与应用的消费组相同，查询收到的消息应用将收不到（QoS 0 不会重新投递）。只想查看消息请直接订阅主题本身（如 <code>orders/#</code>）。所有查询均记录在查询历史中，可供审计。</i></br>
+                                    <i> · 查询不支持共享订阅：<code>$share/组名/主题</code>（EMQX 的 <code>$queue/主题</code>）会加入该消费组并分走应用的消息。请直接订阅主题本身（如 <code>orders/#</code>），即可得到同样消息的独立副本。</i></br>
                                     <i> 可复制示例（一行一条）：</i>
                                     <pre style="margin:0;white-space:pre-wrap;">sub -t demo/test</pre>
                                     <pre style="margin:0;white-space:pre-wrap;">sub -t demo/test -C 1</pre>

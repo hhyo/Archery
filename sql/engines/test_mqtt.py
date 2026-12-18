@@ -104,6 +104,33 @@ class TestMqttEngine(TestCase):
         result = engine.query_check(sql="pub -t archery/test -m hi")
         self.assertTrue(result["bad_query"])
 
+    @patch("sql.engines.mqtt.MqttEngine.get_connection")
+    def test_query_rejects_shared_subscriptions_before_connecting(self, mock_connect):
+        """A read-only query must not join an application's consumer group."""
+        engine = MqttEngine(instance=self.ins)
+        for command in (
+            "sub -t '$share/orders-workers/orders/#'",
+            "sub -t '$queue/orders/#'",
+            "sub -t orders/#\nsub -t '$share/g/orders/#'",
+        ):
+            with self.subTest(command=command):
+                check = engine.query_check(sql=command)
+                self.assertTrue(check["bad_query"])
+                self.assertIn("共享订阅", check["msg"])
+                result = engine.query(sql=command)
+                self.assertIn("共享订阅", result.error or "")
+        mock_connect.assert_not_called()
+
+    def test_query_check_allows_plain_and_uppercase_dollar_topics(self):
+        engine = MqttEngine(instance=self.ins)
+        for command in (
+            "sub -t orders/#",
+            "sub -t 'sensors/+/temp'",
+            "sub -t '$SHARE/orders-workers/orders/#'",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(engine.query_check(sql=command)["bad_query"])
+
     def test_query_check_rejects_invalid_subscribe_arguments(self):
         engine = MqttEngine(instance=self.ins)
         for command in (

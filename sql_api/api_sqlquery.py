@@ -4,6 +4,7 @@ from drf_spectacular.utils import extend_schema
 from rest_framework import permissions, status, views
 from rest_framework.response import Response
 
+from sql.engines.mqtt import SHARED_SUBSCRIPTION_MSG
 from sql.engines.rabbitmq import QUERY_ACKMODE_ONLY_MSG
 from sql.models import Instance
 from sql.services.mq_query_job import (
@@ -150,6 +151,7 @@ _MQ_VALUE_ERROR_CLIENT_MSG = {
     "仅 MQTT/RabbitMQ 支持异步查询任务": "仅 MQTT/RabbitMQ 支持异步查询任务",
     "sql_line 不能为空": "sql_line 不能为空",
     "仅 sub 支持异步任务": "仅 sub 支持异步任务",
+    SHARED_SUBSCRIPTION_MSG: SHARED_SUBSCRIPTION_MSG,
     "仅 get 支持异步任务": "仅 get 支持异步任务",
     QUERY_ACKMODE_ONLY_MSG: "查询仅支持 ackmode=ack_requeue_true（nack 回队）；"
     "出队模式会删除消息，reject 回队会计入 quorum 队列的投递上限，均不属于只读查询",
