@@ -630,3 +630,137 @@ def test_execute_workflow_rejects_execution(engine):
 
     assert result.full_sql == "DROP TABLE sensor"
     assert "只读" in result.error
+
+
+# ---------------------------------------------------------------------------
+# 查询页接口 /api/v1/sqlquery/execute/ 的脱敏端到端用例：真实脱敏规则 + IoTDB 引擎，
+# 仅把 TableSession 换成返回合成 TAG/ATTRIBUTE 数据的替身。
+# ---------------------------------------------------------------------------
+
+SQLQUERY_EXECUTE_URL = "/api/v1/sqlquery/execute/"
+RAW_DEVICE_ID = "SN-7788990001"
+RAW_OWNER_PHONE = "13812345678"
+
+
+@pytest.fixture
+def iotdb_query_api(db, super_user):
+    from rest_framework.test import APIClient
+
+    from common.config import SysConfig
+    from sql.models import DataMaskingColumns, DataMaskingRules, Instance
+
+    instance = Instance.objects.create(
+        instance_name="iotdb_masking_ins",
+        type="slave",
+        db_type="iotdb",
+        host="iotdb-host",
+        port=6667,
+        user="root",
+        password="root",
+    )
+    phone_rule = DataMaskingRules.objects.create(
+        rule_type=1, rule_regex="(.{3})(.*)(.{4})", hide_group=2
+    )
+    DataMaskingRules.objects.create(
+        rule_type=6, rule_regex="(.{3})(.*)(.{2})", hide_group=2
+    )
+    for rule_type, column_name in ((6, "device_id"), (1, "owner_phone")):
+        DataMaskingColumns.objects.create(
+            rule_type=rule_type,
+            active=True,
+            instance=instance,
+            table_schema="demo",
+            table_name="sensor",
+            column_name=column_name,
+        )
+    config = SysConfig()
+    config.set("data_masking", True)
+    config.set("query_check", True)
+    client = APIClient()
+    client.force_authenticate(user=super_user)
+    yield client, phone_rule
+    config.set("data_masking", False)
+    config.set("query_check", False)
+
+
+def _post_iotdb_query(client, sql, columns, rows):
+    session = Mock()
+    session.execute_query_statement.side_effect = lambda *args, **kwargs: FakeDataSet(
+        columns, [make_row(row) for row in rows]
+    )
+    with patch("sql.engines.iotdb.TableSession", return_value=session):
+        response = client.post(
+            SQLQUERY_EXECUTE_URL,
+            {
+                "instance_name": "iotdb_masking_ins",
+                "db_name": "demo",
+                "sql_content": sql,
+                "limit_num": 100,
+            },
+            format="json",
+        )
+    assert response.status_code == 200
+    return response, session
+
+
+def _tag_attribute_fields():
+    return [
+        Field(TSDataType.STRING, RAW_DEVICE_ID.encode()),
+        Field(TSDataType.STRING, RAW_OWNER_PHONE.encode()),
+    ]
+
+
+MASKING_QUERY_CASES = [
+    pytest.param(
+        "SELECT device_id, owner_phone, temperature FROM sensor",
+        ["device_id", "owner_phone", "temperature"],
+        [_tag_attribute_fields() + [Field(TSDataType.DOUBLE, 21.5)]],
+        ["SN-****01", "138****5678", 21.5],
+        id="select",
+    ),
+    pytest.param(
+        "SHOW DEVICES FROM sensor",
+        ["device_id", "owner_phone"],
+        [_tag_attribute_fields()],
+        ["SN-****01", "138****5678"],
+        id="show-devices",
+    ),
+]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sql,columns,rows,expected_row", MASKING_QUERY_CASES)
+def test_query_api_masks_tag_and_attribute_values(
+    iotdb_query_api, sql, columns, rows, expected_row
+):
+    client, _ = iotdb_query_api
+
+    response, session = _post_iotdb_query(client, sql, columns, rows)
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["column_list"] == columns
+    assert body["data"]["rows"] == [expected_row]
+    assert body["data"]["is_masked"] is True
+    assert RAW_DEVICE_ID not in response.content.decode()
+    assert RAW_OWNER_PHONE not in response.content.decode()
+    session.execute_query_statement.assert_called_once()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sql,columns,rows,expected_row", MASKING_QUERY_CASES)
+def test_query_api_rejects_result_when_masking_rule_fails(
+    iotdb_query_api, sql, columns, rows, expected_row
+):
+    client, phone_rule = iotdb_query_api
+    phone_rule.rule_regex = "("
+    phone_rule.save()
+
+    response, _ = _post_iotdb_query(client, sql, columns, rows)
+
+    body = response.json()
+    assert body["status"] == 1
+    assert body["msg"].startswith("数据脱敏异常")
+    assert body["data"] == {}
+    assert RAW_DEVICE_ID not in response.content.decode()
+    assert RAW_OWNER_PHONE not in response.content.decode()
