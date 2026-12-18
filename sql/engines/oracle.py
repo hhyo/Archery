@@ -1271,7 +1271,8 @@ class OracleEngine(EngineBase):
         cursor.execute(logmnr_start_sql)
         try:
             # 保留 redo 缺口标记，其余记录只读取当前工单会话。
-            cursor.execute("""select sql_redo, sql_undo, csf, status, operation_code
+            cursor.execute(
+                """select sql_redo, sql_undo, csf, status, operation_code, rs_id, ssn
                 from v$logmnr_contents
                 where operation_code = 34 or (
                     seg_owner not in ('SYS')
@@ -1279,32 +1280,45 @@ class OracleEngine(EngineBase):
                     and serial# = (select serial# from v$session
                         where sid = (select sid from v$mystat where rownum = 1))
                 )
-                order by scn, rs_id, ssn, rownum""")
+                order by scn, rs_id, ssn, rownum"""
+            )
             rows = []
+            has_dml_undo = False
+            fragment_key = None
             redo_parts = []
             undo_parts = []
             # CSF 为 1 表示语句还有分片，拼接完整后按执行顺序的倒序保存。
-            for redo, undo, continued, status, operation_code in cursor:
+            for redo, undo, continued, status, operation_code, rs_id, ssn in cursor:
                 if operation_code == 34:
                     raise ValueError("Oracle 11g LogMiner 检测到 redo 缺口")
                 if status != 0:
                     raise ValueError(
                         f"Oracle 11g LogMiner 回滚记录无效 (STATUS={status})"
                     )
+                # 续片必须属于同一次行变更，防止缺片时拼入下一条 SQL。
+                if fragment_key is not None and fragment_key != (rs_id, ssn):
+                    raise ValueError("Oracle 11g LogMiner 回滚 SQL 分片不连续")
+                fragment_key = (rs_id, ssn) if continued else None
                 redo_parts.append(redo or "")
                 undo_parts.append(undo or "")
                 if not continued:
                     undo_sql = "".join(undo_parts)
                     # 只检查已拼接的增删改记录，其他日志允许没有反向 SQL。
-                    if operation_code in (1, 2, 3) and not undo_sql.strip():
-                        raise ValueError("Oracle 11g DML 缺少回滚 SQL")
+                    if operation_code in (1, 2, 3):
+                        # 临时表可能返回状态正常的占位注释，不能作为回滚 SQL。
+                        if undo_sql.strip() in (
+                            "",
+                            "/* No SQL_UNDO for temporary tables */",
+                        ):
+                            raise ValueError("Oracle 11g DML 缺少回滚 SQL")
+                        has_dml_undo = True
                     rows.append(("".join(redo_parts), undo_sql or " "))
                     redo_parts.clear()
                     undo_parts.clear()
             if redo_parts:
                 raise ValueError("Oracle 11g LogMiner 返回了不完整的回滚 SQL")
             rows.reverse()
-            return rows
+            return rows, has_dml_undo
         finally:
             cursor.execute(logmnr_end_sql)
 
@@ -1357,7 +1371,14 @@ class OracleEngine(EngineBase):
                     for row in execute_rows
                 )
             ):
-                rows = self._mine_11g_rollback(cursor, logmnr_start_sql, logmnr_end_sql)
+                rows, has_dml_undo = self._mine_11g_rollback(
+                    cursor, logmnr_start_sql, logmnr_end_sql
+                )
+                # 影响 0 行时允许空结果，已有提交的变更时至少要有一条 DML 回滚语句。
+                if not has_dml_undo and any(
+                    not row.errlevel and row.affected_rows > 0 for row in execute_rows
+                ):
+                    raise ValueError("Oracle 11g 已变更数据但未获取到 DML 回滚 SQL")
                 if rows:
                     # 全部分片读取成功后再写入，连接关闭时撤销未提交的备份。
                     backup_cursor.execute("START TRANSACTION")

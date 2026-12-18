@@ -24,13 +24,13 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         self.backup_connection.start()
         self.addCleanup(self.backup_connection.stop)
 
-    def backup(self, syntax_type, sql="update notes set flag=1"):
+    def backup(self, syntax_type, sql="update notes set flag=1", affected_rows=0):
         return self.engine.backup(
             SimpleNamespace(id=7, syntax_type=syntax_type),
             self.cursor,
             datetime(2026, 1, 1, 10),
             datetime(2026, 1, 1, 10, 0, 5),
-            execute_rows=[ReviewResult(sql=sql)],
+            execute_rows=[ReviewResult(sql=sql, affected_rows=affected_rows)],
         )
 
     def test_11g_assembles_fragments_and_stores_each_change_in_reverse_order(self):
@@ -39,9 +39,17 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.cursor.reset_mock()
                 self.backup_conn.reset_mock()
                 self.cursor.__iter__.return_value = [
-                    ("update notes ", "update notes ", 1, 0, 3),
-                    ("set text = '甲&乙';", "set text = '旧值';", 0, 0, 3),
-                    ("delete from notes;", "insert into notes values (1);", 0, 0, 2),
+                    ("update notes ", "update notes ", 1, 0, 3, "A", 1),
+                    ("set text = '甲&乙';", "set text = '旧值';", 0, 0, 3, "A", 1),
+                    (
+                        "delete from notes;",
+                        "insert into notes values (1);",
+                        0,
+                        0,
+                        2,
+                        "B",
+                        1,
+                    ),
                 ]
                 self.assertTrue(self.backup(2, sql))
                 self.assertIn(
@@ -65,20 +73,45 @@ class TestOracleLogMinerBackup(SimpleTestCase):
 
     def test_11g_discards_incomplete_results_and_ends_logminer(self):
         for invalid_row in [
-            (None, None, 0, 1291, 34),
-            ("unsupported", "undo", 0, 2, 3),
-            ("fragment", None, 1, 0, 3),
-            ("update", None, 0, 0, 3),
+            (None, None, 0, 1291, 34, None, None),
+            ("unsupported", "undo", 0, 2, 3, "B", 1),
+            ("fragment", None, 1, 0, 3, "A", 1),
+            ("update", None, 0, 0, 3, "B", 1),
+            ("update", "/* No SQL_UNDO for temporary tables */", 0, 0, 3, "B", 1),
         ]:
             with self.subTest(invalid_row=invalid_row):
                 self.cursor.__iter__.return_value = [
-                    ("redo", "undo", 0, 0, 3),
+                    ("redo", "undo", 0, 0, 3, "A", 1),
                     invalid_row,
                 ]
                 self.assertFalse(self.backup(2))
                 self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
                 self.backup_cursor.executemany.assert_not_called()
                 self.backup_conn.commit.assert_not_called()
+
+    def test_11g_rejects_fragments_from_different_changes(self):
+        # 即使后面还有完整记录，也不能用它补齐前一条缺失的续片。
+        for rs_id, ssn in (("B", 1), ("A", 2)):
+            with self.subTest(rs_id=rs_id, ssn=ssn):
+                self.cursor.__iter__.return_value = [
+                    ("update ", "update ", 1, 0, 3, "A", 1),
+                    ("redo", "undo", 0, 0, 3, rs_id, ssn),
+                ]
+                self.assertFalse(self.backup(2, affected_rows=2))
+                self.backup_cursor.executemany.assert_not_called()
+
+    def test_11g_zero_affected_rows_allow_empty_rollback(self):
+        self.cursor.__iter__.return_value = []
+        self.assertTrue(self.backup(2, affected_rows=0))
+        self.backup_cursor.executemany.assert_not_called()
+
+    def test_11g_changed_rows_require_dml_undo(self):
+        # 即使读到提交记录，也不能替代实际变更对应的回滚 SQL。
+        for records in ([], [("commit;", None, 0, 0, 7, "B", 1)]):
+            with self.subTest(records=records):
+                self.cursor.__iter__.return_value = records
+                self.assertFalse(self.backup(2, affected_rows=1))
+                self.backup_cursor.executemany.assert_not_called()
 
     def test_11g_non_dml_uses_original_backup_query(self):
         for syntax_type, sql in [
