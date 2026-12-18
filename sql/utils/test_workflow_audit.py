@@ -523,6 +523,8 @@ def test_auto_review_not_applicable(
         ("FLUSHDB", False),
         ("FLUSHALL", False),
         ("add key", True),
+        # Global default must not treat MySQL PURGE as manual review.
+        ("PURGE BINARY LOGS BEFORE NOW()", True),
     ],
 )
 def test_auto_review_with_default_regex(
@@ -553,6 +555,44 @@ def test_auto_review_with_default_regex(
     )
     # 执行自动审核逻辑
     assert audit.is_auto_review() == expected_result
+
+
+@pytest.mark.parametrize(
+    "sql_command,expected_result",
+    [
+        ("delete queue name=orders", False),
+        ("rabbitmqadmin -H 127.0.0.1 purge queue name=orders", False),
+        ("declare queue name=orders", False),
+        ("rabbitmqadmin declare exchange name=ex type=direct", False),
+        ('publish routing_key=orders payload="hi"', True),
+        (
+            'rabbitmqadmin -H 127.0.0.1 -u guest -p guest publish routing_key=orders payload="hi"',
+            True,
+        ),
+    ],
+)
+def test_rabbitmq_auto_review_uses_parsed_action(
+    db_instance,
+    sql_workflow,
+    instance_tag,
+    setup_sys_config,
+    sql_command,
+    expected_result,
+):
+    """delete/purge/declare need a person; publish may auto-pass. Prefix ignored."""
+    sql_workflow, _ = sql_workflow
+    setup_sys_config.set("auto_review", True)
+    setup_sys_config.set("auto_review_db_type", "rabbitmq")
+    setup_sys_config.set("auto_review_tag", instance_tag.tag_code)
+    db_instance.db_type = "rabbitmq"
+    db_instance.save()
+    db_instance.instance_tag.add(instance_tag)
+
+    audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+    audit.workflow.sqlworkflowcontent.review_content = json.dumps(
+        [{"sql": sql_command, "affected_rows": 0}]
+    )
+    assert audit.is_auto_review() is expected_result
 
 
 def test_get_review_info(
