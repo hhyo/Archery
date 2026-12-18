@@ -16,8 +16,8 @@ def test_archive_closes_metadata_connections(tmp_path, settings, mode, error_at)
     events = []
     instances = [
         SimpleNamespace(
-            host="127.0.0.1",
-            port=3306,
+            host="localhost",
+            port=13319,
             user="test",
             password="test-password",
             instance_name=name,
@@ -37,22 +37,36 @@ def test_archive_closes_metadata_connections(tmp_path, settings, mode, error_at)
         mode=mode,
     )
     error = RuntimeError("charset lookup failed")
-    engines = [MagicMock(), MagicMock()]
-    for i, engine in enumerate(engines):
-        conn = engine.get_connection.return_value
+    # The engine's endpoint and credentials may differ after SSH/proxy setup.
+    engines = [
+        SimpleNamespace(
+            host=host,
+            port=port,
+            user="metadata",
+            password="metadata-password",
+            instance=SimpleNamespace(charset=charset),
+        )
+        for host, port, charset in (
+            ("localhost", 13319, ""),
+            ("127.0.0.1", 13320, "latin1"),
+        )
+    ]
+    connections = [MagicMock(), MagicMock()]
+    for i, conn in enumerate(connections):
         cur = conn.cursor.return_value.__enter__.return_value
         cur.fetchone.return_value = (
             ("latin1_swedish_ci", "utf8mb4") if i == 0 else (None, "utf8mb4")
         )
         if i == error_at:
             cur.execute.side_effect = error
-        engine.close.side_effect = lambda idx=i: events.append(("close", idx))
+        conn.close.side_effect = lambda idx=i: events.append(("close", idx))
 
     with (
         patch("sql.archiver.ArchiveConfig") as configs,
         patch("sql.archiver.ArchiveLog") as logs,
         patch("sql.archiver.connection", SimpleNamespace(connection=None)),
         patch("sql.archiver.get_engine", side_effect=engines) as get_engine,
+        patch("sql.archiver.pymysql.connect", side_effect=connections) as connect,
         patch("sql.archiver.PtArchiver") as archiver,
     ):
         # No real archive subprocess or metadata database writes.
@@ -88,6 +102,16 @@ def test_archive_closes_metadata_connections(tmp_path, settings, mode, error_at)
     if error_at is None:
         expected.append(("archive", None))
     assert events == expected
-    for engine in engines[:used]:
-        engine.get_connection.assert_called_once_with()
-        engine.close.assert_called_once_with()
+    assert connect.call_count == used
+    assert [call.kwargs for call in connect.call_args_list] == [
+        {
+            "host": engine.host,
+            "port": engine.port,
+            "user": engine.user,
+            "password": engine.password,
+            "charset": engine.instance.charset or "utf8mb4",
+        }
+        for engine in engines[:used]
+    ]
+    for conn in connections[:used]:
+        conn.close.assert_called_once_with()
