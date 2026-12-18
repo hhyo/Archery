@@ -5,9 +5,9 @@ from rest_framework import permissions, status, views
 from rest_framework.response import Response
 
 from sql.engines.mqtt import SHARED_SUBSCRIPTION_MSG
-from sql.engines.rabbitmq import QUERY_ACKMODE_ONLY_MSG
 from sql.models import Instance
 from sql.services.mq_query_job import (
+    RABBITMQ_ASYNC_UNSUPPORTED_MSG,
     cancel_mq_query_job,
     create_mq_query_job,
     get_mq_query_job,
@@ -152,9 +152,7 @@ _MQ_VALUE_ERROR_CLIENT_MSG = {
     "sql_line 不能为空": "sql_line 不能为空",
     "仅 sub 支持异步任务": "仅 sub 支持异步任务",
     SHARED_SUBSCRIPTION_MSG: SHARED_SUBSCRIPTION_MSG,
-    "仅 get 支持异步任务": "仅 get 支持异步任务",
-    QUERY_ACKMODE_ONLY_MSG: "查询仅支持 ackmode=ack_requeue_true（nack 回队）；"
-    "出队模式会删除消息，reject 回队会计入 quorum 队列的投递上限，均不属于只读查询",
+    RABBITMQ_ASYNC_UNSUPPORTED_MSG: RABBITMQ_ASYNC_UNSUPPORTED_MSG,
 }
 _MQ_PERMISSION_CLIENT_MSG = "无权访问该查询任务"
 _MQ_GENERIC_CLIENT_MSG = "请求无效"

@@ -360,7 +360,7 @@
 
                                 <div class="alert alert-warning" style="margin-bottom:5px">
                                     <i class="ace-icon fa fa-info-circle"></i>
-                                    <i> 本页为「SQL 查询」：仅 <code>get</code>（RabbitMQ）/ <code>sub</code>（MQTT）与 <code>help</code> 在此执行；<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code> 等写命令请到「SQL 上线」工单提交。</i>
+                                    <i> 本页为「SQL 查询」：仅 <code>list queues name=…</code>（RabbitMQ，查看队列元数据）/ <code>sub</code>（MQTT）与 <code>help</code> 在此执行；<code>get</code> 取消息会影响队列中的消息，不支持。<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code> 等写命令请到「SQL 上线」工单提交。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpHelp" class="alert alert-info" style="display: none">
@@ -372,9 +372,16 @@
                                 </div>
 
                                 <div id="rabbitmqHelpList" class="alert alert-info" style="display: none">
-                                    <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · list</i></br>
-                                    <i> 分组说明：list 在完整 rabbitmqadmin 中用于列出队列等资源（需 Management API）。</i></br>
-                                    <i> 本子集未支持。</i>
+                                    <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · list queues</i></br>
+                                    <i> 分组说明：查看一个队列的元数据，同步执行，不读取消息内容。</i></br>
+                                    <i> 本子集语法：<code>list queues name=…</code>，一次一行一个队列。不连接管理接口时无法列出全部队列，所以队列名必填。</i></br>
+                                    <i> 返回三列：</i></br>
+                                    <i> · <code>queue</code> 队列名</i></br>
+                                    <i> · <code>messages_ready</code> 等待投递的消息数，不含已投递给消费者但尚未确认的消息</i></br>
+                                    <i> · <code>consumers</code> 当前消费者数</i></br>
+                                    <i> · 注意：查看会让设置了自动过期（<code>x-expires</code>）的 classic 队列重新计时，反复查看会推迟它的自动删除；quorum 队列不受影响。</i></br>
+                                    <i> 可复制示例：</i>
+                                    <pre style="margin:0;white-space:pre-wrap;">list queues name=demo.q</pre>
                                 </div>
 
                                 <div id="rabbitmqHelpShow" class="alert alert-info" style="display: none">
@@ -430,21 +437,8 @@
 
                                 <div id="rabbitmqHelpGet" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · get</i></br>
-                                    <i> 分组说明：get 从指定队列拉取消息，异步执行，对齐 rabbitmqadmin 的 get 子命令。</i></br>
-                                    <i> 本子集语法：</i></br>
-                                    <i> · <code>queue=…</code> 队列名（必填）</i></br>
-                                    <i> · <code>count=…</code> 期望拉取条数，缺省 1，上限 100</i></br>
-                                    <i> · <code>ackmode=…</code> 可选，缺省 <code>ack_requeue_true</code>；get 属于只读查询，仅允许 <code>ack_requeue_true</code>（nack 回队）。出队模式 <code>ack_requeue_false</code> / <code>reject_requeue_false</code> 会删除消息；<code>reject_requeue_true</code> 每次都计入 quorum 队列的投递上限（<code>delivery-limit</code>，RabbitMQ 4.0 起默认 20），超限后消息会被丢弃或进入死信队列。这三种模式本平台均不支持。</i></br>
-                                    <i> · 注意：RabbitMQ 4.3 之前，quorum 队列的 nack 回队同样计入投递上限，反复查看同一条消息仍可能使其被丢弃或进入死信队列；classic 队列不受影响。</i></br>
-                                    <i> 可复制示例（一行一条）：</i>
-                                    <pre style="margin:0;white-space:pre-wrap;">get queue=demo.q</pre>
-                                    <pre style="margin:0;white-space:pre-wrap;">get queue=demo.q count=1</pre>
-                                    <pre style="margin:0;white-space:pre-wrap;">get queue=demo.q count=5</pre>
-                                    <pre style="margin:0;white-space:pre-wrap;">get queue=demo.q count=1 ackmode=ack_requeue_true</pre>
-                                    <pre style="margin:0;white-space:pre-wrap;">rabbitmqadmin get queue=demo.q count=1</pre>
-                                    <pre style="margin:0;white-space:pre-wrap;">rabbitmqadmin -H 127.0.0.1 -P 5672 -u guest -p guest get queue=demo.q count=1</pre>
-                                    <i> 连接参数：命令中的 <code>rabbitmqadmin</code>、<code>-H/--host</code>、<code>-P/--port</code>、<code>-u/--username</code>、<code>-p/--password</code> 等连接旗标会被忽略；实际连接使用所选 Instance。</i></br>
-                                    <i> 超时 / 异步：get 在查询页异步执行，收满 <code>count</code> 指定条数、超时或取消时结束；空队列干等至超时。等待时长由 SysConfig 控制：<code>mq_query_timeout_default</code>（默认 60 秒）、<code>mq_query_timeout_max</code>（硬顶 3600 秒）。本子集不提供 CLI 等待超时旗标。</i>
+                                    <i> 本子集不支持 get。从队列取消息即使随后回队，也会在取走期间扣住消息、改变投递状态，并可能计入 quorum 队列的投递上限。</i></br>
+                                    <i> 查看队列状态请用 <code>list queues name=…</code>。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpPurge" class="alert alert-info" style="display: none">
@@ -1558,7 +1552,7 @@
                 return action === 'sub';
             }
             if (dbType === 'rabbitmq') {
-                return action === 'get';
+                return false;
             }
             return false;
         }

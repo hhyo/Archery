@@ -345,8 +345,8 @@ def test_execute_sql_query_bad_query_rejected(monkeypatch):
 
 
 @pytest.mark.django_db
-def test_execute_sql_query_rejects_sync_mq_sub_get(monkeypatch):
-    """MQTT sub / RabbitMQ get must use mq-jobs, not sync execute."""
+def test_execute_sql_query_rejects_sync_mqtt_sub(monkeypatch):
+    """MQTT sub must use mq-jobs; RabbitMQ queries run synchronously."""
     called = {"query": 0}
 
     def fake_engine_for(db_type):
@@ -360,10 +360,7 @@ def test_execute_sql_query_rejects_sync_mq_sub_get(monkeypatch):
             query=lambda *a, **k: called.__setitem__("query", called["query"] + 1),
         )
 
-    for db_type, sql in (
-        ("mqtt", "sub -t demo/topic -C 1"),
-        ("rabbitmq", "get queue=q count=1"),
-    ):
+    for db_type, sql in (("mqtt", "sub -t demo/topic -C 1"),):
         called["query"] = 0
         monkeypatch.setattr(
             sqlquery_service,

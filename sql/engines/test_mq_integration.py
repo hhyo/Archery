@@ -134,11 +134,17 @@ def _rabbitmq_roundtrip(engine):
         )
         assert not write_result.error, write_result.error
 
-        read_result = engine.query(
-            db_name=engine.db_name, sql=f"get queue={queue} count=1"
+        # Metadata inspection must not consume the published message.
+        for _ in range(3):
+            read_result = engine.query(
+                db_name=engine.db_name, sql=f"list queues name={queue}"
+            )
+            assert not read_result.error, read_result.error
+            assert read_result.rows == [[queue, 1, 0]]
+        missing = engine.query(
+            db_name=engine.db_name, sql=f"list queues name={queue}.missing"
         )
-        assert not read_result.error, read_result.error
-        assert read_result.rows == [[queue, queue, payload]]
+        assert missing.error and "队列不存在" in missing.error
     finally:
         engine.execute_workflow(_workflow(engine.db_name, f"delete queue name={queue}"))
 

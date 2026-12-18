@@ -108,7 +108,7 @@ def test_create_rejects_non_async_actions(mqtt_instance, rabbitmq_instance, quer
         svc.create_mq_query_job(
             query_user, mqtt_instance.id, "default", "pub -t t -m hi"
         )
-    with pytest.raises(ValueError, match="仅 get"):
+    with pytest.raises(ValueError, match="仅 MQTT"):
         svc.create_mq_query_job(query_user, rabbitmq_instance.id, "/", "help")
 
 
@@ -120,8 +120,10 @@ def test_create_validates_query_command(mqtt_instance, rabbitmq_instance, query_
         svc.create_mq_query_job(
             query_user, mqtt_instance.id, "default", "sub -t t -C 0"
         )
-    with pytest.raises(ValueError, match="get requires queue"):
-        svc.create_mq_query_job(query_user, rabbitmq_instance.id, "/", "get")
+    with pytest.raises(ValueError, match="仅 MQTT"):
+        svc.create_mq_query_job(
+            query_user, rabbitmq_instance.id, "/", "list queues name=q"
+        )
 
 
 @pytest.mark.django_db
@@ -494,40 +496,6 @@ def test_cancel_check_does_not_reload_job_rows(mqtt_instance, query_user, monkey
     assert real_cache.get(key)["status"] == "cancelled"
 
 
-@pytest.mark.django_db
-def test_run_mq_query_job_passes_ackmode_to_run_get(
-    rabbitmq_instance, query_user, monkeypatch
-):
-    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    job_id = svc.create_mq_query_job(
-        query_user,
-        rabbitmq_instance.id,
-        "/",
-        "get queue=demo.q count=1 ackmode=ack_requeue_true",
-    )["job_id"]
-    captured = {}
-
-    def fake_run_get(self, queue, count, timeout_sec, **kwargs):
-        captured["queue"] = queue
-        captured["count"] = count
-        captured["ackmode"] = kwargs.get("ackmode")
-        result = ResultSet(
-            full_sql=kwargs.get("full_sql", ""),
-            column_list=["queue", "routing_key", "body"],
-        )
-        result.rows = [["demo.q", "rk", "hi"]]
-        result.affected_rows = 1
-        return result
-
-    monkeypatch.setattr("sql.engines.rabbitmq.RabbitmqEngine.run_get", fake_run_get)
-    svc.run_mq_query_job(job_id)
-    assert captured["queue"] == "demo.q"
-    assert captured["count"] == 1
-    assert captured["ackmode"] == "ack_requeue_true"
-    job = svc.get_mq_query_job(query_user, job_id)
-    assert job["status"] == "done"
-
-
 # --- Codex #3: mq_query_timeout_max is clamped to the 3600s hard cap ---
 
 
@@ -548,34 +516,33 @@ def test_timeout_max_clamped_to_hard_cap(
 
 
 @pytest.mark.django_db
-def test_priv_limit_clamps_worker_count(rabbitmq_instance, query_user, monkeypatch):
+def test_priv_limit_clamps_worker_count(mqtt_instance, query_user, monkeypatch):
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
     monkeypatch.setattr(
         "sql.services.mq_query_job.query_priv_check",
         lambda *a, **k: {"status": 0, "msg": "ok", "data": {"limit_num": 3}},
     )
     job_id = svc.create_mq_query_job(
-        query_user, rabbitmq_instance.id, "/", "get queue=q count=10"
+        query_user, mqtt_instance.id, "default", "sub -t t -C 10"
     )["job_id"]
     assert cache.get(svc.job_cache_key(job_id))["limit_num"] == 3
 
     captured = {}
 
-    def fake_run_get(self, queue, count, timeout_sec, **kwargs):
-        captured["count"] = count
-        result = ResultSet(full_sql="", column_list=["queue", "routing_key", "body"])
+    def fake_run_subscribe(self, topic, qos, max_msgs, timeout_sec, **kwargs):
+        captured["max_msgs"] = max_msgs
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
         result.rows = []
-        result.affected_rows = 0
         return result
 
-    monkeypatch.setattr("sql.engines.rabbitmq.RabbitmqEngine.run_get", fake_run_get)
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
     svc.run_mq_query_job(job_id)
-    assert captured["count"] == 3  # clamped from 10 to the privilege limit
+    assert captured["max_msgs"] == 3  # clamped from 10 to the privilege limit
 
 
 @pytest.mark.django_db
 def test_create_passes_requested_count_to_priv_check(
-    rabbitmq_instance, query_user, monkeypatch
+    mqtt_instance, query_user, monkeypatch
 ):
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
     captured = {}
@@ -585,9 +552,7 @@ def test_create_passes_requested_count_to_priv_check(
         return {"status": 0, "msg": "ok", "data": {"limit_num": 0}}
 
     monkeypatch.setattr("sql.services.mq_query_job.query_priv_check", fake_priv_check)
-    svc.create_mq_query_job(
-        query_user, rabbitmq_instance.id, "/", "get queue=q count=7"
-    )
+    svc.create_mq_query_job(query_user, mqtt_instance.id, "default", "sub -t t -C 7")
     assert captured["limit_num_arg"] == 7
 
 
@@ -596,47 +561,42 @@ def test_create_passes_requested_count_to_priv_check(
 
 @pytest.mark.django_db
 def test_failed_engine_preserves_cached_partial_rows(
-    rabbitmq_instance, query_user, monkeypatch
+    mqtt_instance, query_user, monkeypatch
 ):
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
     job_id = svc.create_mq_query_job(
-        query_user,
-        rabbitmq_instance.id,
-        "/",
-        "get queue=q count=3 ackmode=ack_requeue_true",
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 3"
     )["job_id"]
     key = svc.job_cache_key(job_id)
 
-    def fake_run_get(
+    def fake_run_subscribe(
         self,
-        queue,
-        count,
+        topic,
+        qos,
+        max_msgs,
         timeout_sec,
         cancel_check=None,
         on_message=None,
         **kwargs,
     ):
         if on_message:
-            on_message(["q", "rk", "partial-body"])
-        result = ResultSet(full_sql="", column_list=["queue", "routing_key", "body"])
-        result.error = "channel closed"
-        # result.rows stays the default [] (engine never assigned final rows)
+            on_message(["demo", "partial-body", 0, False])
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.error = "connection lost"
         return result
 
-    monkeypatch.setattr("sql.engines.rabbitmq.RabbitmqEngine.run_get", fake_run_get)
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
     svc.run_mq_query_job(job_id)
     final = cache.get(key)
     assert final["status"] == "failed"
-    assert final["rows"] == [["q", "rk", "partial-body"]]
+    assert final["rows"] == [["demo", "partial-body", 0, False]]
 
 
 # --- Codex #12: privilege check uses the engine's effective db/vhost ---
 
 
 @pytest.mark.django_db
-def test_db_name_normalized_before_priv_check(
-    rabbitmq_instance, mqtt_instance, query_user, monkeypatch
-):
+def test_db_name_normalized_before_priv_check(mqtt_instance, query_user, monkeypatch):
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
     captured = {}
 
@@ -646,11 +606,7 @@ def test_db_name_normalized_before_priv_check(
 
     monkeypatch.setattr("sql.services.mq_query_job.query_priv_check", fake_priv_check)
 
-    # rabbitmq: omitted db_name -> "/" (engine default vhost)
-    svc.create_mq_query_job(query_user, rabbitmq_instance.id, "", "get queue=q")
-    assert captured["db_name"] == "/"
-
-    # mqtt: omitted db_name -> "default"
+    # omitted db_name -> "default"
     svc.create_mq_query_job(query_user, mqtt_instance.id, "", "sub -t t")
     assert captured["db_name"] == "default"
 
@@ -881,26 +837,15 @@ def test_create_rejects_shared_mqtt_subscription(
             svc.create_mq_query_job(query_user, mqtt_instance.id, "default", line)
 
 
-# --- Codex review: read-only query jobs must not use destructive ackmodes ---
+# --- RabbitMQ has no async query: message retrieval is not a query (ADR 0002) ---
 
 
 @pytest.mark.django_db
-def test_create_rejects_destructive_ackmode(rabbitmq_instance, query_user, monkeypatch):
+def test_create_rejects_rabbitmq_instance(rabbitmq_instance, query_user, monkeypatch):
     monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
-    # reject_requeue_true counts towards a quorum queue's delivery-limit.
-    for ackmode in ("ack_requeue_false", "reject_requeue_false", "reject_requeue_true"):
-        with pytest.raises(ValueError, match="ack_requeue_true"):
-            svc.create_mq_query_job(
-                query_user,
-                rabbitmq_instance.id,
-                "/",
-                f"get queue=q ackmode={ackmode}",
-            )
-    # nack-requeue is still allowed on the query path
-    job_id = svc.create_mq_query_job(
-        query_user, rabbitmq_instance.id, "/", "get queue=q ackmode=ack_requeue_true"
-    )["job_id"]
-    assert job_id
+    for line in ("get queue=q", "list queues name=q", "help"):
+        with pytest.raises(ValueError, match="仅 MQTT 支持异步查询任务"):
+            svc.create_mq_query_job(query_user, rabbitmq_instance.id, "/", line)
 
 
 # --- Codex review: pending job cache TTL must cover django-q queue delay ---

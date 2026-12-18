@@ -26,12 +26,10 @@ REQUIRED_SNIPPETS = [
     'mqttx pub -t demo/test -m "hello from archery"',
     'mqttx -h 127.0.0.1 -p 1883 pub -t demo/test -m "hi"',
     # RabbitMQ examples (rabbitmqadmin A-tier / official keys)
-    "get queue=demo.q",
-    "get queue=demo.q count=1",
-    "get queue=demo.q count=5",
-    "get queue=demo.q count=1 ackmode=ack_requeue_true",
-    "rabbitmqadmin get queue=demo.q count=1",
-    "rabbitmqadmin -H 127.0.0.1 -P 5672 -u guest -p guest get queue=demo.q count=1",
+    "list queues name=demo.q",
+    "messages_ready",
+    "x-expires",
+    "本子集不支持 get",
     "declare queue name=demo.q",
     "declare queue name=demo.q durable=true",
     "declare queue name=demo.q durable=false",
@@ -56,11 +54,6 @@ REQUIRED_SNIPPETS = [
     "MQTT帮助文档",
     "RabbitMQ帮助文档",
     "本子集未支持",
-    "ackmode",
-    "ack_requeue_true",
-    "ack_requeue_false",
-    "reject_requeue_true",
-    "reject_requeue_false",
 ]
 
 
@@ -109,6 +102,15 @@ def test_closing_mq_tab_stops_its_job_and_polls_check_ownership():
     start = query.index("function startMqPoll(")
     poll = query[start : query.index("function selectedQueryTarget(")]
     assert "ownsResultTab(jobId, meta.tabN)" in poll
+
+
+def test_only_mqtt_subscribe_runs_asynchronously():
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    start = query.index("function isMqAsyncLine(")
+    body = query[start : query.index("function setMqStopMode(")]
+    assert "return action === 'sub'" in body
+    assert "return false" in body
+    assert "=== 'get'" not in body
 
 
 def test_system_settings_page_submits_mq_timeout_keys():

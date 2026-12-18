@@ -3,7 +3,6 @@ import logging
 import os
 import ssl
 import tempfile
-import time
 
 import pika
 from pika.credentials import ExternalCredentials
@@ -11,12 +10,12 @@ from pika.credentials import ExternalCredentials
 from common.utils.timer import FuncTimer
 from . import EngineBase
 from .models import ResultSet, ReviewResult, ReviewSet
-from .mq_cli import parse_rabbitmq_line, split_mq_lines, truncate_payload
+from .mq_cli import parse_rabbitmq_line, split_mq_lines
 
 logger = logging.getLogger("default")
 
 RABBITMQ_HELP_ROWS = [
-    ["get queue=<name> [count=N] [ackmode=…]"],
+    ["list queues name=<queue>"],
     ["publish routing_key=… payload=… [exchange=…]"],
     ["declare queue name=… [durable=…] [auto_delete=…]"],
     ["declare exchange name=… type=… [durable=…] [auto_delete=…]"],
@@ -32,13 +31,13 @@ RABBITMQ_HELP_ROWS = [
 ]
 DEFAULT_QUERY_TIMEOUT_SEC = 60
 MAX_QUERY_TIMEOUT_SEC = 3600
-MAX_GET_COUNT = 100
-# get is a read-only query, so only nack-requeue is allowed: ack/reject without
-# requeue remove messages, and basic.reject(requeue=True) counts as a failed
-# delivery towards a quorum queue's delivery-limit (default 20 since 4.0), past
-# which the message is dropped or dead-lettered.
-QUERY_ACKMODE = "ack_requeue_true"
-QUERY_ACKMODE_ONLY_MSG = "查询仅支持 ackmode=ack_requeue_true"
+# Ordinary queries never retrieve messages (ADR 0002): basic.get holds them
+# until the batch finishes and changes their delivery state.
+GET_NOT_SUPPORTED_MSG = "普通查询不支持从队列取消息（会影响队列中的消息），仅支持查看元数据：list queues name=<队列>"
+LIST_QUEUES_ONLY_MSG = (
+    "仅支持 list queues name=<队列>（不连接管理接口时无法列出全部队列）"
+)
+QUEUE_EXCLUSIVE_MSG = "该队列为其他连接独占，无法查看"
 # Bound for the publisher-confirm wait. socket_timeout only covers connection
 # setup and blocked_connection_timeout only covers Connection.Blocked; a broker
 # that keeps heartbeating but withholds Basic.Ack (e.g. a quorum queue without
@@ -187,17 +186,19 @@ class RabbitmqEngine(EngineBase):
 
     @classmethod
     def _validate_query_command(cls, cmd):
-        if cmd.action not in {"get", "help"}:
-            raise ValueError("禁止执行该命令！")
         if cmd.action == "help":
             return
-        if "queue" not in cmd.args:
-            raise ValueError("get requires queue")
-        count = cmd.args.get("count", 1)
-        if not isinstance(count, int) or count <= 0:
-            raise ValueError("count 必须为正整数")
-        if cmd.args.get("ackmode", QUERY_ACKMODE) != QUERY_ACKMODE:
-            raise ValueError(QUERY_ACKMODE_ONLY_MSG)
+        if cmd.action == "get":
+            raise ValueError(GET_NOT_SUPPORTED_MSG)
+        if (
+            cmd.action == "list"
+            and cmd.args.get("target") == "queues"
+            and cmd.args.get("name")
+        ):
+            return
+        if cmd.action == "list":
+            raise ValueError(LIST_QUEUES_ONLY_MSG)
+        raise ValueError("禁止执行该命令！")
 
     @classmethod
     def _validate_write_command(cls, cmd):
@@ -277,86 +278,41 @@ class RabbitmqEngine(EngineBase):
             }
         return {"bad_query": False, "filtered_sql": filtered_sql, "msg": ""}
 
-    def run_get(
-        self,
-        queue,
-        count,
-        timeout_sec,
-        cancel_check=None,
-        on_message=None,
-        db_name=None,
-        close_conn=True,
-        limit_num=0,
-        full_sql="",
-        ackmode="ack_requeue_true",
-    ):
+    def run_list_queue(self, queue, db_name=None, close_conn=True, full_sql=""):
+        """Read one queue's ready-message and consumer counts.
+
+        ``queue.declare(passive=True)`` creates nothing and does not touch
+        messages. It does renew the lease of a classic queue with x-expires
+        (ADR 0002); quorum queues are unaffected.
+        """
         result = ResultSet(
-            full_sql=full_sql, column_list=["queue", "routing_key", "body"]
+            full_sql=full_sql,
+            column_list=["queue", "messages_ready", "consumers"],
         )
         conn = None
-        rows = []
-        delivery_tags = []
         try:
             conn = self.get_connection(db_name)
             channel = conn.channel()
-            started_at = time.monotonic()
-            cancelled = False
-            while len(rows) < count and time.monotonic() - started_at < timeout_sec:
-                if cancel_check and cancel_check():
-                    cancelled = True
-                    break
-                method, _properties, body = channel.basic_get(
-                    queue=queue, auto_ack=False
-                )
-                if method is not None:
-                    payload = (
-                        body.decode("utf-8", errors="replace")
-                        if isinstance(body, bytes)
-                        else body
-                    )
-                    payload = truncate_payload(payload)
-                    row = [queue, method.routing_key, payload]
-                    rows.append(row)
-                    delivery_tags.append(method.delivery_tag)
-                    if on_message is not None:
-                        on_message(row)
-                else:
-                    time.sleep(0.05)
-
-            if limit_num > 0:
-                rows = rows[:limit_num]
-                delivery_tags = delivery_tags[:limit_num]
-            # Apply the ackmode only AFTER the whole batch is fetched.
-            # Requeueing each delivery before the next basic_get made that same
-            # head message eligible again, so count>1 with ack_requeue_true /
-            # reject_requeue_true returned duplicates instead of a batch of
-            # distinct messages (Codex #7).
-            for delivery_tag in delivery_tags:
-                self._apply_get_ackmode(channel, delivery_tag, ackmode)
-            result.rows = rows
-            result.affected_rows = len(rows)
-            if not rows and not cancelled:
-                result.warning = f"获取等待 {timeout_sec} 秒超时，未收到消息"
+            # BlockingChannel.queue_declare returns the method frame; the
+            # DeclareOk (message_count, consumer_count) is its .method.
+            declared = channel.queue_declare(queue=queue, passive=True).method
+            result.rows = [[queue, declared.message_count, declared.consumer_count]]
+            result.affected_rows = 1
+        except pika.exceptions.ChannelClosedByBroker as exc:
+            if exc.reply_code == 404:
+                result.error = f"队列不存在：{queue}（vhost {self._vhost(db_name)}）"
+            elif exc.reply_code == 405:
+                result.error = QUEUE_EXCLUSIVE_MSG
+            else:
+                logger.warning("RabbitMQ 队列查看失败: %s", exc)
+                result.error = str(exc)
         except Exception as exc:
-            logger.warning("RabbitMQ get 执行失败: %s", exc)
+            logger.warning("RabbitMQ 队列查看失败: %s", exc)
             result.error = str(exc)
         finally:
             if close_conn and conn is not None and conn.is_open:
                 conn.close()
         return result
-
-    @staticmethod
-    def _apply_get_ackmode(channel, delivery_tag, ackmode):
-        if ackmode == "ack_requeue_false":
-            channel.basic_ack(delivery_tag=delivery_tag)
-        elif ackmode == "ack_requeue_true":
-            channel.basic_nack(delivery_tag=delivery_tag, requeue=True)
-        elif ackmode == "reject_requeue_true":
-            channel.basic_reject(delivery_tag=delivery_tag, requeue=True)
-        elif ackmode == "reject_requeue_false":
-            channel.basic_reject(delivery_tag=delivery_tag, requeue=False)
-        else:
-            raise ValueError(f"invalid ackmode: {ackmode}")
 
     def query(
         self,
@@ -367,7 +323,9 @@ class RabbitmqEngine(EngineBase):
         parameters=None,
         **kwargs,
     ):
-        result = ResultSet(full_sql=sql, column_list=["queue", "routing_key", "body"])
+        result = ResultSet(
+            full_sql=sql, column_list=["queue", "messages_ready", "consumers"]
+        )
         try:
             lines = split_mq_lines(sql)
             if not lines:
@@ -383,42 +341,26 @@ class RabbitmqEngine(EngineBase):
                 result.affected_rows = len(result.rows)
                 return result
 
-            timeout_sec = self._clamp_timeout_sec(
-                kwargs.get("timeout_sec", DEFAULT_QUERY_TIMEOUT_SEC)
-            )
             aggregated = []
-            warning = None
             for cmd in commands:
                 if cmd.action == "help":
                     continue
-                max_msgs = min(int(cmd.args.get("count", 1)), MAX_GET_COUNT)
-                get_result = self.run_get(
-                    queue=cmd.args["queue"],
-                    count=max_msgs,
-                    timeout_sec=timeout_sec,
-                    cancel_check=None,
-                    on_message=None,
+                listed = self.run_list_queue(
+                    queue=cmd.args["name"],
                     db_name=db_name,
                     close_conn=close_conn,
-                    limit_num=limit_num,
                     full_sql=cmd.raw_line,
-                    ackmode=cmd.args.get("ackmode", "ack_requeue_true"),
                 )
-                if get_result.error:
-                    result.error = get_result.error
+                if listed.error:
+                    result.error = listed.error
+                    result.rows = aggregated
                     return result
-                aggregated.extend(get_result.rows)
-                if get_result.warning:
-                    warning = get_result.warning
+                aggregated.extend(listed.rows)
 
             if limit_num > 0:
                 aggregated = aggregated[:limit_num]
             result.rows = aggregated
             result.affected_rows = len(aggregated)
-            if warning and not aggregated:
-                result.warning = warning
-            elif not aggregated:
-                result.warning = f"获取等待 {timeout_sec} 秒超时，未收到消息"
         except Exception as exc:
             logger.warning("RabbitMQ 查询执行失败: %s", exc)
             result.error = str(exc)
@@ -432,7 +374,7 @@ class RabbitmqEngine(EngineBase):
         for line, statement in enumerate(statements, start=1):
             try:
                 cmd = parse_rabbitmq_line(statement)
-                if cmd.action in {"get", "help"}:
+                if cmd.action in {"get", "list", "help"}:
                     errlevel = 2
                     status = "Audit failed"
                     message = "禁止使用查询命令！"

@@ -51,16 +51,8 @@ MQTT_ACTIONS = frozenset({"pub", "sub", "help"})
 RABBITMQ_ACTIONS = frozenset(
     {"get", "publish", "declare", "purge", "delete", "list", "help"}
 )
-RABBITMQ_UNSUPPORTED_ACTIONS = frozenset({"list", "close"})
-RABBITMQ_GET_ACKMODES = frozenset(
-    {
-        "ack_requeue_true",
-        "ack_requeue_false",
-        "reject_requeue_true",
-        "reject_requeue_false",
-    }
-)
-RABBITMQ_GET_KEYS = frozenset({"queue", "count", "ackmode"})
+RABBITMQ_UNSUPPORTED_ACTIONS = frozenset({"close"})
+RABBITMQ_LIST_KEYS = frozenset({"name"})
 RABBITMQ_PUBLISH_KEYS = frozenset({"routing_key", "payload", "exchange"})
 RABBITMQ_DECLARE_QUEUE_KEYS = frozenset({"name", "durable", "auto_delete"})
 RABBITMQ_DECLARE_EXCHANGE_KEYS = frozenset({"name", "type", "durable", "auto_delete"})
@@ -367,23 +359,21 @@ def parse_rabbitmq_line(line: str) -> MqCommand:
             raise ValueError("delete requires queue, exchange, or binding")
         sub_target = tokens[i]
         i += 1
+    elif action == "list":
+        # `list queues name=…`; a bare `list` has no target and is rejected
+        # later by the query layer with a single message.
+        if i < len(tokens) and "=" not in tokens[i]:
+            sub_target = tokens[i]
+            i += 1
 
     args = _parse_rabbitmq_kv_args(tokens, i)
 
     if action == "get":
-        if "queue" not in args:
-            raise ValueError("get requires queue")
-        if "requeue" in args:
-            raise ValueError("requeue is not supported; use ackmode instead")
-        _reject_unknown_keys(args, RABBITMQ_GET_KEYS, "get")
-        if "count" in args:
-            args["count"] = int(args["count"])
-        else:
-            args["count"] = 1
-        ackmode = args.get("ackmode", "ack_requeue_true")
-        if ackmode not in RABBITMQ_GET_ACKMODES:
-            raise ValueError(f"invalid ackmode: {ackmode}")
-        args["ackmode"] = ackmode
+        # Kept parseable so the query layer can reject every form of message
+        # retrieval with one message, whatever ackmode it carries.
+        pass
+    elif action == "list":
+        _reject_unknown_keys(args, RABBITMQ_LIST_KEYS, "list")
     elif action == "publish":
         _reject_unknown_keys(args, RABBITMQ_PUBLISH_KEYS, "publish")
         if "routing_key" not in args:

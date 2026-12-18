@@ -50,19 +50,26 @@ class TestRabbitmqEngine(TestCase):
             RabbitmqEngine(instance=self.ins).get_all_databases().rows, ["app"]
         )
 
-    def test_query_check_allows_get(self):
+    def test_query_check_rejects_message_retrieval(self):
         engine = RabbitmqEngine(instance=self.ins)
-        result = engine.query_check(sql="get queue=archery_test_queue count=1")
-        self.assertFalse(result["bad_query"])
+        for sql in (
+            "get queue=q",
+            "get queue=q count=1 ackmode=ack_requeue_true",
+            "get queue=q ackmode=bogus",
+        ):
+            with self.subTest(sql=sql):
+                result = engine.query_check(sql=sql)
+                self.assertTrue(result["bad_query"])
+                self.assertIn("取消息", result["msg"])
 
-    def test_query_check_rejects_list(self):
+    def test_query_check_list_queues_requires_a_name(self):
         engine = RabbitmqEngine(instance=self.ins)
-        result = engine.query_check(sql="list queues")
-        self.assertTrue(result["bad_query"])
-        self.assertTrue(
-            "Management" in result["msg"] or "不支持" in result["msg"],
-            result["msg"],
-        )
+        self.assertFalse(engine.query_check(sql="list queues name=demo.q")["bad_query"])
+        for sql in ("list queues", "list exchanges", "list exchanges name=amq.direct"):
+            with self.subTest(sql=sql):
+                result = engine.query_check(sql=sql)
+                self.assertTrue(result["bad_query"])
+                self.assertIn("list queues name=", result["msg"])
 
     def test_query_check_allows_help(self):
         engine = RabbitmqEngine(instance=self.ins)
@@ -141,150 +148,77 @@ class TestRabbitmqEngine(TestCase):
 
         self.assertEqual(result.error, None)
         self.assertTrue(
-            any("ackmode" in row[0] for row in result.rows),
+            any("list queues name=" in row[0] for row in result.rows),
             result.rows,
         )
+        self.assertFalse(any("ackmode" in row[0] for row in result.rows))
         self.assertTrue(
             any(
                 "source=" in row[0] and "destination=" in row[0] for row in result.rows
             ),
             result.rows,
         )
-        self.assertFalse(any("list queues" in row[0] for row in result.rows))
+        self.assertTrue(any("list queues name=" in row[0] for row in result.rows))
         self.assertIn(["help"], result.rows)
 
-    def test_query_list_queues_fails_at_parse(self):
+    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
+    def test_query_lists_one_queue_without_touching_messages(self, mock_conn_cls):
+        mock_conn = MagicMock()
+        mock_ch = MagicMock()
+        mock_conn.channel.return_value = mock_ch
+        mock_conn.is_open = True
+        mock_conn_cls.return_value = mock_conn
+        mock_ch.queue_declare.return_value = MagicMock(
+            method=MagicMock(message_count=4, consumer_count=2)
+        )
         engine = RabbitmqEngine(instance=self.ins)
 
+        result = engine.query(sql="list queues name=demo.q")
+
+        self.assertIsNone(result.error)
+        self.assertEqual(result.column_list, ["queue", "messages_ready", "consumers"])
+        self.assertEqual(result.rows, [["demo.q", 4, 2]])
+        mock_ch.queue_declare.assert_called_once_with(queue="demo.q", passive=True)
+        mock_ch.basic_get.assert_not_called()
+
+    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
+    def test_query_get_never_connects(self, mock_conn_cls):
+        engine = RabbitmqEngine(instance=self.ins)
+        for sql in ("get queue=q", "get queue=q ackmode=ack_requeue_false"):
+            with self.subTest(sql=sql):
+                result = engine.query(sql=sql)
+                self.assertIn("取消息", result.error or "")
+        mock_conn_cls.assert_not_called()
+
+    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
+    def test_query_reports_missing_and_exclusive_queues(self, mock_conn_cls):
+        import pika.exceptions
+
+        mock_conn = MagicMock()
+        mock_ch = MagicMock()
+        mock_conn.channel.return_value = mock_ch
+        mock_conn.is_open = True
+        mock_conn_cls.return_value = mock_conn
+        engine = RabbitmqEngine(instance=self.ins)
+
+        mock_ch.queue_declare.side_effect = pika.exceptions.ChannelClosedByBroker(
+            404, "NOT_FOUND"
+        )
+        missing = engine.query(db_name="app", sql="list queues name=gone")
+        self.assertEqual(missing.error, "队列不存在：gone（vhost app）")
+
+        mock_ch.queue_declare.side_effect = pika.exceptions.ChannelClosedByBroker(
+            405, "RESOURCE_LOCKED"
+        )
+        exclusive = engine.query(sql="list queues name=locked")
+        self.assertEqual(exclusive.error, "该队列为其他连接独占，无法查看")
+
+    def test_query_list_without_name_does_not_connect(self):
+        engine = RabbitmqEngine(instance=self.ins)
         result = engine.query(sql="list queues")
-
-        self.assertTrue(result.error)
-        self.assertTrue(
-            "Management" in result.error or "不支持" in result.error,
-            result.error,
-        )
+        self.assertIn("list queues name=", result.error or "")
 
     @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_query_get_default_ackmode_requeues_and_returns_body(self, mock_conn_cls):
-        mock_conn = MagicMock()
-        mock_ch = MagicMock()
-        mock_conn.channel.return_value = mock_ch
-        mock_conn.is_open = True
-        mock_conn_cls.return_value = mock_conn
-        method = MagicMock()
-        method.delivery_tag = 1
-        method.routing_key = "archery_test_queue"
-        mock_ch.basic_get.return_value = (method, MagicMock(), b"hello")
-        engine = RabbitmqEngine(instance=self.ins)
-
-        result = engine.query(db_name="/", sql="get queue=archery_test_queue count=1")
-
-        mock_ch.basic_ack.assert_not_called()
-        requeued = False
-        if mock_ch.basic_nack.called:
-            kwargs = mock_ch.basic_nack.call_args.kwargs
-            requeued = kwargs.get("requeue") is True
-        elif mock_ch.basic_reject.called:
-            kwargs = mock_ch.basic_reject.call_args.kwargs
-            requeued = kwargs.get("requeue") is True
-        self.assertTrue(requeued)
-        self.assertEqual(
-            result.rows, [["archery_test_queue", "archery_test_queue", "hello"]]
-        )
-        self.assertEqual(result.error, None)
-
-    @patch("sql.engines.rabbitmq.time.sleep")
-    @patch("sql.engines.rabbitmq.time.monotonic", side_effect=[0, 0.01, 0.02, 60])
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_query_get_waits_on_empty_until_timeout(
-        self, mock_conn_cls, _mock_monotonic, mock_sleep
-    ):
-        mock_conn = MagicMock()
-        mock_ch = MagicMock()
-        mock_conn.channel.return_value = mock_ch
-        mock_conn.is_open = True
-        mock_conn_cls.return_value = mock_conn
-        mock_ch.basic_get.return_value = (None, None, None)
-        engine = RabbitmqEngine(instance=self.ins)
-
-        result = engine.query(sql="get queue=archery_test_queue count=1")
-
-        self.assertEqual(result.rows, [])
-        self.assertIn("超时", result.warning)
-        self.assertIn("60", result.warning)
-        self.assertTrue(mock_sleep.called)
-        mock_ch.basic_ack.assert_not_called()
-
-    @patch("sql.engines.rabbitmq.time.sleep")
-    @patch("sql.engines.rabbitmq.time.monotonic", side_effect=[0, 0.01, 0.02, 60])
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_run_get_honors_cancel_check_and_on_message(
-        self, mock_conn_cls, _mock_monotonic, mock_sleep
-    ):
-        mock_conn = MagicMock()
-        mock_ch = MagicMock()
-        mock_conn.channel.return_value = mock_ch
-        mock_conn.is_open = True
-        mock_conn_cls.return_value = mock_conn
-        mock_ch.basic_get.return_value = (None, None, None)
-        engine = RabbitmqEngine(instance=self.ins)
-        seen = []
-        ticks = {"n": 0}
-
-        def cancel_check():
-            ticks["n"] += 1
-            return ticks["n"] >= 2
-
-        result = engine.run_get(
-            queue="archery_test_queue",
-            count=10,
-            timeout_sec=60,
-            cancel_check=cancel_check,
-            on_message=seen.append,
-        )
-
-        self.assertEqual(result.error, None)
-        self.assertEqual(result.rows, [])
-        self.assertEqual(seen, [])
-        self.assertTrue(mock_ch.basic_get.called)
-        self.assertTrue(mock_sleep.called)
-
-    @patch("sql.engines.rabbitmq.time.sleep")
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_run_get_collects_messages_and_calls_on_message(
-        self, mock_conn_cls, mock_sleep
-    ):
-        mock_conn = MagicMock()
-        mock_ch = MagicMock()
-        mock_conn.channel.return_value = mock_ch
-        mock_conn.is_open = True
-        mock_conn_cls.return_value = mock_conn
-        method1 = MagicMock(delivery_tag=1, routing_key="rk1")
-        method2 = MagicMock(delivery_tag=2, routing_key="rk2")
-        mock_ch.basic_get.side_effect = [
-            (None, None, None),
-            (method1, MagicMock(), b"one"),
-            (method2, MagicMock(), b"two"),
-        ]
-        engine = RabbitmqEngine(instance=self.ins)
-        seen = []
-
-        result = engine.run_get(
-            queue="q1",
-            count=2,
-            timeout_sec=60,
-            on_message=seen.append,
-            ackmode="ack_requeue_false",
-        )
-
-        self.assertEqual(
-            result.rows,
-            [["q1", "rk1", "one"], ["q1", "rk2", "two"]],
-        )
-        self.assertEqual(seen, result.rows)
-        self.assertEqual(mock_ch.basic_ack.call_count, 2)
-        self.assertTrue(mock_sleep.called)
-
     def _mock_get_once(self, mock_conn_cls):
         mock_conn = MagicMock()
         mock_ch = MagicMock()
@@ -297,93 +231,6 @@ class TestRabbitmqEngine(TestCase):
             (None, None, None),
         ]
         return mock_ch
-
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_run_get_ackmode_ack_requeue_false_acks(self, mock_conn_cls):
-        mock_ch = self._mock_get_once(mock_conn_cls)
-        engine = RabbitmqEngine(instance=self.ins)
-
-        result = engine.run_get(
-            queue="q",
-            count=1,
-            timeout_sec=60,
-            ackmode="ack_requeue_false",
-        )
-
-        mock_ch.basic_ack.assert_called_once_with(delivery_tag=7)
-        mock_ch.basic_nack.assert_not_called()
-        mock_ch.basic_reject.assert_not_called()
-        self.assertEqual(result.rows, [["q", "rk", "body"]])
-
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_run_get_ackmode_ack_requeue_true_requeues(self, mock_conn_cls):
-        mock_ch = self._mock_get_once(mock_conn_cls)
-        engine = RabbitmqEngine(instance=self.ins)
-
-        engine.run_get(queue="q", count=1, timeout_sec=60, ackmode="ack_requeue_true")
-
-        mock_ch.basic_ack.assert_not_called()
-        if mock_ch.basic_nack.called:
-            mock_ch.basic_nack.assert_called_once_with(delivery_tag=7, requeue=True)
-        else:
-            mock_ch.basic_reject.assert_called_once_with(delivery_tag=7, requeue=True)
-
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_run_get_ackmode_reject_requeue_true(self, mock_conn_cls):
-        mock_ch = self._mock_get_once(mock_conn_cls)
-        engine = RabbitmqEngine(instance=self.ins)
-
-        engine.run_get(
-            queue="q", count=1, timeout_sec=60, ackmode="reject_requeue_true"
-        )
-
-        mock_ch.basic_ack.assert_not_called()
-        mock_ch.basic_reject.assert_called_once_with(delivery_tag=7, requeue=True)
-
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_run_get_ackmode_reject_requeue_false(self, mock_conn_cls):
-        mock_ch = self._mock_get_once(mock_conn_cls)
-        engine = RabbitmqEngine(instance=self.ins)
-
-        engine.run_get(
-            queue="q", count=1, timeout_sec=60, ackmode="reject_requeue_false"
-        )
-
-        mock_ch.basic_ack.assert_not_called()
-        mock_ch.basic_reject.assert_called_once_with(delivery_tag=7, requeue=False)
-
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_query_rejects_ackmodes_that_can_remove_messages(self, mock_conn_cls):
-        """get is read-only: ack/reject without requeue delete the message, and
-        reject with requeue counts towards a quorum queue's delivery-limit."""
-        engine = RabbitmqEngine(instance=self.ins)
-        for ackmode in (
-            "ack_requeue_false",
-            "reject_requeue_false",
-            "reject_requeue_true",
-        ):
-            sql = f"get queue=q count=1 ackmode={ackmode}"
-            self.assertTrue(engine.query_check(sql=sql)["bad_query"], ackmode)
-            result = engine.query(sql=sql)
-            self.assertIn("ack_requeue_true", result.error, ackmode)
-        mock_conn_cls.assert_not_called()
-
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_query_nacks_with_requeue(self, mock_conn_cls):
-        mock_conn = MagicMock()
-        mock_ch = MagicMock()
-        mock_conn.channel.return_value = mock_ch
-        mock_conn.is_open = True
-        mock_conn_cls.return_value = mock_conn
-        method = MagicMock(delivery_tag=1, routing_key="rk")
-        mock_ch.basic_get.return_value = (method, MagicMock(), b"x")
-        engine = RabbitmqEngine(instance=self.ins)
-
-        engine.query(sql="get queue=q count=1 ackmode=ack_requeue_true")
-
-        mock_ch.basic_nack.assert_called_once_with(delivery_tag=1, requeue=True)
-        mock_ch.basic_ack.assert_not_called()
-        mock_ch.basic_reject.assert_not_called()
 
     @patch("sql.engines.rabbitmq.pika.BlockingConnection")
     def test_execute_workflow_publish(self, mock_conn_cls):
@@ -630,32 +477,6 @@ class TestRabbitmqEngine(TestCase):
             mandatory=True,
         )
 
-    def test_validate_query_command_requires_queue_and_positive_count(self):
-        from sql.engines.mq_cli import MqCommand
-
-        with self.assertRaises(ValueError):
-            RabbitmqEngine._validate_query_command(
-                MqCommand(engine="rabbitmq", action="publish", args={}, raw_line="")
-            )
-        with self.assertRaises(ValueError):
-            RabbitmqEngine._validate_query_command(
-                MqCommand(
-                    engine="rabbitmq",
-                    action="get",
-                    args={"count": 1},
-                    raw_line="",
-                )
-            )
-        with self.assertRaises(ValueError):
-            RabbitmqEngine._validate_query_command(
-                MqCommand(
-                    engine="rabbitmq",
-                    action="get",
-                    args={"queue": "q", "count": 0},
-                    raw_line="",
-                )
-            )
-
     def test_validate_write_command_missing_required(self):
         from sql.engines.mq_cli import MqCommand
 
@@ -763,11 +584,6 @@ class TestRabbitmqEngine(TestCase):
                 )
             )
 
-    def test_apply_get_ackmode_rejects_unknown(self):
-        channel = MagicMock()
-        with self.assertRaises(ValueError):
-            RabbitmqEngine._apply_get_ackmode(channel, 1, "not_a_mode")
-
     def test_exchange_declare_passes_auto_delete(self):
         from sql.engines.mq_cli import parse_rabbitmq_line
 
@@ -814,37 +630,6 @@ class TestRabbitmqEngine(TestCase):
                     raw_line="",
                 ),
             )
-
-    @patch("sql.engines.rabbitmq.pika.BlockingConnection")
-    def test_run_get_applies_ackmode_after_batch_not_interleaved(self, mock_conn_cls):
-        """Codex #7: requeue must happen after the batch is fetched, not before
-        the next basic_get (which would redeliver the same head message and
-        yield duplicates instead of distinct messages)."""
-        mock_conn = MagicMock()
-        mock_ch = MagicMock()
-        mock_conn.channel.return_value = mock_ch
-        mock_conn.is_open = True
-        mock_conn_cls.return_value = mock_conn
-
-        m1 = MagicMock(delivery_tag=1, routing_key="rk1")
-        m2 = MagicMock(delivery_tag=2, routing_key="rk2")
-        mock_ch.basic_get.side_effect = [
-            (m1, MagicMock(), b"one"),
-            (m2, MagicMock(), b"two"),
-        ]
-        engine = RabbitmqEngine(instance=self.ins)
-
-        result = engine.run_get(
-            queue="q", count=2, timeout_sec=60, ackmode="ack_requeue_true"
-        )
-
-        self.assertEqual(result.rows, [["q", "rk1", "one"], ["q", "rk2", "two"]])
-        # Every basic_get happens before any nack (batch-then-ack).
-        ops = [c[0] for c in mock_ch.method_calls]
-        last_get = max(i for i, op in enumerate(ops) if op == "basic_get")
-        first_nack = min(i for i, op in enumerate(ops) if op == "basic_nack")
-        self.assertLess(last_get, first_nack)
-        self.assertEqual(mock_ch.basic_nack.call_count, 2)
 
     @patch("sql.engines.rabbitmq.pika.BlockingConnection")
     def test_execute_workflow_connection_failure_records_first_command(

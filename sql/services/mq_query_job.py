@@ -16,13 +16,8 @@ from django_q.tasks import async_task
 
 from common.config import SysConfig
 from sql.engines import get_engine
-from sql.engines.mq_cli import (
-    parse_mqtt_line,
-    parse_rabbitmq_line,
-    redact_mq_credentials,
-)
+from sql.engines.mq_cli import parse_mqtt_line, redact_mq_credentials
 from sql.engines.mqtt import MAX_SUBSCRIBE_COUNT, MqttEngine
-from sql.engines.rabbitmq import MAX_GET_COUNT, RabbitmqEngine
 from sql.models import Instance, QueryLog
 from sql.query_privileges import query_priv_check
 from sql.utils.resource_group import user_instances
@@ -36,7 +31,7 @@ JOB_CACHE_TTL = DEFAULT_TIMEOUT_MAX_SEC + 600
 
 AUDIT_NOT_PERSISTED_MSG = "审计记录写入失败：本次查询未进入查询历史/审计，请联系管理员"
 MQTT_COLUMN_LIST = ["topic", "payload", "qos", "retain"]
-RABBITMQ_COLUMN_LIST = ["queue", "routing_key", "body"]
+RABBITMQ_ASYNC_UNSUPPORTED_MSG = "仅 MQTT 支持异步查询任务"
 
 
 def job_cache_key(job_id: str) -> str:
@@ -170,32 +165,23 @@ def _is_cancelled(job_id: str, job: dict | None = None) -> bool:
 
 def create_mq_query_job(user, instance_id, db_name, sql_line) -> dict:
     instance = _get_readable_instance(user, instance_id)
-    if instance.db_type not in ("mqtt", "rabbitmq"):
+    if instance.db_type == "rabbitmq":
+        raise ValueError(RABBITMQ_ASYNC_UNSUPPORTED_MSG)
+    if instance.db_type != "mqtt":
         raise ValueError("仅 MQTT/RabbitMQ 支持异步查询任务")
 
     line = (sql_line or "").strip()
     if not line:
         raise ValueError("sql_line 不能为空")
 
-    if instance.db_type == "mqtt":
-        cmd = parse_mqtt_line(line)
-        if cmd.action != "sub":
-            raise ValueError("仅 sub 支持异步任务")
-        MqttEngine._validate_query_command(cmd)
-        requested_count = int(cmd.args.get("count", 10))
-        # Mirror MqttEngine.get_all_databases so the privilege check runs
-        # against the same database name the engine will use (Codex #12).
-        effective_db = db_name or instance.db_name or "default"
-    else:
-        cmd = parse_rabbitmq_line(line)
-        if cmd.action != "get":
-            raise ValueError("仅 get 支持异步任务")
-        # Also restricts ackmode to the non-destructive nack-requeue mode.
-        RabbitmqEngine._validate_query_command(cmd)
-        requested_count = int(cmd.args.get("count", 1))
-        # Mirror RabbitmqEngine._vhost so the privilege check and the engine
-        # agree on the vhost instead of checking "" but running on "/" (Codex #12).
-        effective_db = db_name or instance.db_name or "/"
+    cmd = parse_mqtt_line(line)
+    if cmd.action != "sub":
+        raise ValueError("仅 sub 支持异步任务")
+    MqttEngine._validate_query_command(cmd)
+    requested_count = int(cmd.args.get("count", 10))
+    # Mirror MqttEngine.get_all_databases so the privilege check runs
+    # against the same database name the engine will use (Codex #12).
+    effective_db = db_name or instance.db_name or "default"
 
     # Pass the requested count so query_priv_check returns the caller's
     # effective row limit; the worker enforces it (Codex #5).
@@ -311,7 +297,7 @@ def run_mq_query_job(job_id: str) -> None:
     # A long MQ wait (up to mq_query_timeout_max) exceeds the short cluster
     # retry we keep for everyone else, so django-q may re-queue the task while
     # it is still running; without this lock a second worker would run the same
-    # job and, with ack_requeue_false, ack/remove the same messages twice.
+    # job and subscribe to the same topic twice.
     # cache.add is atomic — it succeeds only if the key is absent — and the
     # lock outlives the longest possible job so it never expires mid-run
     # (Codex #9 / #S).
@@ -400,26 +386,8 @@ def run_mq_query_job(job_id: str) -> None:
                 db_name=job.get("db_name") or None,
                 full_sql=cmd.raw_line,
             )
-        elif instance.db_type == "rabbitmq":
-            cmd = parse_rabbitmq_line(line)
-            count = min(int(cmd.args.get("count", 1)), MAX_GET_COUNT)
-            # Clamp the fetched (and, with ack_requeue_false, removed) message
-            # count to the caller's query-privilege limit (Codex #5).
-            if limit_num > 0:
-                count = min(count, limit_num)
-            column_list = RABBITMQ_COLUMN_LIST
-            result = engine.run_get(
-                queue=cmd.args["queue"],
-                count=count,
-                timeout_sec=timeout_sec,
-                cancel_check=cancel_check,
-                on_message=on_message,
-                db_name=job.get("db_name") or None,
-                full_sql=cmd.raw_line,
-                ackmode=cmd.args.get("ackmode", "ack_requeue_true"),
-            )
         else:
-            raise ValueError("仅 MQTT/RabbitMQ 支持异步查询任务")
+            raise ValueError(RABBITMQ_ASYNC_UNSUPPORTED_MSG)
 
         # Persist the audit record before publishing the terminal status so a
         # client that stops polling at "done" still sees whether it was written.
@@ -436,8 +404,7 @@ def run_mq_query_job(job_id: str) -> None:
             # Prefer engine rows as authoritative. On an engine error the
             # ResultSet keeps its default empty list, so fall back to the
             # incremental cached rows instead of wiping partial rows that
-            # on_message already stored (with ack_requeue_false those rows may
-            # already have been removed from the queue) (Codex #8).
+            # on_message already stored (Codex #8).
             current["rows"] = list(result.rows or current.get("rows") or [])
             current["warning"] = result.warning or ""
             current["error"] = result.error or ""
