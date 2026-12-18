@@ -23,7 +23,9 @@ def test_pgsql_reports_original_error(monkeypatch, path, failure):
             original
         )
         if failure == "rollback":
-            conn.rollback.side_effect = psycopg2.OperationalError("test rollback failed")
+            conn.rollback.side_effect = psycopg2.OperationalError(
+                "test rollback failed"
+            )
 
     if path == "query":
         result = engine.query(db_name="test", sql="select 1")
