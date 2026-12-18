@@ -2040,7 +2040,10 @@ class IoTDBEngine(EngineBase):
                         id=line,
                         errlevel=2,
                         stagestatus="Execute Failed",
-                        errormessage=f"异常信息：{execute_result_item.error}",
+                        errormessage=(
+                            f"异常信息：{execute_result_item.error}"
+                            "；已执行的语句不会自动回滚"
+                        ),
                         sql=statement,
                         affected_rows=0,
                         execute_time=timer.cost,
@@ -2053,7 +2056,7 @@ class IoTDBEngine(EngineBase):
                         ReviewResult(
                             id=index,
                             errlevel=0,
-                            stagestatus="Audit completed",
+                            stagestatus="Not Executed",
                             errormessage="前序语句失败, 未执行",
                             sql=remaining_statement,
                             affected_rows=0,
