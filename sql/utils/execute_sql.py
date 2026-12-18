@@ -10,7 +10,7 @@ from sql.engines.models import ReviewResult, ReviewSet
 from sql.models import SqlWorkflow
 from sql.notify import notify_for_execute, EventType
 from sql.utils.workflow_audit import Audit
-from sql.engines import get_engine
+from sql.engines import engine_map, get_engine
 from sql.offlinedownload import OffLineDownLoad
 
 logger = logging.getLogger("default")
@@ -24,7 +24,11 @@ def _format_execution_row_ids(ids):
 
 
 def summarize_execution_result(execute_result):
-    """Summarize per-statement execution status for the workflow audit log."""
+    """Summarize per-statement execution status for the workflow audit log.
+
+    Only meaningful for engines that commit each statement on its own, so the
+    statements reported as executed really stay applied after a failure.
+    """
     rows = getattr(execute_result, "rows", None) or []
     if not rows:
         return ""
@@ -133,7 +137,9 @@ def execute_callback(task):
     elif task.result.warning or task.result.error:
         execute_result = task.result
         workflow.status = "workflow_exception"
-        execution_detail = summarize_execution_result(execute_result)
+        engine = engine_map.get(workflow.instance.db_type)
+        if getattr(engine, "commits_each_statement", False):
+            execution_detail = summarize_execution_result(execute_result)
     else:
         execute_result = task.result
         workflow.status = "workflow_finish"

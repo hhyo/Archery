@@ -1188,11 +1188,7 @@ class TestAsync(TestCase):
         )
         mock_notify.assert_called_once()
 
-    @patch("sql.utils.execute_sql.notify_for_execute")
-    @patch("sql.utils.execute_sql.Audit")
-    def test_call_back_logs_partial_failure_rows(self, mock_audit, mock_notify):
-        mock_audit.detail_by_workflow_id.return_value.audit_id = 123
-        mock_audit.add_log.return_value = "any thing"
+    def _partial_failure_result(self):
         execute_result = ReviewSet(
             rows=[
                 ReviewResult(
@@ -1218,7 +1214,17 @@ class TestAsync(TestCase):
             ]
         )
         execute_result.error = "execute failed"
-        self.task_result.result = execute_result
+        return execute_result
+
+    @patch("sql.utils.execute_sql.notify_for_execute")
+    @patch("sql.utils.execute_sql.Audit")
+    def test_call_back_logs_partial_failure_rows(self, mock_audit, mock_notify):
+        """逐条生效的引擎（IoTDB）在审计日志中记录逐句执行明细。"""
+        mock_audit.detail_by_workflow_id.return_value.audit_id = 123
+        mock_audit.add_log.return_value = "any thing"
+        self.master1.db_type = "iotdb"
+        self.master1.save()
+        self.task_result.result = self._partial_failure_result()
 
         execute_callback(self.task_result)
 
@@ -1230,6 +1236,23 @@ class TestAsync(TestCase):
         self.assertIn("失败 1 条（第2条）", operation_info)
         self.assertIn("未执行 1 条（第3条）", operation_info)
         self.assertIn("已执行的语句不会自动回滚", operation_info)
+
+    @patch("sql.utils.execute_sql.notify_for_execute")
+    @patch("sql.utils.execute_sql.Audit")
+    def test_call_back_skips_detail_for_transactional_engine(
+        self, mock_audit, mock_notify
+    ):
+        """整体回滚的引擎（如 PostgreSQL）不追加“不会自动回滚”的执行明细。"""
+        mock_audit.detail_by_workflow_id.return_value.audit_id = 123
+        mock_audit.add_log.return_value = "any thing"
+        self.master1.db_type = "pgsql"
+        self.master1.save()
+        self.task_result.result = self._partial_failure_result()
+
+        execute_callback(self.task_result)
+
+        operation_info = mock_audit.add_log.call_args.kwargs["operation_info"]
+        self.assertEqual(operation_info, "执行结果：执行有异常")
 
 
 class TestSQLAnalyze(TestCase):

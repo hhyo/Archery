@@ -235,6 +235,8 @@ def _lex_sql(sql):
             continue
         raise ValueError(f"无法解析 SQL 片段：{char}")
     return tokens, "".join(chars)
+
+
 def _consume_string_literal(text, quote="'"):
     """消费一个带引号的字符串，返回值和剩余文本；格式错误时返回 (None, text)。"""
     text = text.lstrip()
@@ -436,6 +438,8 @@ class IoTDBEngine(EngineBase):
     test_query = "SHOW DATABASES"
     name = "IoTDB"
     info = "Apache IoTDB engine (Table model)"
+    # 工单语句逐条执行、逐条生效；中途失败时，此前已执行的语句不会回滚。
+    commits_each_statement = True
 
     _DEFAULT_FETCH_SIZE = 5000
     _CONNECTION_TIMEOUT_MS = 10000
