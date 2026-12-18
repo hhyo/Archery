@@ -32,6 +32,8 @@ JOB_CACHE_TTL = DEFAULT_TIMEOUT_MAX_SEC + 600
 AUDIT_NOT_PERSISTED_MSG = "审计记录写入失败：本次查询未进入查询历史/审计，请联系管理员"
 MQTT_COLUMN_LIST = ["topic", "payload", "qos", "retain"]
 RABBITMQ_ASYNC_UNSUPPORTED_MSG = "仅 MQTT 支持异步查询任务"
+# A redelivery must not subscribe or audit again once the job has finished.
+TERMINAL_JOB_STATUSES = ("done", "failed", "cancelled")
 
 
 def job_cache_key(job_id: str) -> str:
@@ -127,17 +129,29 @@ def _load_job(job_id: str) -> dict:
     return job
 
 
-def _save_job(job: dict, ttl: int | None = None) -> dict:
+def _extend_job_lock(job_id: str, ttl: int) -> None:
+    """Keep the idempotency lock alive for as long as this payload write.
+
+    The payload TTL is refreshed on every save. A lock set only when the
+    worker starts would expire while the payload still exists, and a duplicate
+    delivery waiting behind a long django-q queue would subscribe again.
+    """
+    cache.set(job_lock_key(job_id), True, ttl)
+
+
+def _save_job(job: dict, ttl: int | None = None, *, extend_lock: bool = False) -> dict:
     if ttl is None:
         _, ttl = _resolve_timeout_sec()
     if not cache.set(job_cache_key(job["job_id"]), job, ttl):
         # A rejected write (e.g. a snapshot exceeding the cache item limit)
         # would otherwise leave polling clients with a stale state (Codex review).
         logger.warning("MQ 任务缓存写入失败：job_id=%s", job.get("job_id"))
+    if extend_lock:
+        _extend_job_lock(job["job_id"], ttl)
     return job
 
 
-def _update_job(job_id: str, mutator, ttl: int | None = None) -> dict:
+def _update_job(job_id: str, mutator, ttl: int | None = None, *, extend_lock: bool = False) -> dict:
     """Re-get job from cache, apply mutator in place, then set.
 
     Reduces lost-update races between cancel and on_message by always
@@ -152,6 +166,8 @@ def _update_job(job_id: str, mutator, ttl: int | None = None) -> dict:
     mutator(current)
     if not cache.set(key, current, ttl):
         logger.warning("MQ 任务缓存写入失败：job_id=%s", job_id)
+    if extend_lock:
+        _extend_job_lock(job_id, ttl)
     return current
 
 
@@ -291,17 +307,24 @@ def run_mq_query_job(job_id: str) -> None:
     if not job:
         logger.warning("mq query job missing: %s", job_id)
         return
+    # Reject before the lock and before any broker access. The payload can
+    # outlive a lock that was started with the worker: queue wait is baked
+    # into the payload TTL, and every save refreshes that TTL. A duplicate
+    # delivered after the old fixed lock expired would otherwise set the job
+    # back to running, subscribe again, and write a second audit record.
+    if job.get("status") in TERMINAL_JOB_STATUSES:
+        return
 
     _, ttl = _resolve_timeout_sec()
     # Atomic idempotency guard: ensure only one worker executes a given job.
-    # A long MQ wait (up to mq_query_timeout_max) exceeds the short cluster
-    # retry we keep for everyone else, so django-q may re-queue the task while
-    # it is still running; without this lock a second worker would run the same
-    # job and subscribe to the same topic twice.
-    # cache.add is atomic — it succeeds only if the key is absent — and the
-    # lock outlives the longest possible job so it never expires mid-run
-    # (Codex #9 / #S).
-    if not cache.add(job_lock_key(job_id), True, DEFAULT_TIMEOUT_MAX_SEC + 600):
+    # A long MQ wait exceeds the short cluster retry we keep for everyone else,
+    # so django-q may re-queue the task while it is still running. cache.add
+    # succeeds only if the key is absent. The TTL matches the payload lifetime
+    # and is refreshed on every worker save (see _extend_job_lock).
+    if not cache.add(job_lock_key(job_id), True, ttl):
+        return
+    job = cache.get(key)
+    if not job or job.get("status") in TERMINAL_JOB_STATUSES:
         return
     # Honor cancellation requested before the worker started (user hit Stop or
     # left the page between create and enqueue pickup). Without this, the worker
@@ -313,11 +336,11 @@ def run_mq_query_job(job_id: str) -> None:
             current["cancel"] = True
             current["status"] = "cancelled"
 
-        _update_job(job_id, mark_cancelled, ttl)
+        _update_job(job_id, mark_cancelled, ttl, extend_lock=True)
         return
 
     job["status"] = "running"
-    _save_job(job, ttl)
+    _save_job(job, ttl, extend_lock=True)
 
     instance_name = ""
     db_type = ""
@@ -365,7 +388,7 @@ def run_mq_query_job(job_id: str) -> None:
                 current["status"] = "partial"
 
             try:
-                _update_job(job_id, append_row, ttl)
+                _update_job(job_id, append_row, ttl, extend_lock=True)
             except KeyError:
                 return
 
@@ -417,7 +440,7 @@ def run_mq_query_job(job_id: str) -> None:
             else:
                 current["status"] = "done"
 
-        _update_job(job_id, finalize, ttl)
+        _update_job(job_id, finalize, ttl, extend_lock=True)
     except Exception as exc:
         logger.warning("mq query job failed: %s %s", job_id, exc)
         if audit_logged is None:
@@ -439,6 +462,6 @@ def run_mq_query_job(job_id: str) -> None:
                 current["status"] = "failed"
 
         try:
-            _update_job(job_id, mark_failed, ttl)
+            _update_job(job_id, mark_failed, ttl, extend_lock=True)
         except KeyError:
             pass

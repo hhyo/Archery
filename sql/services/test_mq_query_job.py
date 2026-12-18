@@ -921,3 +921,51 @@ def test_run_is_idempotent_under_duplicate_delivery(
     svc.run_mq_query_job(job_id)  # first delivery: acquires the lock, runs
     svc.run_mq_query_job(job_id)  # duplicate delivery: lock held, bails out
     assert calls["n"] == 1
+
+
+@pytest.mark.django_db
+def test_finished_job_is_not_rerun_after_the_lock_expires(
+    mqtt_instance, query_user, monkeypatch
+):
+    """Payload TTL covers queue wait and is refreshed on save; the lock must
+    not be the only guard. A late redelivery after the lock is gone must not
+    subscribe again or write a second audit row."""
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo"
+    )["job_id"]
+    calls = {"n": 0}
+    lock_timeouts = []
+    real_add = cache.add
+
+    def spy_add(key, value, timeout=None):
+        if key == svc.job_lock_key(job_id):
+            lock_timeouts.append(timeout)
+        return real_add(key, value, timeout)
+
+    monkeypatch.setattr(cache, "add", spy_add)
+
+    def fake_run_subscribe(self, *args, **kwargs):
+        calls["n"] += 1
+        result = ResultSet(
+            full_sql="", column_list=["topic", "payload", "qos", "retain"]
+        )
+        result.rows = []
+        result.affected_rows = 0
+        return result
+
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
+    svc.run_mq_query_job(job_id)
+    assert calls["n"] == 1
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "done"
+    _, payload_ttl = svc._resolve_timeout_sec()
+    assert lock_timeouts == [payload_ttl]
+    assert payload_ttl > svc.DEFAULT_TIMEOUT_MAX_SEC + 600
+    audits = QueryLog.objects.count()
+
+    cache.delete(svc.job_lock_key(job_id))
+    svc.run_mq_query_job(job_id)
+
+    assert calls["n"] == 1
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "done"
+    assert QueryLog.objects.count() == audits
