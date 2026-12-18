@@ -151,6 +151,8 @@ def test_stop_cancels_a_batch_create_that_returns_late():
     start = query.index("function cancelAllMqJobs(")
     stop = query[start : query.index("function onPageLeaveCancelMqJobs(")]
     assert "mqBatchStopped = true" in stop
+    assert "hasActiveMqJobs()" in stop
+    assert "setMqStopMode(true)" in stop
 
 
 def test_failed_and_stopped_mq_jobs_keep_received_rows():

@@ -56,6 +56,7 @@ def rabbitmq_instance(db, can_read_tag):
 def query_user(normal_user):
     perm = Permission.objects.get(codename="query_all_instances")
     normal_user.user_permissions.add(perm)
+    normal_user.user_permissions.add(Permission.objects.get(codename="query_submit"))
     return normal_user
 
 
@@ -595,6 +596,7 @@ def test_failed_engine_preserves_cached_partial_rows(
     final = cache.get(key)
     assert final["status"] == "failed"
     assert final["rows"] == [["demo", "partial-body", 0, False]]
+    assert QueryLog.objects.latest("id").effect_row == 1
 
 
 # --- Codex #12: privilege check uses the engine's effective db/vhost ---
@@ -1015,3 +1017,67 @@ def test_live_worker_redelivery_does_not_close_the_job(
     svc.run_mq_query_job(job_id)
 
     assert cache.get(key)["status"] == "running"
+
+
+@pytest.mark.django_db
+def test_revoked_query_submit_does_not_start_queued_job(
+    mqtt_instance, query_user, monkeypatch
+):
+    from django.contrib.auth.models import Permission
+
+    perm = Permission.objects.get(codename="query_submit")
+    query_user.user_permissions.add(perm)
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo"
+    )["job_id"]
+    query_user.user_permissions.remove(perm)
+    called = {"subscribe": False}
+
+    def fake_run_subscribe(self, *args, **kwargs):
+        called["subscribe"] = True
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.rows = []
+        return result
+
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
+    svc.run_mq_query_job(job_id)
+
+    assert called["subscribe"] is False
+    assert cache.get(svc.job_cache_key(job_id))["status"] == "failed"
+
+
+@pytest.mark.django_db
+def test_audit_write_does_not_let_a_poll_abandon_a_live_job(
+    mqtt_instance, query_user, monkeypatch
+):
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo -C 1"
+    )["job_id"]
+
+    def fake_run_subscribe(self, *args, **kwargs):
+        if kwargs.get("on_message"):
+            kwargs["on_message"](["demo", "hi", 0, False])
+        result = ResultSet(full_sql="", column_list=svc.MQTT_COLUMN_LIST)
+        result.rows = [["demo", "hi", 0, False]]
+        return result
+
+    real_write = svc._write_query_log
+
+    def write_after_lease_gap(*args, **kwargs):
+        # The subscribe loop has ended, so nothing refreshes the lease unless
+        # the worker keeps heartbeating through audit persistence.
+        cache.delete(svc.job_lease_key(job_id))
+        time.sleep(svc.JOB_LEASE_REFRESH_SEC + 0.3)
+        polled = svc.get_mq_query_job(query_user, job_id)
+        assert polled["status"] in ("running", "partial")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr("sql.engines.mqtt.MqttEngine.run_subscribe", fake_run_subscribe)
+    monkeypatch.setattr(svc, "_write_query_log", write_after_lease_gap)
+    svc.run_mq_query_job(job_id)
+
+    job = cache.get(svc.job_cache_key(job_id))
+    assert job["status"] == "done"
+    assert job["audit_logged"] is True

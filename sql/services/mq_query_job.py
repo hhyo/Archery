@@ -69,6 +69,33 @@ def _touch_job_lease(job_id: str) -> None:
     cache.set(job_lease_key(job_id), True, JOB_LEASE_SEC)
 
 
+def _start_job_heartbeat(job_id: str):
+    """Refresh the lease until the worker finishes, including audit writes.
+
+    The subscribe wait refreshes the lease from cancel_check, but that loop
+    has already ended before the query log is written. A blocked metadata
+    database must not make a live worker look dead.
+    """
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(JOB_LEASE_REFRESH_SEC):
+            _touch_job_lease(job_id)
+
+    thread = threading.Thread(
+        target=beat, name=f"mq-job-lease-{job_id[:8]}", daemon=True
+    )
+    thread.start()
+    return stop
+
+
+def _preserved_row_count(job_id: str, result_rows) -> int:
+    if result_rows:
+        return len(result_rows)
+    job = cache.get(job_cache_key(job_id)) or {}
+    return len(_rows_for_job(job_id, job))
+
+
 def _abandon_if_owner_dead(job_id: str, job: dict, ttl: int) -> dict:
     """Close a running job whose worker stopped refreshing its lease.
 
@@ -426,6 +453,7 @@ def run_mq_query_job(job_id: str) -> None:
     _touch_job_lease(job_id)
     job["status"] = "running"
     _save_job(job, ttl, extend_lock=True)
+    heartbeat_stop = _start_job_heartbeat(job_id)
 
     instance_name = ""
     db_type = ""
@@ -448,6 +476,8 @@ def run_mq_query_job(job_id: str) -> None:
         user = get_user_model().objects.filter(pk=job["user_id"]).first()
         if user is None or not user.is_active:
             raise PermissionError("用户不存在或已停用")
+        if not (user.is_superuser or user.has_perm("sql.query_submit")):
+            raise PermissionError("无执行查询权限")
         if (
             not user_instances(user, tag_codes=["can_read"])
             .filter(pk=instance.pk)
@@ -518,7 +548,7 @@ def run_mq_query_job(job_id: str) -> None:
         audit_logged = _write_query_log(
             job,
             instance_name,
-            effect_row=len(result.rows or []),
+            effect_row=_preserved_row_count(job_id, result.rows),
             cost_time=round(time.monotonic() - query_started, 3),
             db_type=db_type,
         )
@@ -552,7 +582,7 @@ def run_mq_query_job(job_id: str) -> None:
             audit_logged = _write_query_log(
                 job,
                 instance_name,
-                effect_row=0,
+                effect_row=_preserved_row_count(job_id, None),
                 cost_time=round(time.monotonic() - query_started, 3),
                 db_type=db_type,
             )
@@ -574,3 +604,5 @@ def run_mq_query_job(job_id: str) -> None:
             _update_job(job_id, mark_failed, ttl, extend_lock=True)
         except KeyError:
             pass
+    finally:
+        heartbeat_stop.set()

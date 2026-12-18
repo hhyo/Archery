@@ -1834,6 +1834,12 @@
                 return;
             }
             $.when.apply($, pending).always(function () {
+                // An older Stop can finish after Ctrl-Enter has already started
+                // the next job. That cleanup must not clear the new Stop mode.
+                if (hasActiveMqJobs()) {
+                    setMqStopMode(true);
+                    return;
+                }
                 finishMqQuerySession();
             });
         }
