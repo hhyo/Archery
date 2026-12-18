@@ -40,6 +40,7 @@ from .models import (
 )
 
 from sql.form import TunnelForm, InstanceForm
+from sql.utils.workflow_log_text import localize_log_info, localize_log_operator
 
 
 def user_permission_label(permission):
@@ -494,8 +495,8 @@ class WorkflowLogOperationFilter(admin.AllValuesFieldListFilter):
 class WorkflowLogAdmin(admin.ModelAdmin):
     list_display = (
         "operation_description",
-        "operation_info",
-        "operator_display",
+        "operation_detail",
+        "operator_name",
         "operation_time",
     )
     list_filter = (
@@ -509,6 +510,20 @@ class WorkflowLogAdmin(admin.ModelAdmin):
     )
     def operation_description(self, obj):
         return pgettext("workflow log action", obj.operation_type_desc)
+
+    @admin.display(
+        description=pgettext_lazy("workflow log admin", "操作信息"),
+        ordering="operation_info",
+    )
+    def operation_detail(self, obj):
+        return localize_log_info(obj.operation_info)
+
+    @admin.display(
+        description=WorkflowLog._meta.get_field("operator_display").verbose_name,
+        ordering="operator_display",
+    )
+    def operator_name(self, obj):
+        return localize_log_operator(obj.operator_display)
 
 
 # 实例数据库列表
@@ -680,14 +695,36 @@ class CloudAccessKeyAdmin(admin.ModelAdmin):
 
 
 # 登录审计日志
+class AuditEntryActionFilter(admin.AllValuesFieldListFilter):
+    def choices(self, changelist):
+        for choice in super().choices(changelist):
+            yield {
+                **choice,
+                "display": pgettext("audit log action", str(choice["display"])),
+            }
+
+
 @admin.register(AuditEntry)
 class AuditEntryAdmin(admin.ModelAdmin):
     list_display = (
         "user_id",
         "user_name",
         "user_display",
-        "action",
+        "action_description",
         "extra_info",
         "action_time",
     )
-    list_filter = ("user_id", "user_name", "user_display", "action", "extra_info")
+    list_filter = (
+        "user_id",
+        "user_name",
+        "user_display",
+        ("action", AuditEntryActionFilter),
+        "extra_info",
+    )
+
+    @admin.display(
+        description=pgettext_lazy("audit log admin", "动作"),
+        ordering="action",
+    )
+    def action_description(self, obj):
+        return pgettext("audit log action", obj.action)

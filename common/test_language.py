@@ -168,10 +168,27 @@ class LanguagePreferenceTests(SimpleTestCase):
                     self.assertIn('value="/login/?next=/index/"', html)
                     self.assertIn('class="form-inline language-form"', html)
         # The login page's document-wide Enter handler must skip the language form.
-        login_source = (
-            Path(settings.BASE_DIR) / "common/templates/login.html"
-        ).read_text()
-        self.assertIn('closest(".language-form")', login_source)
+        for template in ["login.html", "2fa.html"]:
+            source = (
+                Path(settings.BASE_DIR) / "common/templates" / template
+            ).read_text()
+            self.assertIn('closest(".language-form")', source)
+
+    def test_twofactor_page_includes_language_form(self):
+        request = RequestFactory().get("/login/2fa/")
+        for verify_mode in ["verify_config", "verify_only"]:
+            for language in ["en", "zh-hans"]:
+                with self.subTest(verify_mode=verify_mode, language=language), override(
+                    language
+                ):
+                    html = render_to_string(
+                        "2fa.html", {"verify_mode": verify_mode}, request=request
+                    )
+                    self.assertIn(f'<html lang="{language}">', html)
+                    self.assertIn('action="/i18n/setlang/"', html)
+                    self.assertIn(f'value="{language}" selected', html)
+                    self.assertIn('value="/login/2fa/"', html)
+                    self.assertIn('class="form-inline language-form"', html)
 
     def test_login_and_navigation_translations(self):
         request = RequestFactory().get("/login/")
@@ -2928,6 +2945,366 @@ class WorkflowLogTranslationTests(SimpleTestCase):
                 )
 
 
+class AuditLogActionLanguageTests(SimpleTestCase):
+    def test_audit_log_api_translates_known_actions_and_keeps_stored_values(self):
+        import datetime
+        from sql.audit_log import audit_log
+
+        for language, expected in [
+            ("en", ["Log in", "Login failed", "自定义动作"]),
+            ("zh-hans", ["登入", "登入失败", "自定义动作"]),
+        ]:
+            rows = [
+                {
+                    "user_id": 1,
+                    "user_name": "user",
+                    "user_display": "User",
+                    "action": action,
+                    "extra_info": "127.0.0.1",
+                    "action_time": datetime.datetime(2026, 1, 1),
+                }
+                for action in ["登入", "登入失败", "自定义动作"]
+            ]
+            request = RequestFactory().post("/audit/log/", {"action": "登入"})
+            with self.subTest(language=language), override(language), patch(
+                "sql.audit_log.AuditEntry.objects.filter"
+            ) as query:
+                queryset = query.return_value
+                queryset.count.return_value = len(rows)
+                queryset.order_by.return_value.__getitem__.return_value.values.return_value = (
+                    rows
+                )
+                response = audit_log.__wrapped__(request)
+                # Filtering still uses the stored value, not the translated label.
+                query.assert_called_once_with(action="登入")
+                data = json.loads(response.content)
+                self.assertEqual(
+                    [row["action_display"] for row in data["rows"]], expected
+                )
+                self.assertEqual(
+                    [row["action"] for row in data["rows"]],
+                    ["登入", "登入失败", "自定义动作"],
+                )
+                self.assertEqual(data["rows"][0]["extra_info"], "127.0.0.1")
+
+    def test_offline_download_details_follow_language(self):
+        from sql.audit_log import audit_extra_info_label
+
+        cases = [
+            (
+                "工单id：29，文件：导出 1.zip",
+                "Workflow ID: 29, file: 导出 1.zip",
+            ),
+            (
+                "工单id：29，文件：a.zip，error:文件不存在。",
+                "Workflow ID: 29, file: a.zip, error: The file does not exist.",
+            ),
+            (
+                "工单id：29，文件：a.zip，error:原始驱动错误",
+                "Workflow ID: 29, file: a.zip, error: 原始驱动错误",
+            ),
+        ]
+        for stored, english in cases:
+            with self.subTest(stored=stored):
+                with override("en"):
+                    self.assertEqual(
+                        audit_extra_info_label("离线下载", stored), english
+                    )
+                with override("zh-hans"):
+                    self.assertEqual(audit_extra_info_label("离线下载", stored), stored)
+        with override("en"):
+            # Other actions and unknown formats are shown as stored.
+            self.assertEqual(
+                audit_extra_info_label("登入", "工单id：1，文件：a.zip"),
+                "工单id：1，文件：a.zip",
+            )
+            self.assertEqual(audit_extra_info_label("离线下载", "自定义"), "自定义")
+            self.assertEqual(audit_extra_info_label("离线下载", None), None)
+
+    def test_audit_page_filter_shows_translated_labels_with_stored_values(self):
+        from sql.views import audit
+
+        request = RequestFactory().get("/audit/")
+        request.user = SimpleNamespace(is_authenticated=True, is_superuser=True)
+        with override("en"), patch(
+            "sql.views.AuditEntry.objects.values_list"
+        ) as values_list, patch("sql.views.render") as render_page:
+            values_list.return_value.distinct.return_value = [
+                ("登出",),
+                ("离线下载",),
+                ("自定义动作",),
+            ]
+            audit.__wrapped__(request)
+            context = render_page.call_args.args[2]
+            self.assertEqual(
+                context["action_types"],
+                [
+                    {"value": "登出", "display": "Log out"},
+                    {"value": "离线下载", "display": "Offline download"},
+                    {"value": "自定义动作", "display": "自定义动作"},
+                ],
+            )
+        source = (Path(settings.BASE_DIR) / "sql/templates/audit.html").read_text()
+        self.assertIn(
+            '<option value="{{ action_type.value }}">{{ action_type.display }}</option>',
+            source,
+        )
+        self.assertIn("field: 'action_display'", source)
+
+    def test_audit_admin_translates_action_column(self):
+        from django.contrib import admin
+        from sql.models import AuditEntry
+
+        model_admin = admin.site._registry[AuditEntry]
+        for language, expected in [("en", "Log out"), ("zh-hans", "登出")]:
+            with self.subTest(language=language), override(language):
+                self.assertEqual(
+                    model_admin.action_description(SimpleNamespace(action="登出")),
+                    expected,
+                )
+                self.assertEqual(
+                    model_admin.action_description(
+                        SimpleNamespace(action="自定义动作")
+                    ),
+                    "自定义动作",
+                )
+
+
+class WorkflowLogDetailLanguageTests(SimpleTestCase):
+    def test_system_log_details_follow_language_and_keep_user_content(self):
+        from sql.utils.workflow_log_text import localize_log_info
+
+        remark = "请尽快 OK, 谢谢"
+        cases = [
+            ("系统直接审核不通过", "Automatically rejected by the system"),
+            (
+                "无需审批，系统直接审核通过",
+                "No approval required; automatically approved by the system",
+            ),
+            ("工单开始执行", "Workflow execution started"),
+            ("系统定时执行工单", "Scheduled execution started by the system"),
+            ("工单执行排队中", "Workflow queued for execution"),
+            ("确认手工执行结束", "Manual execution confirmed as finished"),
+            # The exact formats written by sql/utils/workflow_audit.py.
+            (
+                f"审批备注: {remark}, 无下级审批",
+                f"Approval note: {remark}; no further approval",
+            ),
+            ("审批备注: , 无下级审批", "Approval note: ; no further approval"),
+            (
+                f"审批备注：{remark}, 下级审批：DBA 组",
+                f"Approval note: {remark}; next approval: DBA 组",
+            ),
+            (f"审批备注：{remark}", f"Approval note: {remark}"),
+            (f"取消原因：{remark}", f"Cancellation reason: {remark}"),
+            (
+                "等待审批，审批流程：DBA 组 -> 运维组",
+                "Waiting for approval; approval flow: DBA 组 -> 运维组",
+            ),
+        ]
+        for stored, english in cases:
+            with self.subTest(stored=stored):
+                with override("en"):
+                    self.assertEqual(localize_log_info(stored), english)
+                with override("zh-hans"):
+                    self.assertEqual(localize_log_info(stored), stored)
+        for stored in ["", None, "自定义日志", "审批备注", "执行结果"]:
+            with self.subTest(stored=stored), override("en"):
+                self.assertEqual(localize_log_info(stored), stored)
+
+    def test_execution_result_translates_known_status_only(self):
+        from sql.models import SQL_WORKFLOW_CHOICES
+        from sql.utils.workflow_log_text import localize_log_info
+
+        status_label = dict(SQL_WORKFLOW_CHOICES)["workflow_finish"]
+        with override("zh-hans"):
+            stored = f"执行结果：{status_label}"
+            self.assertEqual(localize_log_info(stored), stored)
+        with override("en"):
+            self.assertEqual(
+                localize_log_info(stored), f"Execution result: {status_label}"
+            )
+            self.assertNotRegex(localize_log_info(stored), "[\u4e00-\u9fff]")
+            self.assertEqual(
+                localize_log_info("执行结果：未知状态"),
+                "Execution result: 未知状态",
+            )
+
+    def test_system_operator_name(self):
+        from sql.utils.workflow_log_text import localize_log_operator
+
+        with override("en"):
+            self.assertEqual(localize_log_operator("系统"), "System")
+            self.assertEqual(localize_log_operator("张三"), "张三")
+        with override("zh-hans"):
+            self.assertEqual(localize_log_operator("系统"), "系统")
+
+    def test_log_endpoints_localize_details(self):
+        import datetime
+        from common.workflow import log
+        from sql_api.api_workflow_operations import WorkflowLogView
+
+        rows = lambda: [
+            {
+                "operation_type_desc": "执行结束",
+                "operation_info": "审批备注: 原文, 无下级审批",
+                "operator_display": "系统",
+                "operation_time": datetime.datetime(2026, 1, 1),
+            }
+        ]
+        with override("en"), patch.object(
+            WorkflowLogView,
+            "get_audit_workflow",
+            return_value=(SimpleNamespace(), SimpleNamespace(id=1)),
+        ), patch("sql_api.api_workflow_operations.ensure_log_viewable"), patch(
+            "sql_api.api_workflow_operations.WorkflowLog.objects.filter"
+        ) as query:
+            query.return_value.order_by.return_value.values.return_value = rows()
+            row = WorkflowLogView().get(SimpleNamespace(user=None), 1).data["rows"][0]
+            self.assertEqual(
+                row["operation_info"], "Approval note: 原文; no further approval"
+            )
+            self.assertEqual(row["operator_display"], "System")
+
+        request = RequestFactory().post(
+            "/workflow/log/", {"workflow_id": 1, "workflow_type": 1}
+        )
+        with override("en"), patch(
+            "common.workflow.WorkflowAudit.objects.get",
+            return_value=SimpleNamespace(audit_id=1),
+        ), patch("common.workflow.WorkflowLog.objects.filter") as query:
+            query.return_value.order_by.return_value.values.return_value = rows()
+            query.return_value.count.return_value = 1
+            row = json.loads(log(request).content)["rows"][0]
+            self.assertEqual(
+                row["operation_info"], "Approval note: 原文; no further approval"
+            )
+            self.assertEqual(row["operator_display"], "System")
+
+
+class WorkflowResultStageLanguageTests(SimpleTestCase):
+    def test_content_api_translates_archery_stages_and_keeps_engine_text(self):
+        from sql_api.api_workflow_operations import WorkflowContentView
+
+        review = json.dumps(
+            [
+                {"id": 1, "stagestatus": "行数统计完成", "errormessage": "None"},
+                {"id": 2, "stagestatus": "检查未通过！", "errormessage": "原始错误"},
+                {"id": 3, "stagestatus": "Audit completed", "errormessage": ""},
+                {"id": 4, "stagestatus": "引擎自定义阶段", "errormessage": ""},
+                {
+                    "id": 5,
+                    "stagestatus": "执行正常",
+                    "errormessage": "保存文件: 导出_1.zip",
+                },
+            ]
+        )
+        workflow = SimpleNamespace(
+            id=1,
+            status="workflow_manreviewing",
+            sqlworkflowcontent=SimpleNamespace(
+                review_content=review, execute_result="", sql_content="SELECT 1"
+            ),
+        )
+        for language, expected in [
+            (
+                "en",
+                [
+                    "Row count completed",
+                    "Check failed!",
+                    "Audit completed",
+                    "引擎自定义阶段",
+                    "Executed successfully",
+                ],
+            ),
+            (
+                "zh-hans",
+                [
+                    "行数统计完成",
+                    "检查未通过！",
+                    "Audit completed",
+                    "引擎自定义阶段",
+                    "执行正常",
+                ],
+            ),
+        ]:
+            with self.subTest(language=language), override(language), patch.object(
+                WorkflowContentView,
+                "get_audit_workflow",
+                return_value=(SimpleNamespace(), workflow),
+            ), patch("sql_api.api_workflow_operations.ensure_viewable"):
+                rows = (
+                    WorkflowContentView()
+                    .get(SimpleNamespace(user=None), 1)
+                    .data["rows"]
+                )
+                self.assertEqual([row["stagestatus"] for row in rows], expected)
+                self.assertEqual(rows[1]["errormessage"], "原始错误")
+                self.assertEqual(
+                    rows[4]["errormessage"],
+                    (
+                        "Saved file: 导出_1.zip"
+                        if language == "en"
+                        else "保存文件: 导出_1.zip"
+                    ),
+                )
+
+
+class QueryAccessDuplicateLanguageTests(SimpleTestCase):
+    def test_duplicate_request_messages_follow_language(self):
+        from sql.query_privileges import query_priv_apply
+
+        base = {
+            "title": "t",
+            "instance_name": "ins",
+            "group_name": "g",
+            "valid_date": "2026-12-31",
+            "limit_num": "100",
+        }
+        cases = [
+            (
+                {**base, "priv_type": "1", "db_list[]": ["db"]},
+                True,
+                False,
+                "You already have access to database db on instance ins; "
+                "a duplicate request is not allowed.",
+            ),
+            (
+                {**base, "priv_type": "2", "db_name": "db", "table_list[]": ["tb"]},
+                True,
+                False,
+                "You already have full access to database db on instance ins; "
+                "a duplicate request is not allowed.",
+            ),
+            (
+                {**base, "priv_type": "2", "db_name": "db", "table_list[]": ["tb"]},
+                False,
+                True,
+                "You already have query access to table db.tb on instance ins; "
+                "a duplicate request is not allowed.",
+            ),
+        ]
+        for data, db_priv, tb_priv, expected in cases:
+            request = RequestFactory().post("/query/applyforprivileges/", data)
+            request.user = SimpleNamespace(username="u", display="U")
+            with self.subTest(data=data), override("en"), patch(
+                "sql.query_privileges.ResourceGroup.objects.get",
+                return_value=SimpleNamespace(group_id=1),
+            ), patch("sql.query_privileges.user_instances"), patch(
+                "sql.query_privileges.Instance.objects.get",
+                return_value=SimpleNamespace(db_type="mysql"),
+            ), patch(
+                "sql.query_privileges._db_priv", return_value=db_priv
+            ), patch(
+                "sql.query_privileges._tb_priv", return_value=tb_priv
+            ), patch(
+                "sql.query_privileges.QueryPrivilegesApply"
+            ) as apply_model:
+                result = json.loads(query_priv_apply.__wrapped__(request).content)
+                self.assertEqual(result, {"status": 1, "msg": expected, "data": []})
+                apply_model.assert_not_called()
+
+
 class DocumentationLanguageTests(SimpleTestCase):
     def test_english_document_and_custom_document_fallback(self):
         from tempfile import TemporaryDirectory
@@ -4288,6 +4665,41 @@ class AdminFilterCoverageTests(SimpleTestCase):
                     self.assertNotEqual(str(result["display"]), "提交")
                 else:
                     self.assertEqual(str(result["display"]), "提交")
+
+
+class AdminLogDisplayLanguageTests(SimpleTestCase):
+    def test_audit_action_filter_translates_label_only(self):
+        from django.contrib import admin
+        from sql.admin import AuditEntryActionFilter
+
+        source = {"display": "登出", "query_string": "?action=登出", "selected": True}
+        action_filter = AuditEntryActionFilter.__new__(AuditEntryActionFilter)
+        for language, expected in [("en", "Log out"), ("zh-hans", "登出")]:
+            with override(language), patch.object(
+                admin.AllValuesFieldListFilter, "choices", return_value=iter([source])
+            ):
+                result = list(action_filter.choices(None))[0]
+                self.assertEqual(str(result["display"]), expected)
+                self.assertEqual(result["query_string"], "?action=登出")
+                self.assertTrue(result["selected"])
+
+    def test_workflow_log_admin_columns_translate_system_text_only(self):
+        from django.contrib import admin
+        from sql.models import WorkflowLog
+
+        model_admin = admin.site._registry[WorkflowLog]
+        system = SimpleNamespace(operation_info="工单开始执行", operator_display="系统")
+        user = SimpleNamespace(operation_info="用户备注", operator_display="张三")
+        with override("en"):
+            self.assertEqual(
+                model_admin.operation_detail(system), "Workflow execution started"
+            )
+            self.assertEqual(model_admin.operator_name(system), "System")
+            self.assertEqual(model_admin.operation_detail(user), "用户备注")
+            self.assertEqual(model_admin.operator_name(user), "张三")
+        with override("zh-hans"):
+            self.assertEqual(model_admin.operation_detail(system), "工单开始执行")
+            self.assertEqual(model_admin.operator_name(system), "系统")
 
 
 class RemainingValidationCoverageTests(SimpleTestCase):

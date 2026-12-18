@@ -7263,3 +7263,132 @@ msgstr "The %(keyword)s keyword is not allowed\n"
 
 msgid "当前ClickHouse实例版本低于20.6.3，不支持explain!"
 msgstr "This ClickHouse instance is older than 20.6.3 and does not support EXPLAIN"
+
+msgctxt "audit log action"
+msgid "登入"
+msgstr "Log in"
+
+msgctxt "audit log action"
+msgid "登出"
+msgstr "Log out"
+
+msgctxt "audit log action"
+msgid "登入失败"
+msgstr "Login failed"
+
+msgctxt "audit log action"
+msgid "离线下载"
+msgstr "Offline download"
+
+msgctxt "audit log action"
+msgid "下载"
+msgstr "Download"
+
+msgctxt "audit log action"
+msgid "复制Markdown"
+msgstr "Copy as Markdown"
+
+msgctxt "workflow log detail"
+msgid "系统直接审核不通过"
+msgstr "Automatically rejected by the system"
+
+msgctxt "workflow log detail"
+msgid "无需审批，系统直接审核通过"
+msgstr "No approval required; automatically approved by the system"
+
+msgctxt "workflow log detail"
+msgid "工单开始执行"
+msgstr "Workflow execution started"
+
+msgctxt "workflow log detail"
+msgid "系统定时执行工单"
+msgstr "Scheduled execution started by the system"
+
+msgctxt "workflow log detail"
+msgid "工单执行排队中"
+msgstr "Workflow queued for execution"
+
+msgctxt "workflow log detail"
+msgid "确认手工执行结束"
+msgstr "Manual execution confirmed as finished"
+
+#, python-format
+msgctxt "workflow log detail"
+msgid "审批备注：%(remark)s，无下级审批"
+msgstr "Approval note: %(remark)s; no further approval"
+
+#, python-format
+msgctxt "workflow log detail"
+msgid "审批备注：%(remark)s，下级审批：%(group)s"
+msgstr "Approval note: %(remark)s; next approval: %(group)s"
+
+#, python-format
+msgctxt "workflow log detail"
+msgid "审批备注：%(remark)s"
+msgstr "Approval note: %(remark)s"
+
+#, python-format
+msgctxt "workflow log detail"
+msgid "取消原因：%(remark)s"
+msgstr "Cancellation reason: %(remark)s"
+
+#, python-format
+msgctxt "workflow log detail"
+msgid "等待审批，审批流程：%(flow)s"
+msgstr "Waiting for approval; approval flow: %(flow)s"
+
+#, python-format
+msgctxt "workflow log detail"
+msgid "执行结果：%(result)s"
+msgstr "Execution result: %(result)s"
+
+msgctxt "workflow log detail"
+msgid "系统"
+msgstr "System"
+
+msgctxt "workflow result stage"
+msgid "行数统计完成"
+msgstr "Row count completed"
+
+msgctxt "workflow result stage"
+msgid "执行正常"
+msgstr "Executed successfully"
+
+msgctxt "workflow result stage"
+msgid "异常终止"
+msgstr "Terminated abnormally"
+
+msgctxt "workflow result stage"
+msgid "检查未通过！"
+msgstr "Check failed!"
+
+#, python-format
+msgctxt "workflow result stage"
+msgid "保存文件：%(file)s"
+msgstr "Saved file: %(file)s"
+
+#, python-format
+msgctxt "audit log detail"
+msgid "工单id：%(workflow_id)s，文件：%(file)s"
+msgstr "Workflow ID: %(workflow_id)s, file: %(file)s"
+
+#, python-format
+msgctxt "audit log detail"
+msgid "，错误：%(error)s"
+msgstr ", error: %(error)s"
+
+msgctxt "audit log detail"
+msgid "文件不存在。"
+msgstr "The file does not exist."
+
+#, python-format
+msgid "你已拥有%(instance)s实例%(db)s库权限，不能重复申请"
+msgstr "You already have access to database %(db)s on instance %(instance)s; a duplicate request is not allowed."
+
+#, python-format
+msgid "你已拥有%(instance)s实例%(db)s库的全部权限，不能重复申请"
+msgstr "You already have full access to database %(db)s on instance %(instance)s; a duplicate request is not allowed."
+
+#, python-format
+msgid "你已拥有%(instance)s实例%(db)s.%(table)s表的查询权限，不能重复申请"
+msgstr "You already have query access to table %(db)s.%(table)s on instance %(instance)s; a duplicate request is not allowed."

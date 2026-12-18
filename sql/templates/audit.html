@@ -7,7 +7,7 @@
             <select id="navStatus" class="form-control selectpicker">
                 <option value="" selected="selected">{% translate "动作" context "remaining pages" %}</option>
                     {% for action_type in action_types %}
-                    <option value={{ action_type }}>{{ action_type }}</option>
+                    <option value="{{ action_type.value }}">{{ action_type.display }}</option>
                     {% endfor %}
             </select>
         </div>
@@ -169,7 +169,7 @@
                     field: 'user_display'
                 },{
                     title: '{% translate "动作" context "remaining pages" %}',
-                    field: 'action'
+                    field: 'action_display'
                 
                 },{
                     title: '{% translate "额外信息" context "remaining pages" %}',

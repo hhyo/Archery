@@ -6,6 +6,7 @@ from common.utils.const import WorkflowStatus
 from common.utils.extend_json_encoder import ExtendJSONEncoder, ExtendJSONEncoderFTime
 from sql.models import WorkflowAudit, WorkflowLog
 from sql.utils.resource_group import user_groups
+from sql.utils.workflow_log_text import localize_log_info, localize_log_operator
 
 
 # 获取审核列表
@@ -87,7 +88,11 @@ def log(request):
         count = 0
 
     # QuerySet 序列化
-    rows = [row for row in workflow_logs]
+    rows = []
+    for row in workflow_logs:
+        row["operation_info"] = localize_log_info(row["operation_info"])
+        row["operator_display"] = localize_log_operator(row["operator_display"])
+        rows.append(row)
     result = {"total": count, "rows": rows}
     # 返回查询结果
     return HttpResponse(

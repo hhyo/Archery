@@ -15,6 +15,8 @@ from sql.engines import get_engine, engine_map
 from common.utils.permission import superuser_required
 from common.utils.convert import Convert
 from sql.utils.tasks import task_info
+from sql.audit_log import audit_action_label
+from sql.utils.workflow_log_text import localize_log_info
 from sql.offlinedownload import OffLineDownLoad
 from sql.utils.resource_group import user_groups, user_instances
 
@@ -244,7 +246,9 @@ def _sqlworkflow_detail_context(request, workflow_id):
             workflow_type=WorkflowType.SQL_REVIEW,
         )
         audit_id = audit_detail.audit_id
-        last_operation_info = Audit.logs(audit_id=audit_id).latest("id").operation_info
+        last_operation_info = localize_log_info(
+            Audit.logs(audit_id=audit_id).latest("id").operation_info
+        )
     except Exception as e:
         logger.debug(f"无审核日志记录，错误信息{e}")
         last_operation_info = ""
@@ -424,7 +428,7 @@ def _queryapplydetail_context(request, apply_id):
             audit_id = Audit.detail_by_workflow_id(
                 workflow_id=apply_id, workflow_type=1
             ).audit_id
-            last_operation_info = (
+            last_operation_info = localize_log_info(
                 Audit.logs(audit_id=audit_id).latest("id").operation_info
             )
         except Exception as e:
@@ -572,7 +576,7 @@ def _archive_detail_context(request, id):
             audit_id = Audit.detail_by_workflow_id(
                 workflow_id=id, workflow_type=3
             ).audit_id
-            last_operation_info = (
+            last_operation_info = localize_log_info(
                 Audit.logs(audit_id=audit_id).latest("id").operation_info
             )
         except Exception as e:
@@ -705,7 +709,9 @@ def dbaprinciples(request):
 def audit(request):
     """通用审计日志页面"""
     _action_types = AuditEntry.objects.values_list("action").distinct()
-    action_types = [i[0] for i in _action_types]
+    action_types = [
+        {"value": i[0], "display": audit_action_label(i[0])} for i in _action_types
+    ]
     return render(request, "audit.html", {"action_types": action_types})
 
 

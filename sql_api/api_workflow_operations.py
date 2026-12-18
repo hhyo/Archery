@@ -30,6 +30,12 @@ from sql.utils.sql_review import (
 )
 from sql.utils.tasks import add_sql_schedule, del_schedule
 from sql.utils.workflow_audit import Audit, AuditV2, AuditException, get_auditor
+from sql.utils.workflow_log_text import (
+    localize_log_info,
+    localize_log_operator,
+    localize_result_message,
+    localize_stage_status,
+)
 from .permissions import IsWorkflowListPageUser, IsWorkflowPageUser
 from .serializers import (
     SqlWorkflowDetailSerializer,
@@ -362,7 +368,14 @@ class WorkflowContentView(WorkflowOperationAPIView):
                     )
                 ]
             ).json()
-        return Response({"rows": json.loads(rows)})
+        rows = json.loads(rows)
+        for row in rows:
+            if isinstance(row, dict):
+                if "stagestatus" in row:
+                    row["stagestatus"] = localize_stage_status(row["stagestatus"])
+                if "errormessage" in row:
+                    row["errormessage"] = localize_result_message(row["errormessage"])
+        return Response({"rows": rows})
 
 
 class WorkflowRollbackView(WorkflowOperationAPIView):
@@ -692,6 +705,8 @@ class WorkflowLogView(WorkflowOperationAPIView):
             row["operation_type_desc"] = action_labels.get(
                 row["operation_type_desc"], row["operation_type_desc"]
             )
+            row["operation_info"] = localize_log_info(row["operation_info"])
+            row["operator_display"] = localize_log_operator(row["operator_display"])
         serializer = WorkflowLogListResponseSerializer(
             {"total": len(rows), "rows": rows}
         )
