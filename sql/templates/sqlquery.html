@@ -1640,7 +1640,10 @@
 
         function display_mq_job_result(job, tabN) {
             var n = tabN;
-            if (job.error || job.status === 'failed') {
+            var rows = job.rows || [];
+            // 失败时服务端仍保留已收到的消息。没有行才只显示错误，
+            // 有行则继续画消息表，错误写在状态栏，避免把已显示的结果清掉。
+            if ((job.error || job.status === 'failed') && rows.length === 0) {
                 $("#query_result" + n).bootstrapTable('destroy').bootstrapTable({
                     escape: true,
                     columns: [{field: 'error', title: 'Error'}],
@@ -1695,6 +1698,9 @@
                 });
             }
             var timeLabel = job.status || '';
+            if (job.error) {
+                timeLabel += (timeLabel ? ' | ' : '') + job.error;
+            }
             if (job.warning) {
                 timeLabel += (timeLabel ? ' | ' : '') + job.warning;
             }
@@ -1759,6 +1765,50 @@
             return $("#execute_result_tab" + tabN).attr("data-mq-job") === jobId;
         }
 
+        function renderStoppedMqJob(jobId, meta, job) {
+            if (!ownsResultTab(jobId, meta.tabN)) {
+                return;
+            }
+            var rows = (job && job.rows) || [];
+            if (rows.length > 0) {
+                var snapshot = job;
+                if (job.status === 'pending' || job.status === 'running' ||
+                    job.status === 'partial') {
+                    snapshot = $.extend({}, job, {status: 'cancelled'});
+                }
+                display_mq_job_result(snapshot, meta.tabN);
+                return;
+            }
+            // 还没收到消息时不要用空结果重绘，否则会盖掉当前表格。
+            $("#time" + meta.tabN).text('cancelled');
+        }
+
+        function pollStoppedMqJob(jobId, meta, attempt) {
+            var deferred = $.Deferred();
+            $.ajax({
+                type: 'get',
+                url: '/api/v1/sqlquery/mq-jobs/' + jobId + '/',
+                dataType: 'json'
+            }).done(function (job) {
+                var terminal = job.status === 'done' || job.status === 'cancelled' ||
+                    job.status === 'failed';
+                if (!terminal && attempt < 25) {
+                    setTimeout(function () {
+                        pollStoppedMqJob(jobId, meta, attempt + 1)
+                            .done(deferred.resolve)
+                            .fail(deferred.reject);
+                    }, 200);
+                    return;
+                }
+                renderStoppedMqJob(jobId, meta, job);
+                deferred.resolve();
+            }).fail(function () {
+                renderStoppedMqJob(jobId, meta, null);
+                deferred.resolve();
+            });
+            return deferred.promise();
+        }
+
         function cancelAllMqJobs() {
             // Stop polls before cancel POSTs so status GETs cannot exhaust the
             // shared throttle and leave Stop returning HTTP 429.
@@ -1766,21 +1816,23 @@
             ids.forEach(function (jobId) {
                 clearMqPollTimer(jobId);
             });
+            var pending = [];
             ids.forEach(function (jobId) {
                 var meta = mqJobs[jobId];
                 cancelMqJob(jobId, false);
                 if (meta && ownsResultTab(jobId, meta.tabN)) {
-                    display_mq_job_result({
-                        status: 'cancelled',
-                        column_list: [],
-                        rows: [],
-                        warning: ''
-                    }, meta.tabN);
+                    pending.push(pollStoppedMqJob(jobId, meta, 0));
                 }
             });
             mqJobs = {};
             mqPollTimers = {};
-            finishMqQuerySession();
+            if (pending.length === 0) {
+                finishMqQuerySession();
+                return;
+            }
+            $.when.apply($, pending).always(function () {
+                finishMqQuerySession();
+            });
         }
 
         function onPageLeaveCancelMqJobs() {

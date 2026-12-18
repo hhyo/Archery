@@ -226,7 +226,10 @@ def test_on_message_sets_column_list_while_partial(
             snapshot = cache.get(svc.job_cache_key(job_id))
             mid["status"] = snapshot["status"]
             mid["column_list"] = list(snapshot.get("column_list") or [])
-            mid["rows"] = list(snapshot.get("rows") or [])
+            mid["payload_rows"] = list(snapshot.get("rows") or [])
+            mid["rows"] = list(
+                svc.get_mq_query_job(query_user, job_id).get("rows") or []
+            )
         result = ResultSet(
             full_sql=kwargs.get("full_sql", ""),
             column_list=["topic", "payload", "qos", "retain"],
@@ -239,7 +242,9 @@ def test_on_message_sets_column_list_while_partial(
     svc.run_mq_query_job(job_id)
     assert mid["status"] == "partial"
     assert mid["column_list"] == ["topic", "payload", "qos", "retain"]
+    assert mid["payload_rows"] == []
     assert mid["rows"] == [["demo", "hello", 0, False]]
+    assert cache.get(svc.job_row_key(job_id, 0)) == ["demo", "hello", 0, False]
 
 
 @pytest.mark.django_db

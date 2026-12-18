@@ -137,6 +137,21 @@ def test_missing_mq_job_stops_polling():
     assert "任务不存在或已过期" in body
 
 
+def test_failed_and_stopped_mq_jobs_keep_received_rows():
+    """A failed or stopped subscription must not replace messages already
+    shown with an empty error or cancellation table."""
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    start = query.index("function display_mq_job_result(")
+    display = query[start : query.index("function cancelMqJob(")]
+    assert "rows.length === 0" in display
+    assert "job.error" in display
+    start = query.index("function cancelAllMqJobs(")
+    stop = query[start : query.index("function onPageLeaveCancelMqJobs(")]
+    assert "rows: []" not in stop
+    assert "pollStoppedMqJob" in stop
+    assert "renderStoppedMqJob" in query
+
+
 def test_sync_line_restores_stop_mode_while_jobs_remain():
     query = QUERY_TEMPLATE.read_text(encoding="utf-8")
     start = query.index("function runMqQueryLines(")

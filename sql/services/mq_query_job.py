@@ -48,6 +48,30 @@ def job_lock_key(job_id: str) -> str:
     return f"{CACHE_KEY_PREFIX}{job_id}:lock"
 
 
+def job_row_key(job_id: str, index: int) -> str:
+    return f"{CACHE_KEY_PREFIX}{job_id}:row:{index}"
+
+
+def _rows_for_job(job_id: str, job: dict) -> list:
+    """Assemble rows kept outside the job payload while the job is running.
+
+    Each message is stored under its own key so a poll or the next message
+    does not rewrite every payload already received. Terminal snapshots copy
+    the assembled rows back onto the job dict.
+    """
+    stored = list(job.get("rows") or [])
+    count = int(job.get("row_count") or 0)
+    if count <= len(stored):
+        return stored
+    rows = list(stored)
+    for index in range(len(stored), count):
+        row = cache.get(job_row_key(job_id, index))
+        if row is None:
+            break
+        rows.append(row)
+    return rows
+
+
 def _enqueue_mq_query_job(job_id: str, timeout_sec: int | None = None) -> None:
     """Enqueue job without blocking the create HTTP request.
 
@@ -219,6 +243,7 @@ def create_mq_query_job(user, instance_id, db_name, sql_line) -> dict:
         "status": "pending",
         "column_list": [],
         "rows": [],
+        "row_count": 0,
         "warning": "",
         "error": "",
         "audit_logged": None,
@@ -237,6 +262,7 @@ def get_mq_query_job(user, job_id: str) -> dict:
     _assert_job_owner(user, job)
     if not job.get("cancel") and cache.get(cancel_cache_key(job_id)):
         job["cancel"] = True
+    job["rows"] = _rows_for_job(job_id, job)
     return job
 
 
@@ -248,6 +274,7 @@ def cancel_mq_query_job(user, job_id: str) -> dict:
     # could overwrite a terminal snapshot the worker publishes concurrently.
     cache.set(cancel_cache_key(job_id), True, ttl)
     job["cancel"] = True
+    job["rows"] = _rows_for_job(job_id, job)
     return job
 
 
@@ -386,7 +413,11 @@ def run_mq_query_job(job_id: str) -> None:
             def append_row(current):
                 if not current.get("column_list"):
                     current["column_list"] = list(column_list)
-                current["rows"].append(row)
+                index = int(current.get("row_count") or 0)
+                cache.set(job_row_key(job_id, index), row, ttl)
+                current["row_count"] = index + 1
+                # Keep the job payload small. The row itself lives in its own key.
+                current["rows"] = []
                 current["status"] = "partial"
 
             try:
@@ -430,7 +461,9 @@ def run_mq_query_job(job_id: str) -> None:
             # ResultSet keeps its default empty list, so fall back to the
             # incremental cached rows instead of wiping partial rows that
             # on_message already stored (Codex #8).
-            current["rows"] = list(result.rows or current.get("rows") or [])
+            preserved = _rows_for_job(job_id, current)
+            current["rows"] = list(result.rows or preserved or [])
+            current["row_count"] = len(current["rows"])
             current["warning"] = result.warning or ""
             current["error"] = result.error or ""
             current.update(_audit_fields(audit_logged))
@@ -455,6 +488,8 @@ def run_mq_query_job(job_id: str) -> None:
             )
 
         def mark_failed(current):
+            current["rows"] = _rows_for_job(job_id, current)
+            current["row_count"] = len(current["rows"])
             current["error"] = str(exc)
             current.update(_audit_fields(audit_logged))
             if _is_cancelled(job_id, current):
