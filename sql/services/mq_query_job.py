@@ -151,7 +151,9 @@ def _save_job(job: dict, ttl: int | None = None, *, extend_lock: bool = False) -
     return job
 
 
-def _update_job(job_id: str, mutator, ttl: int | None = None, *, extend_lock: bool = False) -> dict:
+def _update_job(
+    job_id: str, mutator, ttl: int | None = None, *, extend_lock: bool = False
+) -> dict:
     """Re-get job from cache, apply mutator in place, then set.
 
     Reduces lost-update races between cancel and on_message by always
