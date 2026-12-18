@@ -2,14 +2,86 @@
 import logging
 import re
 
+import regex as safe_regex
+import sqlparse
 from iotdb.table_session import TableSession, TableSessionConfig
 from iotdb.utils.IoTDBConstants import TSDataType
 
+from common.config import SysConfig
+from common.utils.timer import FuncTimer
 from . import EngineBase
 from .models import ResultSet, ReviewResult, ReviewSet
 from sql.models import DataMaskingColumns, DataMaskingRules
 
 logger = logging.getLogger("default")
+
+CRITICAL_DDL_REGEX_MAX_LENGTH = 2048
+CRITICAL_DDL_REGEX_TIMEOUT = 0.1
+
+_IDENTIFIER_RE = re.compile(r'\s*(?:"((?:[^"]|"")*)"|([A-Za-z_][A-Za-z0-9_]*))')
+
+
+def _read_identifier(text):
+    """读取一个 IoTDB 标识符，返回名称和剩余文本。"""
+    match = _IDENTIFIER_RE.match(text)
+    if not match:
+        return None, text
+    if match.group(1) is not None:
+        return match.group(1).replace('""', '"'), text[match.end() :]
+    return match.group(2), text[match.end() :]
+
+
+def _read_name_parts(text, max_parts=2):
+    """读取最多 max_parts 段、以点分隔的名称，返回名称列表和剩余文本。"""
+    parts = []
+    rest = text
+    while len(parts) < max_parts:
+        name, rest = _read_identifier(rest)
+        if name is None:
+            return None, text
+        parts.append(name)
+        if len(parts) >= max_parts:
+            break
+        stripped = rest.lstrip()
+        if not stripped.startswith("."):
+            return parts, rest
+        rest = stripped[1:]
+    if rest.lstrip().startswith("."):
+        return None, text
+    return parts, rest
+
+
+def _consume_parenthesized(text):
+    """消费以左括号开头的片段，返回括号内文本和剩余文本。"""
+    text = text.lstrip()
+    if not text.startswith("("):
+        return None, text
+    depth = 0
+    quote = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return text[1:index], text[index + 1 :]
+        index += 1
+    return None, text
 
 
 # 与 IoTDB RelationalSql.g4 的词法规则一致：字符串只认 '' 转义，双引号是标识符，
@@ -165,12 +237,11 @@ def _lex_sql(sql):
 
 
 class IoTDBEngine(EngineBase):
-    """Apache IoTDB engine using the Table model in read-only mode."""
+    """Apache IoTDB engine using the Table model."""
 
     test_query = "SHOW DATABASES"
     name = "IoTDB"
-    info = "Apache IoTDB engine (Table model, read-only)"
-    read_only = True
+    info = "Apache IoTDB engine (Table model)"
 
     _DEFAULT_FETCH_SIZE = 5000
     _CONNECTION_TIMEOUT_MS = 10000
@@ -204,6 +275,8 @@ class IoTDBEngine(EngineBase):
     }
     # SHOW DEVICES 会返回 TAG/ATTRIBUTE 值，必须与 SELECT 一样进入列脱敏。
     _MASKABLE_SQL_RE = re.compile(r"^(?:select|show\s+devices)\b", re.I)
+    _QUERY_SQL_RE = re.compile(r"^(?:select|show|desc|describe|explain|with)\b", re.I)
+    _DDL_SQL_RE = re.compile(r"^(?:create|alter|drop|comment)\b", re.I)
     _LIMIT_ALL_RE = re.compile(r"\blimit\s+(all)\s*$", re.I)
     _LIMIT_ALL_OFFSET_RE = re.compile(r"\blimit\s+(all)\s+offset\s+(\d+)\s*$", re.I)
     _OFFSET_LIMIT_ALL_RE = re.compile(r"\boffset\s+(\d+)\s+limit\s+(all)\s*$", re.I)
@@ -214,6 +287,7 @@ class IoTDBEngine(EngineBase):
     def __init__(self, instance=None):
         super().__init__(instance=instance)
         self._connected_db_name = None
+        self.config = SysConfig()
 
     def _node_url(self):
         host = self.host or ""
@@ -1230,29 +1304,562 @@ class IoTDBEngine(EngineBase):
             sql=f"DESCRIBE {self._quote_identifier(tb_name)}",
         )
 
+    @staticmethod
+    def _compile_critical_regex(pattern):
+        if not pattern:
+            return None
+        if len(pattern) > CRITICAL_DDL_REGEX_MAX_LENGTH:
+            raise ValueError(
+                f"critical_ddl_regex长度超过{CRITICAL_DDL_REGEX_MAX_LENGTH}，已拒绝执行"
+            )
+        try:
+            return safe_regex.compile(pattern)
+        except safe_regex.error as e:
+            raise ValueError(f"critical_ddl_regex配置不合法：{e}") from e
+
+    @staticmethod
+    def _review_result(
+        line,
+        statement,
+        errlevel=0,
+        stagestatus="Audit completed",
+        errormessage="None",
+    ):
+        return ReviewResult(
+            id=line,
+            errlevel=errlevel,
+            stagestatus=stagestatus,
+            errormessage=errormessage,
+            sql=statement,
+            affected_rows=0,
+            execute_time=0,
+        )
+
     def execute_check(self, db_name=None, sql=""):
+        """SQL 上线前的检查，返回 ReviewSet。"""
         result = ReviewSet(full_sql=sql)
         result.syntax_type = 2
-        result.error_count = 1
-        result.rows = [
-            ReviewResult(
-                id=1,
-                errlevel=2,
-                stagestatus="驳回不支持语句",
-                errormessage="IoTDB 引擎当前仅支持只读 SQL 查询，不支持 SQL 上线/执行工单！",
-                sql=sql,
-                affected_rows=0,
-                execute_time=0,
+
+        formatted_sql = sqlparse.format(sql or "", strip_comments=True)
+        statements = []
+        for statement in sqlparse.split(formatted_sql):
+            statement = statement.strip().rstrip(";").strip()
+            if statement:
+                statements.append(statement)
+
+        if not statements:
+            result.rows = [
+                self._review_result(
+                    1,
+                    sql or "",
+                    errlevel=2,
+                    stagestatus="驳回不支持语句",
+                    errormessage="SQL内容不能为空！",
+                )
+            ]
+            result.error_count = 1
+            return result
+
+        if any(self._DDL_SQL_RE.match(statement) for statement in statements):
+            result.syntax_type = 1
+
+        critical_ddl_regex = self.config.get("critical_ddl_regex", "") or ""
+        try:
+            critical_regex = self._compile_critical_regex(critical_ddl_regex)
+        except ValueError as e:
+            for line, statement in enumerate(statements, start=1):
+                result.rows.append(
+                    self._review_result(
+                        line,
+                        statement,
+                        errlevel=2,
+                        stagestatus="驳回高危SQL",
+                        errormessage=str(e),
+                    )
+                )
+            result.error_count = len(result.rows)
+            result.error = str(e)
+            return result
+
+        initial_databases = None
+        initial_tables = {}
+        fresh_databases = set()
+        dropped_databases = set()
+        created_tables = {}
+        dropped_tables = {}
+
+        def _initial_database_names():
+            nonlocal initial_databases
+            if initial_databases is None:
+                query_result = self.query(sql="SHOW DATABASES")
+                if query_result.error:
+                    raise RuntimeError(query_result.error)
+                initial_databases = {
+                    str(row[0]).lower()
+                    for row in query_result.rows
+                    if row and row[0] is not None
+                }
+            return initial_databases
+
+        def _database_exists(name):
+            key = name.lower()
+            if key in dropped_databases:
+                return False
+            return key in fresh_databases or key in _initial_database_names()
+
+        def _initial_table_names(db):
+            key = db.lower()
+            if key in fresh_databases:
+                return set()
+            if key not in initial_tables:
+                query_result = self.query(db_name=db, sql="SHOW TABLES")
+                if query_result.error:
+                    raise RuntimeError(query_result.error)
+                initial_tables[key] = {
+                    str(row[0]).lower()
+                    for row in query_result.rows
+                    if row and row[0] is not None
+                }
+            return initial_tables[key]
+
+        def _table_exists(db, table):
+            if not _database_exists(db):
+                return False
+            db_key = db.lower()
+            table_key = table.lower()
+            if table_key in created_tables.get(db_key, set()):
+                return True
+            if table_key in dropped_tables.get(db_key, set()):
+                return False
+            return table_key in _initial_table_names(db)
+
+        def _mark_database_created(name):
+            key = name.lower()
+            fresh_databases.add(key)
+            dropped_databases.discard(key)
+            initial_tables.pop(key, None)
+            created_tables.pop(key, None)
+            dropped_tables.pop(key, None)
+
+        def _mark_database_dropped(name):
+            key = name.lower()
+            dropped_databases.add(key)
+            fresh_databases.discard(key)
+            initial_tables.pop(key, None)
+            created_tables.pop(key, None)
+            dropped_tables.pop(key, None)
+
+        def _mark_table_created(db, table):
+            db_key = db.lower()
+            table_key = table.lower()
+            created_tables.setdefault(db_key, set()).add(table_key)
+            dropped_tables.setdefault(db_key, set()).discard(table_key)
+
+        def _mark_table_dropped(db, table):
+            db_key = db.lower()
+            table_key = table.lower()
+            created_tables.setdefault(db_key, set()).discard(table_key)
+            dropped_tables.setdefault(db_key, set()).add(table_key)
+
+        def _resolve_table(parts):
+            if len(parts) == 2:
+                return parts[0], parts[1]
+            if len(parts) == 1 and db_name:
+                return db_name, parts[0]
+            return None, None
+
+        def audit_statement(line, statement):
+            def error(status, message):
+                return self._review_result(
+                    line,
+                    statement,
+                    errlevel=2,
+                    stagestatus=status,
+                    errormessage=message,
+                )
+
+            def success():
+                return self._review_result(line, statement)
+
+            def syntax_error(message):
+                return self._review_result(
+                    line,
+                    statement,
+                    errlevel=2,
+                    stagestatus="驳回不支持SQL",
+                    errormessage=message,
+                )
+
+            if self._QUERY_SQL_RE.match(statement):
+                return self._review_result(
+                    line,
+                    statement,
+                    errlevel=2,
+                    stagestatus="驳回不支持语句",
+                    errormessage="仅支持DML和DDL语句，查询语句请使用SQL查询功能！",
+                )
+
+            if critical_regex:
+                try:
+                    matched = critical_regex.match(
+                        statement.strip().lower(),
+                        timeout=CRITICAL_DDL_REGEX_TIMEOUT,
+                    )
+                except TimeoutError:
+                    return self._review_result(
+                        line,
+                        statement,
+                        errlevel=2,
+                        stagestatus="驳回高危SQL",
+                        errormessage="critical_ddl_regex匹配超时，已拒绝执行以避免ReDoS",
+                    )
+                if matched:
+                    return self._review_result(
+                        line,
+                        statement,
+                        errlevel=2,
+                        stagestatus="驳回高危SQL",
+                        errormessage="禁止提交匹配"
+                        + critical_ddl_regex
+                        + "条件的语句！",
+                    )
+
+            match = re.match(
+                r"^create\s+database\s+(if\s+not\s+exists\s+)?",
+                statement,
+                re.I,
             )
-        ]
+            if match:
+                if_not_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 1)
+                if not parts:
+                    return syntax_error("CREATE DATABASE 语法不正确！")
+                tail = rest.strip()
+                if tail:
+                    with_match = re.match(r"^with\s*", tail, re.I)
+                    if not with_match:
+                        return syntax_error("CREATE DATABASE 语法不正确！")
+                    properties, leftover = _consume_parenthesized(
+                        tail[with_match.end() :]
+                    )
+                    if properties is None or not properties.strip() or leftover.strip():
+                        return syntax_error("CREATE DATABASE 语法不正确！")
+                database = parts[0]
+                if _database_exists(database):
+                    if not if_not_exists:
+                        return error(
+                            "对象已存在",
+                            f"数据库 {database} 已存在，不允许重复创建！",
+                        )
+                    return success()
+                _mark_database_created(database)
+                return success()
+
+            match = re.match(
+                r"^alter\s+database\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 1)
+                if not parts:
+                    return syntax_error("ALTER DATABASE 语法不正确！")
+                tail = rest.strip()
+                properties_match = re.match(r"^set\s+properties\b", tail, re.I)
+                if not properties_match or not tail[properties_match.end() :].strip():
+                    return syntax_error("ALTER DATABASE 语法不正确！")
+                database = parts[0]
+                if not _database_exists(database):
+                    if if_exists:
+                        return success()
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                return success()
+
+            match = re.match(
+                r"^drop\s+database\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 1)
+                if not parts or rest.strip():
+                    return syntax_error("DROP DATABASE 语法不正确！")
+                database = parts[0]
+                exists = _database_exists(database)
+                if not exists and not if_exists:
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                if exists:
+                    _mark_database_dropped(database)
+                return success()
+
+            match = re.match(
+                r"^create\s+table\s+(if\s+not\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_not_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("CREATE TABLE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("CREATE TABLE 未指定数据库！")
+                columns, _ = _consume_parenthesized(rest)
+                if columns is None:
+                    return syntax_error("CREATE TABLE 语法不正确！")
+                exists = _table_exists(database, table)
+                if exists:
+                    if not if_not_exists:
+                        return error(
+                            "对象已存在",
+                            f"表 {database}.{table} 已存在，不允许重复创建！",
+                        )
+                    return success()
+                if not _database_exists(database):
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                _mark_table_created(database, table)
+                return success()
+
+            match = re.match(
+                r"^alter\s+table\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("ALTER TABLE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("ALTER TABLE 未指定数据库！")
+                action = rest.strip()
+                add_column = re.match(
+                    r"^add\s+column\s+(if\s+not\s+exists\s+)?",
+                    action,
+                    re.I,
+                )
+                drop_column = re.match(
+                    r"^drop\s+column\s+(if\s+exists\s+)?",
+                    action,
+                    re.I,
+                )
+                set_properties = re.match(r"^set\s+properties\b", action, re.I)
+                if add_column:
+                    column_name, column_tail = _read_identifier(
+                        action[add_column.end() :]
+                    )
+                    if not column_name or not column_tail.strip():
+                        return syntax_error("ALTER TABLE ADD COLUMN 语法不正确！")
+                elif drop_column:
+                    column_name, column_tail = _read_identifier(
+                        action[drop_column.end() :]
+                    )
+                    if not column_name or column_tail.strip():
+                        return syntax_error("ALTER TABLE DROP COLUMN 语法不正确！")
+                elif set_properties:
+                    if not action[set_properties.end() :].strip():
+                        return syntax_error("ALTER TABLE SET PROPERTIES 语法不正确！")
+                else:
+                    return syntax_error("不支持的 ALTER TABLE 语法！")
+                if not _database_exists(database):
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                if not _table_exists(database, table):
+                    if if_exists:
+                        return success()
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(
+                r"^drop\s+table\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts or rest.strip():
+                    return syntax_error("DROP TABLE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("DROP TABLE 未指定数据库！")
+                if not _database_exists(database):
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                exists = _table_exists(database, table)
+                if not exists and not if_exists:
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                if exists:
+                    _mark_table_dropped(database, table)
+                return success()
+
+            match = re.match(
+                r"^comment\s+on\s+(table|column)\s+",
+                statement,
+                re.I,
+            )
+            if match:
+                target_type = match.group(1).lower()
+                if target_type == "table":
+                    parts, rest = _read_name_parts(statement[match.end() :], 2)
+                    if not parts:
+                        return syntax_error("COMMENT ON TABLE 语法不正确！")
+                    database, table = _resolve_table(parts)
+                    if not database:
+                        return syntax_error("COMMENT ON TABLE 未指定数据库！")
+                else:
+                    parts, rest = _read_name_parts(statement[match.end() :], 3)
+                    if not parts:
+                        return syntax_error("COMMENT ON COLUMN 语法不正确！")
+                    if len(parts) == 3:
+                        database, table, _column = parts
+                    elif len(parts) == 2 and db_name:
+                        database, table = db_name, parts[0]
+                    else:
+                        return syntax_error("COMMENT ON COLUMN 语法不正确！")
+                tail = rest.strip()
+                if not re.match(r"^is\b", tail, re.I) or not tail[2:].strip():
+                    return syntax_error("COMMENT ON 语法不正确！")
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(r"^insert\s+into\s+", statement, re.I)
+            if match:
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("INSERT INTO 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("INSERT INTO 未指定数据库！")
+                tail = rest.lstrip()
+                if not tail or not (
+                    tail.startswith("(")
+                    or re.match(r"^(?:values|select|table|with)\b", tail, re.I)
+                ):
+                    return syntax_error("INSERT INTO 语法不正确！")
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(r"^update\s+", statement, re.I)
+            if match:
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("UPDATE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("UPDATE 未指定数据库！")
+                tail = rest.strip()
+                set_match = re.match(r"^set\b", tail, re.I)
+                if not set_match or not tail[set_match.end() :].strip():
+                    return syntax_error("UPDATE 语法不正确！")
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(
+                r"^delete\s+(?:devices\s+)?from\s+",
+                statement,
+                re.I,
+            )
+            if match:
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("DELETE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("DELETE 未指定数据库！")
+                tail = rest.strip()
+                if tail and not re.match(r"^where\b", tail, re.I):
+                    return syntax_error("DELETE 语法不正确！")
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            return syntax_error("仅支持 IoTDB 表模型的数据库、表结构及数据变更语句！")
+
+        for line, statement in enumerate(statements, start=1):
+            result.rows.append(audit_statement(line, statement))
+
+        result.error_count = sum(1 for row in result.rows if row.errlevel == 2)
+        result.warning_count = sum(1 for row in result.rows if row.errlevel == 1)
         return result
 
-    def execute(self, **kwargs):
-        result = ReviewSet(full_sql=kwargs.get("sql", ""))
-        result.error = "IoTDB 引擎当前仅支持只读 SQL 查询，不支持执行语句！"
+    def execute(self, db_name=None, sql="", close_conn=True, parameters=None):
+        """执行 DDL/DML 语句。"""
+        result = ResultSet(full_sql=sql)
+        try:
+            conn = self.get_connection(db_name=db_name)
+            formatted_sql = sqlparse.format(sql or "", strip_comments=True)
+            for statement in sqlparse.split(formatted_sql):
+                statement = statement.strip().rstrip(";").strip()
+                if statement:
+                    conn.execute_non_query_statement(statement)
+        except Exception as e:
+            logger.warning(f"IoTDB语句执行报错，语句：{sql}，错误信息{e}")
+            result.error = str(e)
+        finally:
+            if close_conn:
+                self.close()
         return result
 
     def execute_workflow(self, workflow):
-        result = ReviewSet(full_sql=workflow.sqlworkflowcontent.sql_content)
-        result.error = "IoTDB 引擎当前仅支持只读 SQL 查询，不支持执行工单！"
-        return result
+        """执行 SQL 上线工单，遇到失败后停止后续语句。"""
+        execute_result = ReviewSet(full_sql=workflow.sqlworkflowcontent.sql_content)
+        formatted_sql = sqlparse.format(
+            workflow.sqlworkflowcontent.sql_content or "", strip_comments=True
+        )
+        sql_list = []
+        for statement in sqlparse.split(formatted_sql):
+            statement = statement.strip().rstrip(";").strip()
+            if statement:
+                sql_list.append(statement)
+
+        for line, statement in enumerate(sql_list, start=1):
+            with FuncTimer() as timer:
+                execute_result_item = self.execute(
+                    db_name=workflow.db_name, sql=statement
+                )
+            if execute_result_item.error:
+                execute_result.error = execute_result_item.error
+                execute_result.rows.append(
+                    ReviewResult(
+                        id=line,
+                        errlevel=2,
+                        stagestatus="Execute Failed",
+                        errormessage=f"异常信息：{execute_result_item.error}",
+                        sql=statement,
+                        affected_rows=0,
+                        execute_time=timer.cost,
+                    )
+                )
+                for index, remaining_statement in enumerate(
+                    sql_list[line:], start=line + 1
+                ):
+                    execute_result.rows.append(
+                        ReviewResult(
+                            id=index,
+                            errlevel=0,
+                            stagestatus="Audit completed",
+                            errormessage="前序语句失败, 未执行",
+                            sql=remaining_statement,
+                            affected_rows=0,
+                            execute_time=0,
+                        )
+                    )
+                break
+            execute_result.rows.append(
+                ReviewResult(
+                    id=line,
+                    errlevel=0,
+                    stagestatus="Execute Successfully",
+                    errormessage="None",
+                    sql=statement,
+                    affected_rows=execute_result_item.affected_rows,
+                    execute_time=timer.cost,
+                )
+            )
+        return execute_result
