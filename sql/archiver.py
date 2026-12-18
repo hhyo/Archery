@@ -340,6 +340,33 @@ def add_archive_task(archive_ids=None):
         )
 
 
+def _archive_charset(instance, db_name, table_name):
+    engine = get_engine(instance)
+    conn = engine.get_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT t.TABLE_COLLATION, s.DEFAULT_CHARACTER_SET_NAME
+                FROM information_schema.TABLES AS t
+                JOIN information_schema.SCHEMATA AS s ON s.SCHEMA_NAME = t.TABLE_SCHEMA
+                WHERE t.TABLE_SCHEMA = %s AND t.TABLE_NAME = %s
+                  AND CAST(s.SCHEMA_NAME AS BINARY) = CAST(t.TABLE_SCHEMA AS BINARY)
+                  AND CAST(t.TABLE_SCHEMA AS BINARY) = CAST(%s AS BINARY)
+                  AND CAST(t.TABLE_NAME AS BINARY) = CAST(%s AS BINARY)
+                  AND t.ENGINE IS NOT NULL
+                """,
+                (db_name, table_name, db_name, table_name),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise KeyError((db_name, table_name))
+            collation, db_charset = row
+            return collation.partition("_")[0] if collation else db_charset
+    finally:
+        engine.close()
+
+
 def archive(archive_id):
     """
     执行数据库归档
@@ -355,12 +382,7 @@ def archive(archive_id):
     mode = archive_info.mode
 
     # 获取归档表的字符集信息
-    s_engine = get_engine(s_ins)
-    s_db = s_engine.schema_object.databases[src_db_name]
-    s_tb = s_db.tables[src_table_name]
-    s_charset = s_tb.options["charset"].value
-    if s_charset is None:
-        s_charset = s_db.options["charset"].value
+    s_charset = _archive_charset(s_ins, src_db_name, src_table_name)
 
     pt_archiver = PtArchiver()
     # 准备参数
@@ -386,13 +408,7 @@ def archive(archive_id):
         dest_db_name = archive_info.dest_db_name
         dest_table_name = archive_info.dest_table_name
         # 目标表的字符集信息
-        schema_object = get_engine(d_ins).schema_object
-        d_db = schema_object.databases[dest_db_name]
-        d_tb = d_db.tables[dest_table_name]
-        d_charset = d_tb.options["charset"].value
-        if d_charset is None:
-            d_charset = d_db.options["charset"].value
-        schema_object.connection.close()
+        d_charset = _archive_charset(d_ins, dest_db_name, dest_table_name)
         # dest
         dest = (
             rf"h={d_ins.host},u={d_ins.user},p={d_ins.password},P={d_ins.port},"
