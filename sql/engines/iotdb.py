@@ -26,6 +26,8 @@ class IoTDBEngine(EngineBase):
     _SYSTEM_DATABASES = {"information_schema", "__internal"}
     _READ_ONLY_RE = re.compile(r"^(?:select|show|desc|describe)\b", re.I)
     _SELECT_RE = re.compile(r"^select\b", re.I)
+    # SHOW DEVICES 会返回 TAG/ATTRIBUTE 值，必须与 SELECT 一样进入列脱敏。
+    _MASKABLE_SQL_RE = re.compile(r"^(?:select|show\s+devices)\b", re.I)
     _LIMIT_ALL_RE = re.compile(r"\blimit\s+(all)\s*$", re.I)
     _LIMIT_ALL_OFFSET_RE = re.compile(r"\blimit\s+(all)\s+offset\s+(\d+)\s*$", re.I)
     _OFFSET_LIMIT_ALL_RE = re.compile(r"\boffset\s+(\d+)\s+limit\s+(all)\s*$", re.I)
@@ -218,7 +220,7 @@ class IoTDBEngine(EngineBase):
 
     def query_masking(self, db_name=None, sql="", resultset=None):
         """使用 Archery 已有的列脱敏规则；无法执行时返回明确错误。"""
-        if not resultset or not self._SELECT_RE.match((sql or "").lstrip()):
+        if not resultset or not self._MASKABLE_SQL_RE.match((sql or "").lstrip()):
             return resultset
         if not resultset.column_list:
             resultset.error = "查询结果缺少列名，无法执行数据脱敏"

@@ -473,6 +473,26 @@ def test_query_masking_uses_existing_column_mask(mock_simple_column_mask, engine
 
 
 @patch("sql.engines.iotdb.simple_column_mask")
+def test_query_masking_masks_show_devices(mock_simple_column_mask, engine):
+    resultset = ResultSet(
+        column_list=["tag_id", "attr"],
+        rows=[("tagA", "attrA")],
+        full_sql="SHOW DEVICES FROM readings",
+    )
+    mock_simple_column_mask.return_value = resultset
+
+    result = engine.query_masking(
+        db_name="demo",
+        sql="SHOW DEVICES FROM readings",
+        resultset=resultset,
+    )
+
+    mock_simple_column_mask.assert_called_once_with(engine.instance, resultset)
+    assert result is resultset
+    assert result.is_masked is True
+
+
+@patch("sql.engines.iotdb.simple_column_mask")
 def test_query_masking_skips_non_select(mock_simple_column_mask, engine):
     resultset = ResultSet(column_list=["value"], rows=[(1,)], full_sql="show tables")
 
