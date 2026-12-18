@@ -76,12 +76,6 @@ class RabbitmqEngine(EngineBase):
     name = "RabbitMQ"
     info = "RabbitMQ engine"
     write_commands = {"publish", "declare", "purge", "delete"}
-    # Actions that must stay on the human approval path when auto-review is
-    # enabled. Judged from the parsed action, not the shared AUTO_REVIEW_REGEX:
-    # that pattern is global (a ``^purge`` alternative would also catch MySQL
-    # ``PURGE BINARY LOGS``) and a saved config value would not pick up a new
-    # code default. ``publish`` is intentionally absent, same as INSERT.
-    manual_review_actions = frozenset({"delete", "purge", "declare"})
 
     def _vhost(self, db_name=None):
         return db_name or self.db_name or "/"

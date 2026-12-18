@@ -1514,8 +1514,54 @@
             '-p': 1, '--password': 1, '-V': 1, '--vhost': 1
         };
 
+        // POSIX-ish shell words so a quoted connection value cannot be split
+        // into the action. `mqttx -P "two words" sub -t demo` must route as
+        // `sub`, matching shlex on the backend.
+        function splitMqShellWords(line) {
+            var words = [];
+            var current = '';
+            var quote = '';
+            var s = String(line || '').trim();
+            var i;
+            for (i = 0; i < s.length; i++) {
+                var ch = s.charAt(i);
+                if (quote) {
+                    if (ch === quote) {
+                        quote = '';
+                    } else if (ch === '\\' && quote === '"' && i + 1 < s.length) {
+                        i += 1;
+                        current += s.charAt(i);
+                    } else {
+                        current += ch;
+                    }
+                    continue;
+                }
+                if (ch === '\\' && i + 1 < s.length) {
+                    i += 1;
+                    current += s.charAt(i);
+                    continue;
+                }
+                if (ch === '"' || ch === "'") {
+                    quote = ch;
+                    continue;
+                }
+                if (ch === ' ' || ch === '\t') {
+                    if (current.length) {
+                        words.push(current);
+                        current = '';
+                    }
+                    continue;
+                }
+                current += ch;
+            }
+            if (current.length) {
+                words.push(current);
+            }
+            return words;
+        }
+
         function mqActionToken(line, dbType) {
-            var toks = String(line || '').trim().split(/\s+/);
+            var toks = splitMqShellWords(line);
             if (toks.length && (toks[0] === 'mqttx' || toks[0] === 'rabbitmqadmin')) {
                 toks = toks.slice(1);
             }
@@ -1877,6 +1923,12 @@
                 if (i >= lines.length) {
                     if (!hasActiveMqJobs()) {
                         finishMqQuerySession();
+                    } else {
+                        // Ctrl-Enter calls dosqlquery(), which disables every
+                        // button, including Stop. A sync line such as help
+                        // finishes here while the subscription is still
+                        // running, so put the button back into Stop mode.
+                        setMqStopMode(true);
                     }
                     return;
                 }

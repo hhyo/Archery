@@ -112,6 +112,24 @@ def test_only_mqtt_subscribe_runs_asynchronously():
     assert "=== 'get'" not in body
 
 
+def test_mq_action_token_uses_shell_words():
+    """A quoted connection value must stay one word, or `sub` is not the action."""
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    assert "function splitMqShellWords(" in query
+    start = query.index("function mqActionToken(")
+    body = query[start : query.index("function isMqAsyncLine(")]
+    assert "splitMqShellWords(line)" in body
+    assert "split(/\\s+/)" not in body
+
+
+def test_sync_line_restores_stop_mode_while_jobs_remain():
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    start = query.index("function runMqQueryLines(")
+    body = query[start : query.index("function sqlquery(")]
+    assert "setMqStopMode(true)" in body
+    assert "finishMqQuerySession()" in body
+
+
 def test_system_settings_page_submits_mq_timeout_keys():
     """Saving system settings goes through SysConfig.replace(), which purges
     every key the page does not submit, so each documented MQ timeout needs a

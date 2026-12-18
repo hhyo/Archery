@@ -557,42 +557,97 @@ def test_auto_review_with_default_regex(
     assert audit.is_auto_review() == expected_result
 
 
-@pytest.mark.parametrize(
-    "sql_command,expected_result",
-    [
-        ("delete queue name=orders", False),
-        ("rabbitmqadmin -H 127.0.0.1 purge queue name=orders", False),
-        ("declare queue name=orders", False),
-        ("rabbitmqadmin declare exchange name=ex type=direct", False),
-        ('publish routing_key=orders payload="hi"', True),
-        (
-            'rabbitmqadmin -H 127.0.0.1 -u guest -p guest publish routing_key=orders payload="hi"',
-            True,
-        ),
-    ],
-)
-def test_rabbitmq_auto_review_uses_parsed_action(
-    db_instance,
-    sql_workflow,
-    instance_tag,
-    setup_sys_config,
-    sql_command,
-    expected_result,
-):
-    """delete/purge/declare need a person; publish may auto-pass. Prefix ignored."""
-    sql_workflow, _ = sql_workflow
-    setup_sys_config.set("auto_review", True)
-    setup_sys_config.set("auto_review_db_type", "rabbitmq")
-    setup_sys_config.set("auto_review_tag", instance_tag.tag_code)
-    db_instance.db_type = "rabbitmq"
-    db_instance.save()
-    db_instance.instance_tag.add(instance_tag)
-
-    audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
-    audit.workflow.sqlworkflowcontent.review_content = json.dumps(
-        [{"sql": sql_command, "affected_rows": 0}]
+def _mq_workflow(instance, sql_content, review_content):
+    workflow = SqlWorkflow.objects.create(
+        workflow_name="mq_write",
+        group_id=1,
+        group_name="g1",
+        engineer="submitter",
+        engineer_display="",
+        audit_auth_groups="",
+        status="workflow_manreviewing",
+        is_backup=False,
+        instance=instance,
+        db_name="/",
+        syntax_type=1,
     )
-    assert audit.is_auto_review() is expected_result
+    SqlWorkflowContent.objects.create(
+        workflow=workflow,
+        sql_content=sql_content,
+        review_content=review_content,
+        execute_result="",
+    )
+    return workflow
+
+
+def test_mq_write_stays_pending_while_sql_can_auto_approve(
+    db_instance, sql_workflow, instance_tag, setup_sys_config, mocker: MockFixture
+):
+    """MQ writes stay for a person even when auto-review is on; SQL still passes.
+
+    The broker is stubbed: RabbitMQ execute_check must not open a connection.
+    """
+    from sql.engines.rabbitmq import RabbitmqEngine
+
+    setup_sys_config.set("auto_review", True)
+    setup_sys_config.set("auto_review_db_type", "mysql,rabbitmq,mqtt")
+    setup_sys_config.set("auto_review_tag", instance_tag.tag_code)
+    db_instance.instance_tag.add(instance_tag)
+    auth_group = Group.objects.create(name="mq_audit_group")
+    WorkflowAuditSetting.objects.create(
+        group_id=1,
+        group_name="g1",
+        workflow_type=WorkflowType.SQL_REVIEW,
+        audit_auth_groups=str(auth_group.id),
+    )
+
+    sql_workflow, sql_content = sql_workflow
+    sql_content.review_content = json.dumps(
+        [{"sql": "insert into my_table values (1)", "affected_rows": 1, "errlevel": 0}]
+    )
+    sql_content.save()
+    sql_audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+    sql_audit.create_audit()
+    assert sql_audit.audit.current_status == WorkflowStatus.PASSED
+
+    rabbit = Instance.objects.create(
+        instance_name="rabbit_ins",
+        type="master",
+        db_type="rabbitmq",
+        host="127.0.0.1",
+        port=5672,
+        user="guest",
+        password="guest",
+    )
+    rabbit.instance_tag.add(instance_tag)
+    connect = mocker.patch("sql.engines.rabbitmq.pika.BlockingConnection")
+    reviewed = RabbitmqEngine(instance=rabbit).execute_check(
+        sql='rabbitmqadmin -H 127.0.0.1 publish routing_key=orders payload="hi"'
+    )
+    connect.assert_not_called()
+    rabbit_workflow = _mq_workflow(rabbit, reviewed.full_sql, reviewed.json())
+    rabbit_audit = AuditV2(workflow=rabbit_workflow, sys_config=setup_sys_config)
+    rabbit_audit.create_audit()
+    assert rabbit_audit.audit.current_status == WorkflowStatus.WAITING
+
+    mqtt = Instance.objects.create(
+        instance_name="mqtt_ins",
+        type="master",
+        db_type="mqtt",
+        host="127.0.0.1",
+        port=1883,
+        user="guest",
+        password="guest",
+    )
+    mqtt.instance_tag.add(instance_tag)
+    mqtt_workflow = _mq_workflow(
+        mqtt,
+        "pub -t demo -m hi",
+        json.dumps([{"sql": "pub -t demo -m hi", "affected_rows": 0, "errlevel": 0}]),
+    )
+    mqtt_audit = AuditV2(workflow=mqtt_workflow, sys_config=setup_sys_config)
+    mqtt_audit.create_audit()
+    assert mqtt_audit.audit.current_status == WorkflowStatus.WAITING
 
 
 def test_get_review_info(

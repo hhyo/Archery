@@ -233,6 +233,11 @@ class AuditV2:
         if self.workflow.is_offline_export:
             # 数据导出工单, 不要自动审核
             return False
+        # 首发不把 MQ 写工单交给面向 SQL 的自动审批。影响行数是占位 0，
+        # 正则也说明不了一条 MQ 命令是否安全。实例即使开了自动审批，
+        # MQTT / RabbitMQ 上线仍等人审；SQL 工单继续走下面的规则。
+        if self.workflow.instance.db_type in ("mqtt", "rabbitmq"):
+            return False
         auto_review_enabled = self.sys_config.get("auto_review", False)
         if not auto_review_enabled:
             return False
@@ -259,11 +264,6 @@ class AuditV2:
             review_result = ReviewResult(**review_row)
             # 去除SQL注释 https://github.com/hhyo/Archery/issues/949
             sql = remove_comments(review_result.sql).replace("\n", "").replace("\r", "")
-            if (
-                self.workflow.instance.db_type == "rabbitmq"
-                and self._rabbitmq_needs_manual_review(sql)
-            ):
-                return False
             # 正则匹配
             if p.match(sql):
                 # 匹配成功, 代表需要人工复核
@@ -275,23 +275,6 @@ class AuditV2:
             # 影响行数超规模, 需要人工审核
             return False
         return True
-
-    @staticmethod
-    def _rabbitmq_needs_manual_review(sql: str) -> bool:
-        """True when the parsed RabbitMQ action must be approved by a person.
-
-        The parser drops a leading ``rabbitmqadmin`` and connection flags, so
-        the decision follows the action that will run. A line that does not
-        parse is not auto-approved.
-        """
-        from sql.engines.mq_cli import parse_rabbitmq_line
-        from sql.engines.rabbitmq import RabbitmqEngine
-
-        try:
-            cmd = parse_rabbitmq_line(sql)
-        except ValueError:
-            return True
-        return cmd.action in RabbitmqEngine.manual_review_actions
 
     @property
     def all_affected_rows(self) -> int:
