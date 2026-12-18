@@ -242,16 +242,9 @@
                                 </div>
 
                                 <div id="rabbitmqHelpList" class="alert alert-info" style="display: none">
-                                    <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · list queues</i></br>
-                                    <i> 分组说明：查看一个队列的元数据，同步执行，不读取消息内容。</i></br>
-                                    <i> 本子集语法：<code>list queues name=…</code>，一次一行一个队列。不连接管理接口时无法列出全部队列，所以队列名必填。</i></br>
-                                    <i> 返回三列：</i></br>
-                                    <i> · <code>queue</code> 队列名</i></br>
-                                    <i> · <code>messages_ready</code> 等待投递的消息数，不含已投递给消费者但尚未确认的消息</i></br>
-                                    <i> · <code>consumers</code> 当前消费者数</i></br>
-                                    <i> · 注意：查看会让设置了自动过期（<code>x-expires</code>）的 classic 队列重新计时，反复查看会推迟它的自动删除；quorum 队列不受影响。</i></br>
-                                    <i> 可复制示例：</i>
-                                    <pre style="margin:0;white-space:pre-wrap;">list queues name=demo.q</pre>
+                                    <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · list</i></br>
+                                    <i> 分组说明：list 在完整 rabbitmqadmin 中用于列出队列等资源（需 Management API）。</i></br>
+                                    <i> 本子集未支持。被动查看队列也会让设置了自动过期的 classic 队列重新计时，因此查询页不提供。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpShow" class="alert alert-info" style="display: none">
@@ -308,7 +301,7 @@
                                 <div id="rabbitmqHelpGet" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · get</i></br>
                                     <i> 本子集不支持 get。从队列取消息即使随后回队，也会在取走期间扣住消息、改变投递状态，并可能计入 quorum 队列的投递上限。</i></br>
-                                    <i> 查看队列状态请用 <code>list queues name=…</code>。</i>
+                                    <i> 查询页也不提供队列状态查看。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpPurge" class="alert alert-info" style="display: none">

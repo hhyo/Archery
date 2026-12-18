@@ -55,18 +55,14 @@ def test_rabbitmq_get_parses_without_validating_ackmode():
     assert g.args["ackmode"] == "bogus"
 
 
-def test_rabbitmq_list_queues_parses_name():
-    cmd = parse_rabbitmq_line("list queues name=demo.q")
-    assert cmd.action == "list"
-    assert cmd.args["target"] == "queues"
-    assert cmd.args["name"] == "demo.q"
-    other = parse_rabbitmq_line("list exchanges")
-    assert other.args["target"] == "exchanges"
-
-
-def test_rabbitmq_close_unsupported():
-    with pytest.raises(ValueError):
-        parse_rabbitmq_line("close connection name=x")
+def test_rabbitmq_list_and_close_unsupported():
+    for command in (
+        "list queues name=demo.q",
+        "list exchanges",
+        "close connection name=x",
+    ):
+        with pytest.raises(ValueError, match="Management API"):
+            parse_rabbitmq_line(command)
 
 
 def test_old_dsl_rejected():

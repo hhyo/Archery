@@ -15,7 +15,6 @@ from .mq_cli import parse_rabbitmq_line, split_mq_lines
 logger = logging.getLogger("default")
 
 RABBITMQ_HELP_ROWS = [
-    ["list queues name=<queue>"],
     ["publish routing_key=… payload=… [exchange=…]"],
     ["declare queue name=… [durable=…] [auto_delete=…]"],
     ["declare exchange name=… type=… [durable=…] [auto_delete=…]"],
@@ -33,11 +32,9 @@ DEFAULT_QUERY_TIMEOUT_SEC = 60
 MAX_QUERY_TIMEOUT_SEC = 3600
 # Ordinary queries never retrieve messages (ADR 0002): basic.get holds them
 # until the batch finishes and changes their delivery state.
-GET_NOT_SUPPORTED_MSG = "普通查询不支持从队列取消息（会影响队列中的消息），仅支持查看元数据：list queues name=<队列>"
-LIST_QUEUES_ONLY_MSG = (
-    "仅支持 list queues name=<队列>（不连接管理接口时无法列出全部队列）"
+GET_NOT_SUPPORTED_MSG = (
+    "普通查询不支持从队列取消息（会影响队列中的消息），也不提供队列状态查看"
 )
-QUEUE_EXCLUSIVE_MSG = "该队列为其他连接独占，无法查看"
 # Bound for the publisher-confirm wait. socket_timeout only covers connection
 # setup and blocked_connection_timeout only covers Connection.Blocked; a broker
 # that keeps heartbeating but withholds Basic.Ack (e.g. a quorum queue without
@@ -190,14 +187,6 @@ class RabbitmqEngine(EngineBase):
             return
         if cmd.action == "get":
             raise ValueError(GET_NOT_SUPPORTED_MSG)
-        if (
-            cmd.action == "list"
-            and cmd.args.get("target") == "queues"
-            and cmd.args.get("name")
-        ):
-            return
-        if cmd.action == "list":
-            raise ValueError(LIST_QUEUES_ONLY_MSG)
         raise ValueError("禁止执行该命令！")
 
     @classmethod
@@ -278,42 +267,6 @@ class RabbitmqEngine(EngineBase):
             }
         return {"bad_query": False, "filtered_sql": filtered_sql, "msg": ""}
 
-    def run_list_queue(self, queue, db_name=None, close_conn=True, full_sql=""):
-        """Read one queue's ready-message and consumer counts.
-
-        ``queue.declare(passive=True)`` creates nothing and does not touch
-        messages. It does renew the lease of a classic queue with x-expires
-        (ADR 0002); quorum queues are unaffected.
-        """
-        result = ResultSet(
-            full_sql=full_sql,
-            column_list=["queue", "messages_ready", "consumers"],
-        )
-        conn = None
-        try:
-            conn = self.get_connection(db_name)
-            channel = conn.channel()
-            # BlockingChannel.queue_declare returns the method frame; the
-            # DeclareOk (message_count, consumer_count) is its .method.
-            declared = channel.queue_declare(queue=queue, passive=True).method
-            result.rows = [[queue, declared.message_count, declared.consumer_count]]
-            result.affected_rows = 1
-        except pika.exceptions.ChannelClosedByBroker as exc:
-            if exc.reply_code == 404:
-                result.error = f"队列不存在：{queue}（vhost {self._vhost(db_name)}）"
-            elif exc.reply_code == 405:
-                result.error = QUEUE_EXCLUSIVE_MSG
-            else:
-                logger.warning("RabbitMQ 队列查看失败: %s", exc)
-                result.error = str(exc)
-        except Exception as exc:
-            logger.warning("RabbitMQ 队列查看失败: %s", exc)
-            result.error = str(exc)
-        finally:
-            if close_conn and conn is not None and conn.is_open:
-                conn.close()
-        return result
-
     def query(
         self,
         db_name=None,
@@ -323,9 +276,7 @@ class RabbitmqEngine(EngineBase):
         parameters=None,
         **kwargs,
     ):
-        result = ResultSet(
-            full_sql=sql, column_list=["queue", "messages_ready", "consumers"]
-        )
+        result = ResultSet(full_sql=sql, column_list=["命令"])
         try:
             lines = split_mq_lines(sql)
             if not lines:
@@ -334,33 +285,8 @@ class RabbitmqEngine(EngineBase):
             for cmd in commands:
                 self._validate_query_command(cmd)
 
-            help_only = all(cmd.action == "help" for cmd in commands)
-            if help_only:
-                result.column_list = ["命令"]
-                result.rows = list(RABBITMQ_HELP_ROWS)
-                result.affected_rows = len(result.rows)
-                return result
-
-            aggregated = []
-            for cmd in commands:
-                if cmd.action == "help":
-                    continue
-                listed = self.run_list_queue(
-                    queue=cmd.args["name"],
-                    db_name=db_name,
-                    close_conn=close_conn,
-                    full_sql=cmd.raw_line,
-                )
-                if listed.error:
-                    result.error = listed.error
-                    result.rows = aggregated
-                    return result
-                aggregated.extend(listed.rows)
-
-            if limit_num > 0:
-                aggregated = aggregated[:limit_num]
-            result.rows = aggregated
-            result.affected_rows = len(aggregated)
+            result.rows = list(RABBITMQ_HELP_ROWS)
+            result.affected_rows = len(result.rows)
         except Exception as exc:
             logger.warning("RabbitMQ 查询执行失败: %s", exc)
             result.error = str(exc)

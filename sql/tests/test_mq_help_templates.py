@@ -26,9 +26,8 @@ REQUIRED_SNIPPETS = [
     'mqttx pub -t demo/test -m "hello from archery"',
     'mqttx -h 127.0.0.1 -p 1883 pub -t demo/test -m "hi"',
     # RabbitMQ examples (rabbitmqadmin A-tier / official keys)
-    "list queues name=demo.q",
-    "messages_ready",
-    "x-expires",
+    "需 Management API",
+    "本子集未支持。被动查看队列也会让设置了自动过期的 classic 队列重新计时",
     "本子集不支持 get",
     "declare queue name=demo.q",
     "declare queue name=demo.q durable=true",

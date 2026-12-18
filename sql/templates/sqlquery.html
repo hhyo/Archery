@@ -275,7 +275,7 @@
 
                                 <div class="alert alert-warning" style="margin-bottom:5px">
                                     <i class="ace-icon fa fa-info-circle"></i>
-                                    <i> 本页为「SQL 查询」：仅 <code>sub</code>（MQTT）/ <code>get</code>（RabbitMQ）与 <code>help</code> 在此执行；<code>pub</code>、<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code> 等写命令请到「SQL 上线」工单提交。</i>
+                                    <i> 本页为「SQL 查询」：仅 <code>sub</code>（MQTT）与 <code>help</code> 在此执行。RabbitMQ 的 <code>get</code>、<code>list</code> 会影响队列或尚无无副作用的查看方式，查询页不支持。<code>pub</code>、<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code> 等写命令请到「SQL 上线」工单提交。</i>
                                 </div>
 
                                 <div id="mqttHelpHelp" class="alert alert-info" style="display: none">
@@ -360,7 +360,7 @@
 
                                 <div class="alert alert-warning" style="margin-bottom:5px">
                                     <i class="ace-icon fa fa-info-circle"></i>
-                                    <i> 本页为「SQL 查询」：仅 <code>list queues name=…</code>（RabbitMQ，查看队列元数据）/ <code>sub</code>（MQTT）与 <code>help</code> 在此执行；<code>get</code> 取消息会影响队列中的消息，不支持。<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code> 等写命令请到「SQL 上线」工单提交。</i>
+                                    <i> 本页为「SQL 查询」：RabbitMQ 仅 <code>help</code> 在此执行。<code>get</code> 取消息会影响队列中的消息；<code>list</code> 需要管理接口，且现有查看方式会改变自动过期队列的生命周期。二者都不支持。<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code> 等写命令请到「SQL 上线」工单提交。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpHelp" class="alert alert-info" style="display: none">
@@ -372,16 +372,9 @@
                                 </div>
 
                                 <div id="rabbitmqHelpList" class="alert alert-info" style="display: none">
-                                    <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · list queues</i></br>
-                                    <i> 分组说明：查看一个队列的元数据，同步执行，不读取消息内容。</i></br>
-                                    <i> 本子集语法：<code>list queues name=…</code>，一次一行一个队列。不连接管理接口时无法列出全部队列，所以队列名必填。</i></br>
-                                    <i> 返回三列：</i></br>
-                                    <i> · <code>queue</code> 队列名</i></br>
-                                    <i> · <code>messages_ready</code> 等待投递的消息数，不含已投递给消费者但尚未确认的消息</i></br>
-                                    <i> · <code>consumers</code> 当前消费者数</i></br>
-                                    <i> · 注意：查看会让设置了自动过期（<code>x-expires</code>）的 classic 队列重新计时，反复查看会推迟它的自动删除；quorum 队列不受影响。</i></br>
-                                    <i> 可复制示例：</i>
-                                    <pre style="margin:0;white-space:pre-wrap;">list queues name=demo.q</pre>
+                                    <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · list</i></br>
+                                    <i> 分组说明：list 在完整 rabbitmqadmin 中用于列出队列等资源（需 Management API）。</i></br>
+                                    <i> 本子集未支持。被动查看队列也会让设置了自动过期的 classic 队列重新计时，因此查询页不提供。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpShow" class="alert alert-info" style="display: none">
@@ -438,7 +431,7 @@
                                 <div id="rabbitmqHelpGet" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · get</i></br>
                                     <i> 本子集不支持 get。从队列取消息即使随后回队，也会在取走期间扣住消息、改变投递状态，并可能计入 quorum 队列的投递上限。</i></br>
-                                    <i> 查看队列状态请用 <code>list queues name=…</code>。</i>
+                                    <i> 查询页也不提供队列状态查看。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpPurge" class="alert alert-info" style="display: none">
