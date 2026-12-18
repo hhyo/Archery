@@ -17,6 +17,7 @@ REQUIRED_SNIPPETS = [
     "sub --topic demo/test --count 3",
     "mqttx sub -t demo/test -C 1",
     "mqttx -h 127.0.0.1 -p 1883 sub -t demo/test -C 1",
+    "<code>$share/组名/主题</code>",
     "pub -t demo/test -m hello",
     'pub -t demo/test -m "hello from archery"',
     'pub -t demo/test -m "hello" -q 0',
