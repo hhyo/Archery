@@ -92,12 +92,15 @@ def test_sync_results_never_reuse_mq_job_tabs():
 
 
 def test_closing_mq_tab_stops_its_job_and_polls_check_ownership():
-    """Tab numbers are reused after tab_remove(), so a closed job must stop
-    polling and a poll must not render into a tab another result now owns."""
+    """Closing a job's tab stops that job. A later tab must not reuse its id,
+    or the still-open job loses data-mq-job and its poll cancels it."""
     query = QUERY_TEMPLATE.read_text(encoding="utf-8")
     start = query.index("function tab_remove(")
     tab_remove = query[start : query.index("function sqlquery_validate(")]
     assert "discardMqJob(mqJobId)" in tab_remove
+    assert "Number(tab_number) - 1" not in tab_remove
+    assert "function nextResultTabId(" in query
+    assert 'document.getElementById("execute_result_tab"' in query
     start = query.index("function startMqPoll(")
     poll = query[start : query.index("function selectedQueryTarget(")]
     assert "ownsResultTab(jobId, meta.tabN)" in poll

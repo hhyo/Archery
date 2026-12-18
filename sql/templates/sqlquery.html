@@ -974,9 +974,20 @@
             };
         }
 
+        // 结果页编号只增不减。tab_remove 若把计数减 1，关掉非末尾的页后再
+        // tab_add 会造出重复的 execute_result_tabN，选择器命中仍在跑的 MQ 页，
+        // 把它的 data-mq-job 换成新任务，轮询随即判定失主并取消订阅。
+        function nextResultTabId() {
+            var n = Number(sessionStorage.getItem('tab_num')) || 0;
+            do {
+                n += 1;
+            } while (document.getElementById("execute_result_tab" + n));
+            return n;
+        }
+
         //添加执行结果页面
         function tab_add(tab_title) {
-            var tab_number = sessionStorage.getItem('tab_num');
+            var tab_number = nextResultTabId() - 1;
 
             //增加执行结果tab页
             var li = document.createElement("li"); //创建li
@@ -1003,7 +1014,7 @@
 
             $("#nav-tabs").append(li);//li添加到ul
 
-            //执行结果tab数量加1
+            //记下已发出的最大编号，关闭页面时不回收
             sessionStorage.setItem('tab_num', Number(tab_number) + 1);
             //重新获取tab数
             tab_number = sessionStorage.getItem('tab_num');
@@ -1047,9 +1058,8 @@
                     }
                     $("#" + 'sqlquery_result' + n).remove();
 
-                    //激活最后一个tab
+                    //激活最后一个tab。不回退 tab_num，编号继续往后排。
                     $("#nav-tabs a:last").tab('show');
-                    sessionStorage.setItem('tab_num', Number(tab_number) - 1);
                     //页面只剩下最后一个查询tab，则激活历史查询页
                 }
             }
@@ -1170,7 +1180,7 @@
             //获取当前的标签页
             var active_li_id = sessionStorage.getItem('active_li_id');
             var active_li_title = sessionStorage.getItem('active_li_title');
-            if (active_li_title.match(/^执行结果\d$/)){
+            if (active_li_title.match(/^执行结果\d+$/)){
                 //当前激活的执行结果页
                 var n = active_li_id.split("execute_result_tab")[1];
                 //填入sql
@@ -1205,7 +1215,7 @@
         // 当前激活的执行结果页可复用时返回其编号；MQ 异步任务的结果页不复用，
         // 否则同一批次里的同步语句会覆盖已收到的消息
         function reusableResultTabN(active_li_id, active_li_title) {
-            if (active_li_title.match(/^执行结果\d$/) && !$("#" + active_li_id).attr("data-mq-job")) {
+            if (active_li_title.match(/^执行结果\d+$/) && !$("#" + active_li_id).attr("data-mq-job")) {
                 return active_li_id.split("execute_result_tab")[1];
             }
             return null;
