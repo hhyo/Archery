@@ -974,3 +974,44 @@ def test_finished_job_is_not_rerun_after_the_lock_expires(
     assert calls["n"] == 1
     assert cache.get(svc.job_cache_key(job_id))["status"] == "done"
     assert QueryLog.objects.count() == audits
+
+
+@pytest.mark.django_db
+def test_abandoned_running_job_becomes_terminal_after_redelivery(
+    mqtt_instance, query_user, monkeypatch
+):
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo"
+    )["job_id"]
+    key = svc.job_cache_key(job_id)
+    job = cache.get(key)
+    job["status"] = "running"
+    cache.set(key, job, svc.JOB_CACHE_TTL)
+    _, ttl = svc._resolve_timeout_sec()
+    cache.add(svc.job_lock_key(job_id), True, ttl)
+    svc.cancel_mq_query_job(query_user, job_id)
+    svc.run_mq_query_job(job_id)
+    after = cache.get(key)
+    assert after["status"] == "cancelled"
+
+
+@pytest.mark.django_db
+def test_live_worker_redelivery_does_not_close_the_job(
+    mqtt_instance, query_user, monkeypatch
+):
+    monkeypatch.setattr(svc, "_enqueue_mq_query_job", lambda *a, **k: None)
+    job_id = svc.create_mq_query_job(
+        query_user, mqtt_instance.id, "default", "sub -t demo"
+    )["job_id"]
+    key = svc.job_cache_key(job_id)
+    job = cache.get(key)
+    job["status"] = "running"
+    cache.set(key, job, svc.JOB_CACHE_TTL)
+    _, ttl = svc._resolve_timeout_sec()
+    cache.add(svc.job_lock_key(job_id), True, ttl)
+    svc._touch_job_lease(job_id)
+
+    svc.run_mq_query_job(job_id)
+
+    assert cache.get(key)["status"] == "running"

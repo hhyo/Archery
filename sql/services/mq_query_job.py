@@ -34,6 +34,11 @@ MQTT_COLUMN_LIST = ["topic", "payload", "qos", "retain"]
 RABBITMQ_ASYNC_UNSUPPORTED_MSG = "仅 MQTT 支持异步查询任务"
 # A redelivery must not subscribe or audit again once the job has finished.
 TERMINAL_JOB_STATUSES = ("done", "failed", "cancelled")
+# A live worker refreshes this lease while it waits. If the worker dies, the
+# lease expires and the next poll or redelivery can close the abandoned job.
+JOB_LEASE_SEC = 30
+JOB_LEASE_REFRESH_SEC = 5
+ABANDONED_JOB_MSG = "查询任务已中断"
 
 
 def job_cache_key(job_id: str) -> str:
@@ -50,6 +55,51 @@ def job_lock_key(job_id: str) -> str:
 
 def job_row_key(job_id: str, index: int) -> str:
     return f"{CACHE_KEY_PREFIX}{job_id}:row:{index}"
+
+
+def job_lease_key(job_id: str) -> str:
+    return f"{CACHE_KEY_PREFIX}{job_id}:lease"
+
+
+def job_closed_key(job_id: str) -> str:
+    return f"{CACHE_KEY_PREFIX}{job_id}:closed"
+
+
+def _touch_job_lease(job_id: str) -> None:
+    cache.set(job_lease_key(job_id), True, JOB_LEASE_SEC)
+
+
+def _abandon_if_owner_dead(job_id: str, job: dict, ttl: int) -> dict:
+    """Close a running job whose worker stopped refreshing its lease.
+
+    A held lock only means some worker once started the job. After that worker
+    dies, the lock can outlive it, and a redelivery that merely returns would
+    leave the job running until the cache entry expires.
+    """
+    if job.get("status") not in ("running", "partial"):
+        return job
+    if cache.get(job_lease_key(job_id)):
+        return job
+
+    def mark_abandoned(current):
+        if current.get("status") not in ("running", "partial"):
+            return
+        if cache.get(job_lease_key(job_id)):
+            return
+        current["rows"] = _rows_for_job(job_id, current)
+        current["row_count"] = len(current["rows"])
+        if _is_cancelled(job_id, current):
+            current["cancel"] = True
+            current["status"] = "cancelled"
+        else:
+            current["status"] = "failed"
+            current["error"] = ABANDONED_JOB_MSG
+        cache.set(job_closed_key(job_id), True, ttl)
+
+    try:
+        return _update_job(job_id, mark_abandoned, ttl)
+    except KeyError:
+        return job
 
 
 def _rows_for_job(job_id: str, job: dict) -> list:
@@ -262,6 +312,8 @@ def get_mq_query_job(user, job_id: str) -> dict:
     _assert_job_owner(user, job)
     if not job.get("cancel") and cache.get(cancel_cache_key(job_id)):
         job["cancel"] = True
+    _, ttl = _resolve_timeout_sec()
+    job = _abandon_if_owner_dead(job_id, job, ttl)
     job["rows"] = _rows_for_job(job_id, job)
     return job
 
@@ -351,6 +403,9 @@ def run_mq_query_job(job_id: str) -> None:
     # succeeds only if the key is absent. The TTL matches the payload lifetime
     # and is refreshed on every worker save (see _extend_job_lock).
     if not cache.add(job_lock_key(job_id), True, ttl):
+        held = cache.get(key)
+        if held:
+            _abandon_if_owner_dead(job_id, held, ttl)
         return
     job = cache.get(key)
     if not job or job.get("status") in TERMINAL_JOB_STATUSES:
@@ -368,6 +423,7 @@ def run_mq_query_job(job_id: str) -> None:
         _update_job(job_id, mark_cancelled, ttl, extend_lock=True)
         return
 
+    _touch_job_lease(job_id)
     job["status"] = "running"
     _save_job(job, ttl, extend_lock=True)
 
@@ -406,11 +462,23 @@ def run_mq_query_job(job_id: str) -> None:
         # Use the freshly-evaluated limit; it can only tighten since submission.
         limit_num = int(recheck.get("data", {}).get("limit_num") or 0) or limit_num
 
+        last_lease_refresh = {"at": 0.0}
+
         def cancel_check():
-            return _is_cancelled(job_id)
+            now = time.monotonic()
+            if now - last_lease_refresh["at"] >= JOB_LEASE_REFRESH_SEC:
+                _touch_job_lease(job_id)
+                last_lease_refresh["at"] = now
+            if _is_cancelled(job_id):
+                return True
+            # A poll may have closed this job after the lease expired. Read only
+            # the small closed flag; the wait loop must not reload message rows.
+            return bool(cache.get(job_closed_key(job_id)))
 
         def on_message(row):
             def append_row(current):
+                if current.get("status") in TERMINAL_JOB_STATUSES:
+                    return
                 if not current.get("column_list"):
                     current["column_list"] = list(column_list)
                 index = int(current.get("row_count") or 0)
@@ -456,6 +524,8 @@ def run_mq_query_job(job_id: str) -> None:
         )
 
         def finalize(current):
+            if current.get("status") in TERMINAL_JOB_STATUSES:
+                return
             current["column_list"] = list(result.column_list or [])
             # Prefer engine rows as authoritative. On an engine error the
             # ResultSet keeps its default empty list, so fall back to the
@@ -488,6 +558,8 @@ def run_mq_query_job(job_id: str) -> None:
             )
 
         def mark_failed(current):
+            if current.get("status") in TERMINAL_JOB_STATUSES:
+                return
             current["rows"] = _rows_for_job(job_id, current)
             current["row_count"] = len(current["rows"])
             current["error"] = str(exc)

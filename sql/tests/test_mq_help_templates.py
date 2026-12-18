@@ -137,6 +137,22 @@ def test_missing_mq_job_stops_polling():
     assert "任务不存在或已过期" in body
 
 
+def test_stop_cancels_a_batch_create_that_returns_late():
+    """Stop must cover a create request that has not registered its job yet,
+    and the batch must not submit the remaining lines afterwards."""
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    start = query.index("function createAndPollMqJob(")
+    create = query[start : query.index("function sqlquerySyncAjax(")]
+    assert "mqBatchStopped" in create
+    assert "cancelMqJob(data.job_id, false)" in create
+    start = query.index("function runMqQueryLines(")
+    batch = query[start : query.index("function sqlquery(")]
+    assert "mqBatchStopped" in batch
+    start = query.index("function cancelAllMqJobs(")
+    stop = query[start : query.index("function onPageLeaveCancelMqJobs(")]
+    assert "mqBatchStopped = true" in stop
+
+
 def test_failed_and_stopped_mq_jobs_keep_received_rows():
     """A failed or stopped subscription must not replace messages already
     shown with an empty error or cancellation table."""

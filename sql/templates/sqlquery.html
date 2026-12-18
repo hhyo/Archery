@@ -1484,6 +1484,8 @@
 
         // ---- MQ 异步查询（mqtt sub / rabbitmq get）：创建 job、轮询增量、离开页取消 ----
         var mqJobs = {};
+        var mqBatchSeq = 0;
+        var mqBatchStopped = false;
         var mqPollTimers = {};
 
         function getSelectedDbType() {
@@ -1812,6 +1814,7 @@
         function cancelAllMqJobs() {
             // Stop polls before cancel POSTs so status GETs cannot exhaust the
             // shared throttle and leave Stop returning HTTP 429.
+            mqBatchStopped = true;
             var ids = Object.keys(mqJobs);
             ids.forEach(function (jobId) {
                 clearMqPollTimer(jobId);
@@ -1836,6 +1839,7 @@
         }
 
         function onPageLeaveCancelMqJobs() {
+            mqBatchStopped = true;
             Object.keys(mqJobs).forEach(function (jobId) {
                 clearMqPollTimer(jobId);
                 cancelMqJob(jobId, true);
@@ -1942,7 +1946,7 @@
             };
         }
 
-        function createAndPollMqJob(line, target) {
+        function createAndPollMqJob(line, target, batchSeq) {
             return $.ajax({
                 type: "post",
                 url: "/api/v1/sqlquery/mq-jobs/",
@@ -1955,6 +1959,12 @@
             }).done(function (data) {
                 if (!data.job_id) {
                     alert(data.msg || '创建任务失败');
+                    return;
+                }
+                // Stop or page leave can happen while this create is in flight.
+                // The job is already queued, so cancel it and do not start polling.
+                if (mqBatchStopped || batchSeq !== mqBatchSeq) {
+                    cancelMqJob(data.job_id, false);
                     return;
                 }
                 tab_add();
@@ -2006,8 +2016,13 @@
             // The selectors stay editable while a batch runs; every line must
             // still go to the instance/vhost the batch was submitted against.
             var target = selectedQueryTarget();
+            mqBatchStopped = false;
+            var batchSeq = ++mqBatchSeq;
 
             function next() {
+                if (mqBatchStopped || batchSeq !== mqBatchSeq) {
+                    return;
+                }
                 if (i >= lines.length) {
                     if (!hasActiveMqJobs()) {
                         finishMqQuerySession();
@@ -2022,7 +2037,7 @@
                 }
                 var line = lines[i++];
                 if (isMqAsyncLine(line, dbType)) {
-                    createAndPollMqJob(line, target).always(function () {
+                    createAndPollMqJob(line, target, batchSeq).always(function () {
                         next();
                     });
                 } else {
