@@ -544,6 +544,16 @@ def test_workflow_times_are_read_as_server_time(value):
     assert request_fields["run_date_end"].run_validation(value) == expected
 
 
+@pytest.mark.parametrize(
+    "value", ["2030-01-01", "20300101", "2030-01-01T10", "2030-01-01T10+08:00"]
+)
+def test_schedule_requires_hours_and_minutes(value):
+    serializer = WorkflowScheduleSerializer(data={"run_date": value})
+
+    assert not serializer.is_valid()
+    assert "run_date" in serializer.errors
+
+
 def test_workflow_time_out_of_range_is_a_validation_error():
     serializer = WorkflowScheduleSerializer(
         data={"run_date": "9999-12-31T23:59:00-12:00"}

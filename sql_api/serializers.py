@@ -1,5 +1,6 @@
 from django.utils.translation import gettext as _, pgettext_lazy
 from rest_framework import ISO_8601, serializers
+from rest_framework.utils import humanize_datetime
 from sql.models import (
     Users,
     Instance,
@@ -27,6 +28,7 @@ from common.utils.const import WorkflowType, WorkflowStatus
 from common.config import SysConfig
 import traceback
 import logging
+import re
 from sql.offlinedownload import OffLineDownLoad
 
 logger = logging.getLogger("default")
@@ -871,8 +873,19 @@ class WorkflowExecutionSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=["auto", "manual"])
 
 
+class ScheduleTimeField(ServerDateTimeField):
+    """Require hours and minutes, which ISO 8601 parsing would default to zero."""
+
+    def to_internal_value(self, value):
+        if isinstance(value, str) and not re.search(r"[T ]\d{1,2}:\d{1,2}", value):
+            self.fail(
+                "invalid", format=humanize_datetime.datetime_formats(self.input_formats)
+            )
+        return super().to_internal_value(value)
+
+
 class WorkflowScheduleSerializer(serializers.Serializer):
-    run_date = ServerDateTimeField(input_formats=["%Y-%m-%d %H:%M", ISO_8601])
+    run_date = ScheduleTimeField(input_formats=["%Y-%m-%d %H:%M", ISO_8601])
 
 
 class WorkflowExecutionWindowSerializer(serializers.Serializer):

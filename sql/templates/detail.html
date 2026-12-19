@@ -464,6 +464,8 @@
             $(this).css("color", "#999");
             $(this).val('{% translate "请选择可执行时间范围"|escapejs %}');
             windowServerTime.showLocal();
+            $("#run_date_start").val('');
+            $("#run_date_end").val('');
         });
     </script>
 
