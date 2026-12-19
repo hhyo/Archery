@@ -186,6 +186,7 @@ DB_TYPE_CHOICES = (
     ("opensearch", "OpenSearch"),
     ("memcached", "Memcached"),
     ("tdengine", "TDengine"),
+    ("iotdb", "IoTDB"),
 )
 
 

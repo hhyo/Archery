@@ -65,6 +65,7 @@ env = environ.Env(
             "opensearch",
             "memcached",
             "tdengine",
+            "iotdb",
         ],
     ),
     ENABLED_NOTIFIERS=(
@@ -119,6 +120,7 @@ AVAILABLE_ENGINES = {
     "opensearch": {"path": "sql.engines.elasticsearch:OpenSearchEngine"},
     "memcached": {"path": "sql.engines.memcached:MemcachedEngine"},
     "tdengine": {"path": "sql.engines.tdengine:TDengineEngine"},
+    "iotdb": {"path": "sql.engines.iotdb:IoTDBEngine"},
 }
 
 ENABLED_NOTIFIERS = env("ENABLED_NOTIFIERS")
