@@ -1,5 +1,8 @@
+from django.utils.translation import gettext as _
+
 # -*- coding: UTF-8 -*-
 # https://stackoverflow.com/questions/7942520/relationship-between-catalog-schema-user-and-database-instance
+from contextlib import contextmanager
 import logging
 import traceback
 import re
@@ -14,6 +17,7 @@ from sql.utils.sql_utils import (
     get_syntax_type,
     get_full_sqlitem_list,
     get_exec_sqlitem_list,
+    remove_comments,
 )
 from . import EngineBase
 import oracledb
@@ -662,14 +666,14 @@ class OracleEngine(EngineBase):
             sql_lower = sql.lower()
         except IndexError:
             result["bad_query"] = True
-            result["msg"] = "没有有效的SQL语句"
+            result["msg"] = _("没有有效的SQL语句")
             return result
         if re.match(r"^select|^with|^explain", sql_lower) is None:
             result["bad_query"] = True
-            result["msg"] = "不支持语法!"
+            result["msg"] = _("不支持语法!")
             return result
         if re.search(star_patter, sql_lower) is not None:
-            keyword_warning += "禁止使用 * 关键词\n"
+            keyword_warning += _("禁止使用 * 关键词\n")
             result["has_star"] = True
         if result.get("bad_query") or result.get("has_star"):
             result["msg"] = keyword_warning
@@ -1120,40 +1124,40 @@ class OracleEngine(EngineBase):
 
         line = 1
         statement = None
-        use_scn_backup = False
-        start_scn = None
+        metadata_ok = True
+        backup_ok = False
+        major_version = 0
+        begin_time = end_time = scns = None
         try:
             conn = self.get_connection()
+            if workflow.is_backup:
+                major_version = int(conn.version.split(".", 1)[0])
             cursor = conn.cursor()
             conn.current_schema = workflow.db_name
             cursor.execute(f"alter session set nls_date_format='yyyy-mm-dd hh24:mi:ss'")
-            # Oracle 从 19c 起移除了 CONTINUOUS_MINE，备份改用 SCN 界定工单范围。
-            use_scn_backup = (
-                workflow.is_backup and int(conn.version.split(".", 1)[0]) >= 19
-            )
-            if use_scn_backup:
+            if major_version >= 19:
+                # 19c 起移除了 CONTINUOUS_MINE，在执行前记录 SCN 并确认可以注册日志。
                 try:
-                    cursor.execute("""select current_scn, supplemental_log_data_min,
-                            to_number(sys_context('USERENV', 'CON_ID'))
-                            from sys.v_$database""")
-                    current_scn, supplemental_logging, container_id = cursor.fetchone()
+                    cursor.execute(
+                        """select current_scn, supplemental_log_data_min,
+                        to_number(sys_context('USERENV', 'CON_ID')) from sys.v_$database"""
+                    )
+                    start_scn, supplemental_logging, container_id = cursor.fetchone()
                     if container_id > 1:
                         raise ValueError(
-                            "注册 Oracle redo 日志需要连接 CDB 根容器或非 CDB 实例"
+                            "注册 redo 日志需要连接 CDB 根容器或非 CDB 实例"
                         )
                     if supplemental_logging == "NO":
                         raise ValueError("Oracle 未开启数据库级最小补充日志")
-                    start_scn = current_scn
+                    scns = {"start_scn": start_scn}
                 except Exception:
-                    # 备份初始化失败时单独记录日志，工单仍按原流程执行 SQL。
+                    # 初始化失败只影响备份，工单仍按原流程执行。
                     logger.warning(
                         "Oracle 工单 %s 无法初始化备份", workflow.id, exc_info=True
                     )
             else:
-                # 获取执行工单时间，用于备份SQL的日志挖掘起始时间
-                cursor.execute(f"select sysdate from dual")
-                rows = cursor.fetchone()
-                begin_time = rows[0]
+                cursor.execute("select sysdate from dual")
+                begin_time = cursor.fetchone()[0]
             # 逐条执行切分语句，追加到执行结果中
             for sqlitem in sqlitemList:
                 statement = sqlitem.statement
@@ -1168,7 +1172,8 @@ class OracleEngine(EngineBase):
                     and owner='{workflow.db_name}'
                                         """
                     cursor.execute(back_obj_sql)
-                    metdata_back_flag = self.metdata_backup(workflow, cursor, statement)
+                    if not self.metdata_backup(workflow, cursor, statement):
+                        metadata_ok = False
 
                 with FuncTimer() as t:
                     if statement != "":
@@ -1260,45 +1265,76 @@ class OracleEngine(EngineBase):
             # 备份
             if workflow.is_backup:
                 try:
-                    if not use_scn_backup:
-                        cursor.execute(f"select sysdate from dual")
-                        rows = cursor.fetchone()
-                        end_time = rows[0]
-                        self.backup(
-                            workflow,
-                            cursor=cursor,
-                            begin_time=begin_time,
-                            end_time=end_time,
-                        )
-                    elif start_scn is not None:
-                        # 在工单提交之后取结束边界，使 LogMiner 能读到提交记录。
+                    if scns is not None:
+                        # 提交后取结束 SCN，包含最后一笔事务的提交记录。
                         cursor.execute("select current_scn from sys.v_$database")
-                        (end_scn,) = cursor.fetchone()
-                        self._backup_by_scn(workflow, cursor, start_scn, end_scn)
+                        scns["end_scn"] = cursor.fetchone()[0]
+                    elif major_version < 19:
+                        cursor.execute("select sysdate from dual")
+                        end_time = cursor.fetchone()[0]
+                    backup_ok = self.backup(
+                        workflow,
+                        cursor=cursor,
+                        begin_time=begin_time,
+                        end_time=end_time,
+                        execute_rows=execute_result.rows,
+                        scns=scns,
+                    )
                 except Exception as e:
                     logger.error(
                         f"Oracle工单备份异常，工单id：{workflow.id}， 错误信息：{traceback.format_exc()}"
                     )
+                # 表定义和日志分开备份。失败标记随执行结果保存，不改变工单的执行状态。
+                if (
+                    (major_version == 11 or major_version >= 19)
+                    and execute_result.rows
+                    and not (metadata_ok and backup_ok)
+                ):
+                    first = execute_result.rows[0]
+                    first.oracle_rollback_unavailable = True
+                    # 复用工单的“审核/执行信息”栏，保留 SQL 自身的报错。
+                    message = "回滚不可用：备份不完整"
+                    if first.errlevel:
+                        message = f"{first.errormessage}\n{message}"
+                    first.errormessage = message
             if close_conn:
                 self.close()
         return execute_result
 
-    def _mine_scn_rollback(self, cursor, start_scn, end_scn):
-        """读取工单 SCN 范围内的重做与回滚 SQL，按回滚顺序返回。"""
-        scns = {"start_scn": start_scn, "end_scn": end_scn}
+    @contextmanager
+    def _logminer(self, cursor, begin_time, end_time, scns):
+        """按版本启动 LogMiner，读取失败时也要释放当前会话的日志。"""
+        if scns is None:
+            # 18c 及以前仍由 Oracle 根据执行时间选择日志。
+            cursor.execute(f"""begin
+                dbms_logmnr.start_logmnr(
+                starttime=>to_date('{begin_time}','yyyy-mm-dd hh24:mi:ss'),
+                endtime=>to_date('{end_time}','yyyy/mm/dd hh24:mi:ss'),
+                options=>dbms_logmnr.dict_from_online_catalog + dbms_logmnr.continuous_mine);
+                end;""")
+            try:
+                yield
+            finally:
+                cursor.execute("begin dbms_logmnr.end_logmnr; end;")
+            return
+
+        # 19c 起显式注册日志，需 LOGMINING、DBMS_LOGMNR 执行权限及以下视图的查询权限：
+        # V_$DATABASE、V_$ARCHIVED_LOG、V_$LOG、V_$LOGFILE、V_$INSTANCE、V_$SESSION、V_$LOGMNR_CONTENTS。
         # 同一日志可能同时存在归档和联机副本，按线程和序列去重，优先选择归档文件。
         cursor.execute(
-            """select filename from (
-            select filename, thread#, sequence#,
+            """select filename, case when thread# = (select thread# from sys.v_$instance)
+                and next_change# > :end_scn then 1 else 0 end as covers_end
+            from (
+            select filename, thread#, sequence#, next_change#,
                 row_number() over (partition by thread#, sequence# order by priority, filename) as copy_no
             from (
-                select name as filename, thread#, sequence#, 1 as priority
+                select name as filename, thread#, sequence#, next_change#, 1 as priority
                 from sys.v_$archived_log
                 where name is not null and status = 'A' and deleted = 'NO' and standby_dest = 'NO'
                     and resetlogs_change# = (select resetlogs_change# from sys.v_$database)
                     and first_change# <= :end_scn and next_change# > :start_scn
                 union all
-                select f.member, l.thread#, l.sequence#, 2
+                select f.member, l.thread#, l.sequence#, l.next_change#, 2
                 from sys.v_$log l join sys.v_$logfile f on f.group# = l.group#
                 where f.type = 'ONLINE' and f.status is null
                     and l.status in ('CURRENT', 'ACTIVE', 'INACTIVE')
@@ -1308,12 +1344,13 @@ class OracleEngine(EngineBase):
             scns,
         )
         log_files = cursor.fetchall()
-        if not log_files:
-            raise ValueError("未找到覆盖 Oracle 工单 SCN 范围的 redo 日志")
+        # 缺少末尾日志时 LogMiner 仍可能正常结束，且不返回 MISSING_SCN。
+        if not any(covers_end for _, covers_end in log_files):
+            raise ValueError("当前 redo 线程的日志未覆盖工单结束 SCN")
 
         registered = False
         try:
-            for (filename,) in log_files:
+            for filename, _ in log_files:
                 option = "ADDFILE" if registered else "NEW"
                 cursor.execute(
                     f"""begin sys.dbms_logmnr.add_logfile(
@@ -1329,82 +1366,98 @@ class OracleEngine(EngineBase):
                 end;""",
                 scns,
             )
-            # 同一个 SCN 区间可能有其他会话的变更，按会话、redo 线程和容器限定来源。
-            # 保留 MISSING_SCN（操作码 34），让缺失日志的备份在写入前失败。
-            cursor.execute("""select sql_redo, sql_undo, csf, status
-                from sys.v_$logmnr_contents
-                where operation_code = 34 or (
-                    seg_owner <> 'SYS' and operation_code in (1, 2, 3) and rollback = 0
-                    and session# = to_number(sys_context('USERENV', 'SID'))
-                    and serial# = (select serial# from sys.v_$session
-                        where sid = to_number(sys_context('USERENV', 'SID')))
-                    and thread# = (select thread# from sys.v_$instance)
-                    and nvl(src_con_id, 0) = to_number(sys_context('USERENV', 'CON_ID'))
-                )
-                order by scn, rs_id, ssn, rownum""")
-            rows = []
-            redo_parts = []
-            undo_parts = []
-            # CSF 为 1 表示语句还有后续片段，须拼接完整语句后再反转回滚顺序。
-            for redo, undo, continued, status in cursor:
-                if status != 0:
-                    raise ValueError(
-                        f"Oracle LogMiner 返回不可执行的回滚 SQL (STATUS={status})"
-                    )
-                redo_parts.append(redo or "")
-                undo_parts.append(undo or "")
-                if not continued:
-                    rows.append(("".join(redo_parts), "".join(undo_parts) or " "))
-                    redo_parts.clear()
-                    undo_parts.clear()
-            if redo_parts:
-                raise ValueError("Oracle LogMiner 返回了不完整的回滚 SQL")
-            return list(reversed(rows))
+            yield
         finally:
             if registered:
                 # 查询或注册后续文件失败时也要结束挖掘会话，释放 Oracle 资源。
                 cursor.execute("begin sys.dbms_logmnr.end_logmnr; end;")
 
-    def _backup_by_scn(self, workflow, cursor, start_scn, end_scn):
-        """将按 SCN 生成的 Oracle 回滚语句保存到备份库。"""
-        conn = self.get_backup_connection()
-        try:
-            backup_cursor = conn.cursor()
-            backup_cursor.execute("create database if not exists ora_backup;")
-            backup_cursor.execute("use ora_backup;")
-            backup_cursor.execute("""CREATE TABLE if not exists `sql_rollback` (
-                `id` bigint(20) NOT NULL AUTO_INCREMENT,
-                `redo_sql` mediumtext,
-                `undo_sql` mediumtext,
-                `workflow_id` bigint(20) NOT NULL,
-                PRIMARY KEY (`id`),
-                key `idx_sql_rollback_01` (`workflow_id`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-            rows = self._mine_scn_rollback(cursor, start_scn, end_scn)
-            if rows:
-                # 批量插入可能拆成多条 SQL，使用事务保证这一批回滚语句一起写入。
-                backup_cursor.execute("START TRANSACTION")
-                backup_cursor.executemany(
-                    "insert into sql_rollback(redo_sql,undo_sql,workflow_id) values (%s,%s,%s)",
-                    [(redo, undo, workflow.id) for redo, undo in rows],
+    def _mine_dml_rollback(self, cursor, logminer, view, filters, expected_txns):
+        with logminer:
+            xid_column = ""
+            undo_xids = set()
+            if expected_txns is not None:
+                # 19c 还需保留 LOB、XML 和 UNSUPPORTED 变更，避免只留下普通表的回滚。
+                filters += (
+                    " and operation_code in (1, 2, 3, 10, 11, 29, 68, 70, 71, 255)"
                 )
-                conn.commit()
-        finally:
-            conn.close()
+                xid_column = ", xid"
+            # 保留 redo 缺口标记，其余记录只读取当前工单会话。
+            cursor.execute(
+                f"""select sql_redo, sql_undo, csf, status, operation_code, rs_id, ssn{xid_column}
+                from {view}
+                where operation_code = 34 or ({filters})
+                order by scn, rs_id, ssn, rownum"""
+            )
+            rows = []
+            has_dml_undo = False
+            fragment_key = None
+            redo_parts = []
+            undo_parts = []
+            # CSF 为 1 表示语句还有分片，拼接完整后按执行顺序的倒序保存。
+            for record in cursor:
+                redo, undo, continued, status, operation_code, rs_id, ssn = record[:7]
+                if operation_code == 34:
+                    raise ValueError("Oracle LogMiner 检测到 redo 缺口")
+                if expected_txns is not None:
+                    if operation_code not in (1, 2, 3):
+                        raise ValueError(
+                            f"Oracle 无法生成回滚 SQL (OPERATION_CODE={operation_code})"
+                        )
+                    if record[7] is not None:
+                        undo_xids.add(record[7])
+                if status != 0:
+                    raise ValueError(f"Oracle LogMiner 回滚记录无效 (STATUS={status})")
+                # 续片必须属于同一次行变更，防止缺片时拼入下一条 SQL。
+                if fragment_key is not None and fragment_key != (rs_id, ssn):
+                    raise ValueError("Oracle LogMiner 回滚 SQL 分片不连续")
+                fragment_key = (rs_id, ssn) if continued else None
+                redo_parts.append(redo or "")
+                undo_parts.append(undo or "")
+                if not continued:
+                    undo_sql = "".join(undo_parts)
+                    # 只检查已拼接的增删改记录，其他日志允许没有反向 SQL。
+                    if operation_code in (1, 2, 3):
+                        # 临时表可能返回状态正常的占位注释，不能作为回滚 SQL。
+                        if undo_sql.strip() in (
+                            "",
+                            "/* No SQL_UNDO for temporary tables */",
+                        ):
+                            raise ValueError("Oracle DML 缺少回滚 SQL")
+                        has_dml_undo = True
+                    rows.append(("".join(redo_parts), undo_sql or " "))
+                    redo_parts.clear()
+                    undo_parts.clear()
+            if redo_parts:
+                raise ValueError("Oracle LogMiner 返回了不完整的回滚 SQL")
+            # 工单逐条提交。部分二进制 XML 变更没有日志行，只按事务数设下限，不比较影响行数。
+            if expected_txns and len(undo_xids) < expected_txns:
+                raise ValueError("Oracle 已变更数据但未获取到全部事务的 DML 回滚 SQL")
+            rows.reverse()
+            return rows, has_dml_undo
 
-    def backup(self, workflow, cursor, begin_time, end_time):
+    def backup(
+        self, workflow, cursor, begin_time, end_time, execute_rows=(), scns=None
+    ):
         """
         :param workflow: 工单对象，作为备份记录与工单的关联列
         :param cursor: 执行SQL的当前会话游标
         :param begin_time: 执行SQL开始时间
         :param end_time: 执行SQL结束时间
+        :param execute_rows: 用于确认工单只包含 DML
+        :param scns: 19c 及以上版本的起止 SCN
         :return:
         """
         # add Jan.song 2020402
         # 生成回滚SQL,执行用户需要有grant select any transaction to 权限，需要有grant execute on dbms_logmnr to权限
         # 数据库需开启最小化附加日志alter database add supplemental log data;
         # 需为归档模式;开启附件日志会增加redo日志量,一般不会有多大影响，需评估归档磁盘空间，redo磁盘IO性能
+        conn = None
         try:
+            major_version = int(cursor.connection.version.split(".", 1)[0])
+            if major_version >= 19 and scns is None:
+                # 初始化失败时不能回退到 19c 已移除的时间挖掘方式。
+                return False
             # 备份存放数据库和MySQL备份库统一，需新建备份用database和table，table存放备份SQL，记录使用workflow.id关联上线工单
             workflow_id = workflow.id
             conn = self.get_backup_connection()
@@ -1419,28 +1472,89 @@ class OracleEngine(EngineBase):
                                         PRIMARY KEY (`id`),
                                         key `idx_sql_rollback_01` (`workflow_id`)
                                      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-            # 使用logminer抓取回滚SQL
-            logmnr_start_sql = f"""begin
-                                        dbms_logmnr.start_logmnr(
-                                        starttime=>to_date('{begin_time}','yyyy-mm-dd hh24:mi:ss'),
-                                        endtime=>to_date('{end_time}','yyyy/mm/dd hh24:mi:ss'),
-                                        options=>dbms_logmnr.dict_from_online_catalog + dbms_logmnr.continuous_mine);
-                                    end;"""
+            # 纯 DML 和原 XML 查询共用会话范围，19c 还需限定 redo 线程和容器。
+            logminer = self._logminer(cursor, begin_time, end_time, scns)
+            if scns is not None:
+                view = "sys.v_$logmnr_contents"
+                filters = """seg_owner <> 'SYS' and rollback = 0
+                    and session# = to_number(sys_context('USERENV', 'SID'))
+                    and serial# = (select serial# from sys.v_$session
+                        where sid = to_number(sys_context('USERENV', 'SID')))
+                    and thread# = (select thread# from sys.v_$instance)
+                    and nvl(src_con_id, 0) = to_number(sys_context('USERENV', 'CON_ID'))"""
+            else:
+                view = "v$logmnr_contents"
+                filters = """seg_owner not in ('SYS')
+                    and session# = (select sid from v$mystat where rownum = 1)
+                    and serial# = (select serial# from v$session
+                        where sid = (select sid from v$mystat where rownum = 1))"""
+            # 审核默认类型也可能包含 PL/SQL，只对明确的纯 DML 拼接分片并批量写入。
+            check_rollback = major_version == 11 or major_version >= 19
+            if (
+                check_rollback
+                and workflow.syntax_type == 2
+                and execute_rows
+                and all(
+                    # 19c 仅在判断语句类型时去除注释，执行时保留原 SQL 和提示。
+                    re.match(
+                        r"\s*(insert|update|delete|merge)\b",
+                        (
+                            remove_comments(row.sql, db_type="oracle")
+                            if scns is not None
+                            else row.sql
+                        ),
+                        re.I,
+                    )
+                    for row in execute_rows
+                )
+            ):
+                changed = sum(
+                    1
+                    for row in execute_rows
+                    if not row.errlevel and row.affected_rows > 0
+                )
+                rows, has_dml_undo = self._mine_dml_rollback(
+                    cursor,
+                    logminer,
+                    view,
+                    filters,
+                    changed if scns is not None else None,
+                )
+                # 影响 0 行时允许空结果，已有提交的变更时至少要有一条 DML 回滚语句。
+                if changed and not has_dml_undo:
+                    raise ValueError("Oracle 已变更数据但未获取到 DML 回滚 SQL")
+                if rows:
+                    # 全部分片读取成功后再写入，连接关闭时撤销未提交的备份。
+                    backup_cursor.execute("START TRANSACTION")
+                    backup_cursor.executemany(
+                        "insert into sql_rollback(redo_sql,undo_sql,workflow_id) values (%s,%s,%s)",
+                        [(redo, undo, workflow_id) for redo, undo in rows],
+                    )
+                    conn.commit()
+                return True
+
+            if scns is not None:
+                filters += " and operation_code in (1, 2, 3)"
+            # 缺口记录可能没有会话信息，原 XML 聚合也需保留缺口标记。
+            gap_column = (
+                ", count(case when operation_code = 34 then 1 end)"
+                if check_rollback
+                else ""
+            )
+            gap_filter = "or operation_code = 34" if check_rollback else ""
             undo_sql = f"""select 
                            xmlagg(xmlparse(content sql_redo wellformed)  order by  scn,rs_id,ssn,rownum).getclobval() ,
                            xmlagg(xmlparse(content sql_undo wellformed)  order by  scn,rs_id,ssn,rownum).getclobval() 
-                           from v$logmnr_contents
-                           where  SEG_OWNER not in ('SYS')
-                           and session# = (select sid from v$mystat where rownum = 1)
-                           and serial# = (select serial# from v$session s where s.sid = (select sid from v$mystat where rownum = 1 ))  
+                           {gap_column}
+                           from {view}
+                           where {filters}
+                           {gap_filter}
                            group by  scn,rs_id,ssn  order by scn desc"""
-            logmnr_end_sql = f"""begin
-                                    dbms_logmnr.end_logmnr;
-                                 end;"""
-            cursor.execute(logmnr_start_sql)
-            cursor.execute(undo_sql)
-            rows = cursor.fetchall()
-            cursor.execute(logmnr_end_sql)
+            with logminer:
+                cursor.execute(undo_sql)
+                rows = cursor.fetchall()
+            if check_rollback and any(row[2] for row in rows):
+                raise ValueError("Oracle LogMiner 检测到 redo 缺口")
             if len(rows) > 0:
                 for row in rows:
                     redo_sql = f"{row[0]}"
@@ -1510,8 +1624,13 @@ class OracleEngine(EngineBase):
         获取回滚语句，并且按照执行顺序倒序展示，return ['源语句'，'回滚语句']
         """
         list_execute_result = json.loads(workflow.sqlworkflowcontent.execute_result)
-        # 回滚语句倒序展示
-        list_execute_result.reverse()
+        # 查看和下载共用此入口。备份失败时，即使表定义已单独写入也不能返回部分记录。
+        if (
+            list_execute_result
+            and isinstance(list_execute_result[0], dict)
+            and list_execute_result[0].get("oracle_rollback_unavailable")
+        ):
+            raise ValueError("回滚不可用：备份不完整")
         list_backup_sql = []
         try:
             # 创建连接

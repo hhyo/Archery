@@ -1,11 +1,13 @@
 # -*- coding: UTF-8 -*-
 import logging
+import re
 import datetime
 import simplejson as json
 
 from django.dispatch import receiver
 from django.utils import timezone
 from django.http import HttpResponse
+from django.utils.translation import pgettext
 from django.db.models import Q
 from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.auth.signals import (
@@ -19,6 +21,40 @@ from common.utils.permission import superuser_required
 from common.utils.extend_json_encoder import ExtendJSONEncoder
 
 log = logging.getLogger("default")
+
+
+_OFFLINE_DOWNLOAD_INFO = re.compile(
+    r"工单id：(?P<workflow_id>\d+)，文件：(?P<file>.*?)(?:，error:(?P<error>.*))?", re.S
+)
+
+
+def audit_extra_info_label(action, extra_info):
+    """Translate the details Archery writes for offline downloads; other text is kept."""
+    if action != "离线下载" or not extra_info:
+        return extra_info
+    match = _OFFLINE_DOWNLOAD_INFO.fullmatch(extra_info)
+    if not match:
+        return extra_info
+    template = "工单id：%(workflow_id)s，文件：%(file)s"
+    translated = pgettext("audit log detail", template)
+    if translated == template:
+        # No translation for this language: show the stored text unchanged.
+        return extra_info
+    values = match.groupdict()
+    text = translated % {"workflow_id": values["workflow_id"], "file": values["file"]}
+    if values["error"] is not None:
+        error = values["error"]
+        if error == "文件不存在。":
+            error = pgettext("audit log detail", error)
+        text += pgettext("audit log detail", "，错误：%(error)s") % {"error": error}
+    return text
+
+
+def audit_action_label(action):
+    """Translate known system audit actions for display; stored values stay unchanged."""
+    if not action:
+        return action
+    return pgettext("audit log action", action)
 
 
 @login_required
@@ -78,7 +114,11 @@ def audit_log(request):
     )
 
     # QuerySet 序列化
-    rows = [row for row in audit_log_list]
+    rows = []
+    for row in audit_log_list:
+        row["action_display"] = audit_action_label(row["action"])
+        row["extra_info"] = audit_extra_info_label(row["action"], row["extra_info"])
+        rows.append(row)
 
     result = {"total": audit_log_count, "rows": rows}
     # 返回查询结果
