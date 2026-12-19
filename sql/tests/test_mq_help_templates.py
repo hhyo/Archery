@@ -97,7 +97,7 @@ def test_sync_results_never_reuse_mq_job_tabs():
     assert '.attr("data-mq-job", jobId)' in query
     start = query.index("function display_data(")
     body = query[start : query.index("function getSelectedDbType(")]
-    assert body.count("reusableResultTabN(active_li_id, active_li_title)") >= 4
+    assert body.count("reusableResultTabN(active_li_id)") >= 4
     assert 'n = active_li_id.split("execute_result_tab")[1]' not in body
 
 
