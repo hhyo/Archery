@@ -18,6 +18,8 @@ def test_get_sql_workflow(
     response = admin_client.get(f"/detail/{sql_workflow.id}/")
     assert response.status_code == 200
     assertTemplateUsed(response, "detail.html")
+    # 展示的工单编号与 /workflow/<audit_id>/ 一致
+    assertContains(response, f"<small>#{audit.audit.audit_id}</small>", html=True)
     # 展示审批人用户名
     review_info = response.context["review_info"]
     assert len(review_info.nodes) == len(
