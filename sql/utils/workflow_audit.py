@@ -233,6 +233,11 @@ class AuditV2:
         if self.workflow.is_offline_export:
             # 数据导出工单, 不要自动审核
             return False
+        # 首发不把 MQ 写工单交给面向 SQL 的自动审批。影响行数是占位 0，
+        # 正则也说明不了一条 MQ 命令是否安全。实例即使开了自动审批，
+        # MQTT / RabbitMQ 上线仍等人审；SQL 工单继续走下面的规则。
+        if self.workflow.instance.db_type in ("mqtt", "rabbitmq"):
+            return False
         auto_review_enabled = self.sys_config.get("auto_review", False)
         if not auto_review_enabled:
             return False

@@ -28,3 +28,12 @@ archery_custom
 static/
 local_settings.py
 nohup.out
+.codegraph/
+.gstack/
+.superpowers/
+.pytest_cache/
+scripts/mq_env/
+.CONTEXT.md
+docs/adr/
+docs/superpowers/
+
