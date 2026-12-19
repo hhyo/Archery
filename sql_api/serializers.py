@@ -1,5 +1,6 @@
 from django.utils.translation import gettext as _, pgettext_lazy
-from rest_framework import serializers
+from rest_framework import ISO_8601, serializers
+from rest_framework.utils import humanize_datetime
 from sql.models import (
     Users,
     Instance,
@@ -14,10 +15,12 @@ from sql.models import (
     QueryPrivilegesApply,
     ArchiveConfig,
 )
+from django.conf import settings
 from django.contrib.auth.models import Group
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import models, transaction
+from django.utils import timezone
 from sql.engines import get_engine
 from sql.utils.workflow_audit import Audit, get_auditor
 from sql.utils.resource_group import user_instances
@@ -25,9 +28,26 @@ from common.utils.const import WorkflowType, WorkflowStatus
 from common.config import SysConfig
 import traceback
 import logging
+import re
 from sql.offlinedownload import OffLineDownLoad
 
 logger = logging.getLogger("default")
+
+
+class ServerDateTimeField(serializers.DateTimeField):
+    """Read and store times in the server's time zone.
+
+    With USE_TZ = False, DRF converts a value with an offset to naive UTC, which
+    is then read as server time. A value without an offset is already server time.
+    """
+
+    def enforce_timezone(self, value):
+        if not settings.USE_TZ and timezone.is_aware(value):
+            try:
+                return timezone.make_naive(value, timezone.get_default_timezone())
+            except OverflowError:
+                self.fail("overflow")
+        return super().enforce_timezone(value)
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -457,6 +477,11 @@ class ExecuteCheckResultSerializer(serializers.Serializer):
 
 
 class WorkflowSerializer(serializers.ModelSerializer):
+    serializer_field_mapping = {
+        **serializers.ModelSerializer.serializer_field_mapping,
+        models.DateTimeField: ServerDateTimeField,
+    }
+
     def to_internal_value(self, data):
         if data.get("run_date_start") == "":
             data["run_date_start"] = None
@@ -848,13 +873,24 @@ class WorkflowExecutionSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=["auto", "manual"])
 
 
+class ScheduleTimeField(ServerDateTimeField):
+    """Require hours and minutes, which ISO 8601 parsing would default to zero."""
+
+    def to_internal_value(self, value):
+        if isinstance(value, str) and not re.search(r"[T ]\d{1,2}:\d{1,2}", value):
+            self.fail(
+                "invalid", format=humanize_datetime.datetime_formats(self.input_formats)
+            )
+        return super().to_internal_value(value)
+
+
 class WorkflowScheduleSerializer(serializers.Serializer):
-    run_date = serializers.DateTimeField(input_formats=["%Y-%m-%d %H:%M"])
+    run_date = ScheduleTimeField(input_formats=["%Y-%m-%d %H:%M", ISO_8601])
 
 
 class WorkflowExecutionWindowSerializer(serializers.Serializer):
-    run_date_start = serializers.DateTimeField(required=False, allow_null=True)
-    run_date_end = serializers.DateTimeField(required=False, allow_null=True)
+    run_date_start = ServerDateTimeField(required=False, allow_null=True)
+    run_date_end = ServerDateTimeField(required=False, allow_null=True)
 
 
 class WorkflowOscSerializer(serializers.Serializer):

@@ -95,6 +95,7 @@
                                     <span class="input-group-addon"><span
                                             class="glyphicon glyphicon-time"></span></span>
                                 </div>
+                                {% include "server_time_hint.html" with hint_id="run_date_range_hint" %}
                             </div>
                             <!--审批流程-->
                             <input type="hidden" id="workflow_auditors" name="workflow_auditors" data-name="{% translate "审批流程" %}"
@@ -173,6 +174,7 @@
     <script src="{% static 'bootstrap-fileinput/js/fileinput.min.js' %}"></script>
     <script src="{% static 'bootstrap-fileinput/js/locales/zh.js' %}"></script>
     <script src="{% static 'daterangepicker/js/moment.min.js' %}"></script>
+    <script src="{% static 'dist/js/server-time.js' %}"></script>
     <script src="{% static 'daterangepicker/js/daterangepicker.js' %}"></script>
     <script>
         var my2sqlSubmitState = {
@@ -224,6 +226,7 @@
 
     <!--初始化时间控件 -->
     <script>
+        var windowServerTime = new ServerTime('#run_date_range_hint');
         $("#run_date_range").daterangepicker({
             timePicker: true,
             timePicker24Hour: true,
@@ -231,9 +234,9 @@
             autoUpdateInput: false,
             opens: "left",
             drops: "up",
-            minDate: moment().startOf('minutes'),
-            startDate: moment().startOf('hour'),
-            endDate: moment().startOf('hour'),
+            minDate: moment(windowServerTime.now()),
+            startDate: moment(windowServerTime.now()).startOf('hour'),
+            endDate: moment(windowServerTime.now()).startOf('hour'),
             locale: {
                 "applyLabel": "{% translate "确定"|escapejs %}",
                 "cancelLabel": "{% translate "清空"|escapejs %}",
@@ -245,10 +248,12 @@
             $(this).css("color", "#333");
             $("#run_date_start").val(picker.startDate.format('YYYY-MM-DD HH:mm'));
             $("#run_date_end").val(picker.endDate.format('YYYY-MM-DD HH:mm'));
+            windowServerTime.showLocal($("#run_date_start").val(), $("#run_date_end").val());
             $(this).val(picker.startDate.format('MM-DD HH:mm') + ' / ' + picker.endDate.format('MM-DD HH:mm'));
         }).on('cancel.daterangepicker', function (ev, picker) {
             $(this).css("color", "#999");
             $(this).val('{% translate "请选择可执行时间范围"|escapejs %}');
+            windowServerTime.showLocal();
             $("#run_date_start").val('');
             $("#run_date_end").val('');
         });
@@ -448,7 +453,7 @@
             var start = $("#run_date_start").val();
             var end = $("#run_date_end").val();
             if (start && end) {
-                var realGap = ((new Date(end)).getTime() - (new Date(start)).getTime()) / (1000 * 60)
+                var realGap = (windowServerTime.toDate(end) - windowServerTime.toDate(start)) / (1000 * 60)
                 if (realGap >= gap) {
                     return true
                 } else {
