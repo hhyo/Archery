@@ -216,7 +216,7 @@ const scenarios = {
         assert.strictEqual(env.timers.length, 0);
     },
 
-    'stop gives up after the poll cap and finishes locally as cancelled'() {
+    'stop gives up after the poll cap without claiming the server cancelled'() {
         const env = makeEnv();
         env.startSub();
         env.answer({status: 'partial', row_count: 1, rows: [row('a')]});
@@ -228,7 +228,28 @@ const scenarios = {
             }
         }
         assert.strictEqual(env.mode(), 'idle');
-        assert.strictEqual(env.lastRender().view.status, 'cancelled');
+        assert.strictEqual(env.lastRender().view.status, 'running');
+        assert.strictEqual(env.lastRender().view.warning, Mq.STOP_UNCONFIRMED_MSG);
+        assert.notStrictEqual(env.lastRender().view.status, 'cancelled');
+        assert.deepStrictEqual(env.lastRender().view.rows, [row('a')]);
+        assert.ok(env.gets.length <= 1 + Mq.MAX_POLLS_AFTER_STOP + 1, `gets=${env.gets.length}`);
+    },
+
+    'stop poll failures do not claim the server cancelled'() {
+        const env = makeEnv();
+        env.startSub();
+        env.answer({status: 'partial', row_count: 1, rows: [row('a')]});
+        env.ctl.stop();
+        for (let i = 0; i < 100 && env.mode() === 'stopping'; i++) {
+            env.advance(Mq.POLL_INTERVAL_MS);
+            if (env.openGet()) {
+                env.answerError(500);
+            }
+        }
+        assert.strictEqual(env.mode(), 'idle');
+        assert.strictEqual(env.lastRender().view.status, 'partial');
+        assert.strictEqual(env.lastRender().view.warning, Mq.STOP_UNCONFIRMED_MSG);
+        assert.notStrictEqual(env.lastRender().view.status, 'cancelled');
         assert.deepStrictEqual(env.lastRender().view.rows, [row('a')]);
         assert.ok(env.gets.length <= 1 + Mq.MAX_POLLS_AFTER_STOP + 1, `gets=${env.gets.length}`);
     },

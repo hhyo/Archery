@@ -129,6 +129,7 @@
     var LOST_JOB_MSG = '任务不存在或已过期';
     var NO_ACCESS_MSG = '无权访问该查询任务';
     var CREATE_FAILED_MSG = '创建任务失败';
+    var STOP_UNCONFIRMED_MSG = '未能确认已停止';
 
     /*
      * deps:
@@ -236,13 +237,25 @@
         }
 
         // After Stop the same loop keeps polling for the final status. If the
-        // server never reports one, finish locally and keep the shown rows.
+        // server never confirms a terminal status, keep the last known status
+        // and say the stop could not be confirmed. cancelled is reserved for
+        // a server response.
         function stopPollExhausted(j) {
             if (!j.stopping) {
                 return false;
             }
             j.pollsAfterStop += 1;
             return j.pollsAfterStop >= MAX_POLLS_AFTER_STOP;
+        }
+
+        function finishStopUnconfirmed(j) {
+            if (!j.warning) {
+                j.warning = STOP_UNCONFIRMED_MSG;
+            } else if (j.warning.indexOf(STOP_UNCONFIRMED_MSG) === -1) {
+                j.warning = j.warning + ' | ' + STOP_UNCONFIRMED_MSG;
+            }
+            render(j);
+            endJob(j);
         }
 
         function onPolled(j, data) {
@@ -257,10 +270,10 @@
             var changed = merge(j, data);
             var terminal = !!TERMINAL[j.status];
             if (!terminal && stopPollExhausted(j)) {
-                j.status = 'cancelled';
-                changed = true;
-                terminal = true;
-            } else if (!terminal && j.stopping) {
+                finishStopUnconfirmed(j);
+                return;
+            }
+            if (!terminal && j.stopping) {
                 // The first cancel request may have failed; it is idempotent.
                 deps.cancelJob(j.jobId, false);
             }
@@ -286,9 +299,7 @@
                 return;
             }
             if (stopPollExhausted(j)) {
-                j.status = 'cancelled';
-                render(j);
-                endJob(j);
+                finishStopUnconfirmed(j);
                 return;
             }
             schedulePoll(j, httpStatus === 429 ? THROTTLED_RETRY_MS : POLL_INTERVAL_MS);
@@ -443,6 +454,7 @@
         ONE_SUB_MSG: ONE_SUB_MSG,
         BUSY_MSG: BUSY_MSG,
         LOST_JOB_MSG: LOST_JOB_MSG,
-        NO_ACCESS_MSG: NO_ACCESS_MSG
+        NO_ACCESS_MSG: NO_ACCESS_MSG,
+        STOP_UNCONFIRMED_MSG: STOP_UNCONFIRMED_MSG
     };
 });

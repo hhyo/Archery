@@ -30,4 +30,4 @@ def test_mq_query_controller_scenarios():
     results = json.loads(proc.stdout)
     failed = [f"{r['name']}\n{r['error']}" for r in results if not r["ok"]]
     assert not failed, "\n\n".join(failed)
-    assert len(results) >= 20
+    assert len(results) >= 21
