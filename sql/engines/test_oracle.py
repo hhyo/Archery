@@ -125,7 +125,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.backup_cursor.executemany.assert_not_called()
 
     def test_other_versions_use_original_backup_query(self):
-        for version in ("12.2.0.1.0", "18.0.0.0.0", "19.29.0.0.0"):
+        for version in ("12.2.0.1.0", "18.0.0.0.0"):
             with self.subTest(version=version):
                 self.cursor.reset_mock()
                 self.cursor.connection.version = version
@@ -133,7 +133,216 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.assertIn("xmlagg", self.cursor.execute.call_args_list[1].args[0])
                 self.backup_cursor.executemany.assert_not_called()
 
+    def run_scn_workflow(
+        self,
+        version="19.29.0.0.0",
+        *,
+        start=(420, "YES", 0),
+        affected_rows=1,
+        is_backup=True,
+        sql="update notes set flag=1",
+    ):
+        self.cursor.reset_mock()
+        self.backup_conn.reset_mock()
+        self.cursor.fetchone.side_effect = [start, (435,)]
+
+        review = ReviewResult(
+            sql=sql, stmt_type="SQL", object_owner="", object_type="", object_name=""
+        )
+        content = SimpleNamespace(
+            sql_content=sql, review_content=ReviewSet(rows=[review]).json()
+        )
+        workflow = SimpleNamespace(
+            id=7,
+            db_name="APP",
+            syntax_type=2,
+            is_backup=is_backup,
+            sqlworkflowcontent=content,
+        )
+        conn = self.cursor.connection
+        conn.version = version
+        conn.cursor.return_value = self.cursor
+        self.cursor.rowcount = affected_rows
+        with patch.object(self.engine, "get_connection", return_value=conn):
+            result = self.engine.execute_workflow(workflow)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.rows[0].stagestatus, "Execute Successfully")
+        conn.commit.assert_called_once()
+        content.execute_result = result.json()
+        return workflow, result.rows[0]
+
+    def assert_rollback_blocked(self, **kwargs):
+        workflow, row = self.run_scn_workflow(**kwargs)
+        self.assertTrue(row.oracle_rollback_unavailable)
+        self.backup_conn.commit.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "回滚不可用"):
+            self.engine.get_rollback(workflow)
+
+    def test_19c_and_later_mine_committed_dml_by_scn(self):
+        for version, container in (
+            ("19.29.0.0.0", 0),
+            ("21.0.0.0.0", 1),
+            ("23.0.0.0.0", 1),
+        ):
+            with self.subTest(version=version):
+                self.cursor.fetchall.return_value = [
+                    ("archive.log", 0),
+                    ("online.log", 1),
+                ]
+                self.cursor.__iter__.return_value = [
+                    ("first", "undo", 0, 0, 3, "A", 1, b"X1"),
+                    ("second", "undo '<&", 1, 0, 3, "B", 1, b"X1"),
+                    (None, "乙';", 0, 0, 3, "B", 1, b"X1"),
+                ]
+                _, row = self.run_scn_workflow(
+                    version, start=(420, "YES", container), affected_rows=2
+                )
+                self.assertFalse(getattr(row, "oracle_rollback_unavailable", False))
+                logs, first, second, start, read, end = (
+                    self.cursor.execute.call_args_list[-6:]
+                )
+                self.assertIn("sys.v_$archived_log", logs.args[0])
+                self.assertIn("sys.v_$logfile", logs.args[0])
+                self.assertIn("next_change# > :end_scn", logs.args[0])
+                self.assertIn(".NEW", first.args[0])
+                self.assertIn(".ADDFILE", second.args[0])
+                self.assertEqual(start.args[1], {"start_scn": 420, "end_scn": 435})
+                self.assertIn("committed_data_only", start.args[0])
+                self.assertIn("operation_code = 34", read.args[0])
+                self.assertIn("68, 70, 71, 255", read.args[0])
+                self.assertIn("xid", read.args[0])
+                self.assertIn("thread#", read.args[0])
+                self.assertIn("src_con_id", read.args[0])
+                self.assertIn("end_logmnr", end.args[0])
+                self.assertEqual(
+                    self.backup_cursor.executemany.call_args.args[1],
+                    [("second", "undo '<&乙';", 7), ("first", "undo", 7)],
+                )
+                self.backup_conn.commit.assert_called_once()
+
+    def test_19c_unavailable_backup_does_not_change_execution_status(self):
+        for start in [(420, "NO", 0), (420, "YES", 3), RuntimeError("no privilege")]:
+            with self.subTest(start=start):
+                self.assert_rollback_blocked(start=start)
+                self.engine.get_backup_connection.assert_not_called()
+
+    def test_19c_incomplete_rollback_blocks_download(self):
+        valid = ("redo", "undo", 0, 0, 3, "B", 1, b"X1")
+        for records in [
+            [],
+            [valid, (None, None, 0, 0, 34, None, None, None)],
+            [valid, ("redo", None, 0, 0, 3, "C", 1, b"X1")],
+            [
+                valid,
+                (
+                    "redo",
+                    "/* No SQL_UNDO for temporary tables */",
+                    0,
+                    0,
+                    3,
+                    "C",
+                    1,
+                    b"X1",
+                ),
+            ],
+            [("fragment", None, 1, 0, 3, "A", 1, b"X1"), valid],
+            [valid, ("fragment", None, 1, 0, 3, "C", 1, b"X1")],
+            [valid, ("unsupported", "undo", 0, 2, 3, "C", 1, b"X1")],
+            [valid, (None, None, 0, 2, 255, "C", 1, b"X2")],
+            [valid, (None, None, 0, 0, 68, "C", 1, b"X2")],
+            [valid, (None, None, 0, 0, 11, "C", 1, b"X2")],
+        ]:
+            with self.subTest(records=records):
+                self.cursor.fetchall.return_value = [("online.log", 1)]
+                self.cursor.__iter__.return_value = records
+                self.assert_rollback_blocked()
+                self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
+                self.backup_cursor.executemany.assert_not_called()
+
+    def test_19c_missing_last_log_blocks_download_before_registration(self):
+        for files in ([], [("archive.log", 0)]):
+            with self.subTest(files=files):
+                self.cursor.fetchall.return_value = files
+                self.assert_rollback_blocked()
+                self.assertIn("select filename", self.cursor.execute.call_args.args[0])
+
+    def test_19c_missing_transaction_blocks_partial_rollback(self):
+        # 两条语句分别提交，即使第一笔有两条回滚，也不能替代缺失的第二笔。
+        self.cursor.connection.version = "19.29.0.0.0"
+        self.cursor.fetchall.return_value = [("online.log", 1)]
+        self.cursor.__iter__.return_value = [
+            ("redo1", "undo1", 0, 0, 3, "A", 1, b"X1"),
+            ("redo2", "undo2", 0, 0, 3, "B", 1, b"X1"),
+        ]
+        ok = self.engine.backup(
+            SimpleNamespace(id=7, syntax_type=2),
+            self.cursor,
+            None,
+            None,
+            execute_rows=[
+                ReviewResult(sql="update notes set flag=1", affected_rows=2),
+                ReviewResult(sql="delete from docs", affected_rows=1),
+            ],
+            scns={"start_scn": 420, "end_scn": 435},
+        )
+        self.assertFalse(ok)
+        self.backup_cursor.executemany.assert_not_called()
+
+    def test_19c_leading_comments_keep_dml_checks(self):
+        self.cursor.fetchall.return_value = [("online.log", 1)]
+        for prefix in ("/*+ work */ ", "--+ task\n"):
+            with self.subTest(prefix=prefix):
+                sql = prefix + "update notes set flag=1"
+                self.assert_rollback_blocked(sql=sql)
+                self.cursor.execute.assert_any_call(sql)
+                self.assertIn("csf", self.cursor.execute.call_args_list[-2].args[0])
+
+    def test_19c_zero_affected_rows_allow_empty_rollback(self):
+        self.cursor.fetchall.return_value = [("online.log", 1)]
+        _, row = self.run_scn_workflow(affected_rows=0)
+        self.assertFalse(getattr(row, "oracle_rollback_unavailable", False))
+        self.backup_cursor.executemany.assert_not_called()
+
+    def test_19c_releases_registered_files_on_error(self):
+        self.cursor.fetchall.return_value = [("first.log", 0), ("second.log", 1)]
+        # 分别在追加第二个日志、启动挖掘和读取结果时模拟失败。
+        for step in (".ADDFILE", "start_logmnr", "logmnr_contents"):
+            with self.subTest(step=step):
+
+                def fail(sql, *args, **kwargs):
+                    if step in sql:
+                        raise RuntimeError(step)
+
+                self.cursor.execute.side_effect = fail
+                self.assert_rollback_blocked()
+                self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
+                self.backup_cursor.executemany.assert_not_called()
+
+    def test_19c_backup_write_failure_blocks_download(self):
+        self.cursor.fetchall.return_value = [("online.log", 1)]
+        self.cursor.__iter__.return_value = [("redo", "undo", 0, 0, 3, "A", 1, b"X1")]
+        self.backup_cursor.executemany.side_effect = RuntimeError("write failed")
+        self.assert_rollback_blocked()
+        self.backup_cursor.executemany.assert_called_once()
+
+    def test_19c_no_backup_skips_scn(self):
+        self.run_scn_workflow(is_backup=False)
+        self.assertIn("sysdate", self.cursor.execute.call_args_list[1].args[0])
+        self.engine.get_backup_connection.assert_not_called()
+
     def test_11g_gap_blocks_download_without_changing_execution_status(self):
+        self.check_mixed_workflow_gap()
+
+    def test_19c_mixed_workflow_keeps_xml_and_blocks_incomplete_download(self):
+        self.cursor.connection.version = "19.29.0.0.0"
+        self.cursor.fetchone.side_effect = [(420, "YES", 0), (435,)]
+        self.check_mixed_workflow_gap(log_files=[("online.log", 1)])
+        query = self.cursor.execute.call_args_list[-2].args[0]
+        self.assertIn("xmlagg", query)
+        self.assertIn("src_con_id", query)
+        self.backup_cursor.executemany.assert_not_called()
+
+    def check_mixed_workflow_gap(self, log_files=None):
         # 表定义已在 LogMiner 启动前写入，遇到缺口时仍需禁止下载。
         ddl = "alter table notes add flag number"
         dml = "update notes set flag=1"
@@ -164,6 +373,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         self.cursor.fetchall.side_effect = [
             [('CREATE TABLE "APP"."NOTES" ("ID" NUMBER)',)],
             [],
+            *([log_files] if log_files else []),
             [(dml, "undo", 0), (None, None, 1)],
         ]
         with patch.object(
