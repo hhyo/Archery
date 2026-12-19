@@ -7392,3 +7392,12 @@ msgstr "You already have full access to database %(db)s on instance %(instance)s
 #, python-format
 msgid "你已拥有%(instance)s实例%(db)s.%(table)s表的查询权限，不能重复申请"
 msgstr "You already have query access to table %(db)s.%(table)s on instance %(instance)s; a duplicate request is not allowed."
+
+#: sql/templates/server_time_hint.html
+msgid "浏览器当地时间"
+msgstr "Your local time"
+
+#: sql/templates/server_time_hint.html
+#, python-format
+msgid "服务器时间（%(server_time_zone)s）"
+msgstr "Server time (%(server_time_zone)s)"

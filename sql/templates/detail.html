@@ -310,6 +310,7 @@
                                        placeholder="{% translate "请选择执行时间" %}"/>
                                 <span class="input-group-addon"><span class="glyphicon glyphicon-time"></span></span>
                             </div>
+                            {% include "server_time_hint.html" with hint_id="run_date_hint" %}
                         </div>
                     </div>
                     <div class="modal-footer">
@@ -373,6 +374,7 @@
                                    class="form-control "/>
                             <span class="input-group-addon"><span class="fa fa-calendar"></span></span>
                         </div>
+                        {% include "server_time_hint.html" with hint_id="run_date_range_hint" %}
                     </div>
                     <div class="modal-footer">
                         <button type="button" class="btn btn-info" data-dismiss="modal">{% translate "取消" %}</button>
@@ -401,6 +403,7 @@
     <link href="{% static 'datetimepicker/css/bootstrap-datetimepicker.css' %}" rel="stylesheet" type="text/css"/>
     <link href="{% static 'daterangepicker/css/daterangepicker.css' %}" rel="stylesheet" type="text/css"/>
     <script src="{% static 'daterangepicker/js/moment.min.js' %}"></script>
+    <script src="{% static 'dist/js/server-time.js' %}"></script>
     <script src="{% static 'datetimepicker/js/bootstrap-datetimepicker.js' %}"></script>
     <script src="{% static 'datetimepicker/js/bootstrap-datetimepicker.zh-CN.js' %}"></script>
     <script src="{% static 'daterangepicker/js/daterangepicker.js' %}"></script>
@@ -408,7 +411,7 @@
     <script src="{% static 'bootstrap-table/js/tableExport.min.js' %}"></script>
     <!--初始化时间控件 -->
     <script>
-        var date = new Date();
+        var scheduleServerTime = new ServerTime('#run_date_hint');
         $("#datetimepicker").datetimepicker({
             format: "yyyy-mm-dd hh:ii",
             autoclose: true,
@@ -417,11 +420,22 @@
             language: '{% if LANGUAGE_CODE == "en" %}en{% else %}zh-CN{% endif %}' ,//中文，需要引用zh-CN.js包
             startView: 1,//天视图
             minView: 0,//分钟
-            startDate: date,
+            startDate: scheduleServerTime.now(),
+            initialDate: scheduleServerTime.now(),
             inline: true,
             sideBySide: true,
             minuteStep: 5,
+        }).on('changeDate', function () {
+            scheduleServerTime.showLocal($("#run_date").val());
         });
+        // The picker's own "today" button uses the browser's clock.
+        $("#datetimepicker").data('datetimepicker').picker.find('tfoot th.today').on('click', function (ev) {
+            ev.stopPropagation();
+            var now = scheduleServerTime.now();
+            $("#datetimepicker").datetimepicker('update', now).datetimepicker('hide');
+            scheduleServerTime.showLocal(now);
+        });
+        var windowServerTime = new ServerTime('#run_date_range_hint');
         $("#run_date_range").daterangepicker({
             timePicker: true,
             timePicker24Hour: true,
@@ -429,9 +443,9 @@
             autoUpdateInput: false,
             opens: "left",
             drops: "down",
-            minDate: moment().startOf('minutes'),
-            startDate: moment().startOf('hour'),
-            endDate: moment().startOf('hour'),
+            minDate: moment(windowServerTime.now()),
+            startDate: moment(windowServerTime.now()).startOf('hour'),
+            endDate: moment(windowServerTime.now()).startOf('hour'),
             locale: {
                 "applyLabel": "{% translate "确定"|escapejs %}",
                 "cancelLabel": "{% translate "清空"|escapejs %}",
@@ -443,10 +457,12 @@
             $(this).css("color", "#333");
             $("#run_date_start").val(picker.startDate.format('YYYY-MM-DD HH:mm'));
             $("#run_date_end").val(picker.endDate.format('YYYY-MM-DD HH:mm'));
+            windowServerTime.showLocal($("#run_date_start").val(), $("#run_date_end").val());
             $(this).val(picker.startDate.format('YYYY-MM-DD HH:mm') + ' / ' + picker.endDate.format('YYYY-MM-DD HH:mm'));
         }).on('cancel.daterangepicker', function (ev, picker) {
             $(this).css("color", "#999");
             $(this).val('{% translate "请选择可执行时间范围"|escapejs %}');
+            windowServerTime.showLocal();
         });
     </script>
 

@@ -4,6 +4,8 @@ HTTP integration cases in this module cover URL dispatch and session identity, w
 cannot be proven by service-level unit tests.
 """
 
+from datetime import datetime
+
 import pytest
 from django.utils import timezone
 from sql.engines.models import ResultSet
@@ -15,6 +17,9 @@ from sql_api.serializers import (
     WorkflowLogListResponseSerializer,
     WorkflowRemarkSerializer,
     WorkflowExecutionSerializer,
+    WorkflowExecutionWindowSerializer,
+    WorkflowScheduleSerializer,
+    WorkflowSerializer,
     WorkflowStatusResponseSerializer,
     WorkflowTerminationSerializer,
 )
@@ -504,8 +509,48 @@ def test_execution_window_updates_workflow(
 
     workflow.refresh_from_db()
     assert response.status_code == 200
-    assert workflow.run_date_start is not None
-    assert workflow.run_date_end is not None
+    assert workflow.run_date_start == datetime(2030, 1, 1, 10)
+    assert workflow.run_date_end == datetime(2030, 1, 1, 11)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2030-01-01 10:00",
+        "2030-01-01T10:00:00",
+        "2030-01-01T10:00:00+08:00",
+        "2030-01-01T02:00:00Z",
+        "2029-12-31T19:00:00-07:00",
+    ],
+)
+def test_workflow_times_are_read_as_server_time(value):
+    expected = datetime(2030, 1, 1, 10)
+
+    schedule = WorkflowScheduleSerializer(data={"run_date": value})
+    window = WorkflowExecutionWindowSerializer(
+        data={"run_date_start": value, "run_date_end": value}
+    )
+    # The fields used when a new SQL or export request is submitted.
+    request_fields = WorkflowSerializer().fields
+
+    assert schedule.is_valid(), schedule.errors
+    assert window.is_valid(), window.errors
+    assert schedule.validated_data["run_date"] == expected
+    assert window.validated_data == {
+        "run_date_start": expected,
+        "run_date_end": expected,
+    }
+    assert request_fields["run_date_start"].run_validation(value) == expected
+    assert request_fields["run_date_end"].run_validation(value) == expected
+
+
+def test_workflow_time_out_of_range_is_a_validation_error():
+    serializer = WorkflowScheduleSerializer(
+        data={"run_date": "9999-12-31T23:59:00-12:00"}
+    )
+
+    assert not serializer.is_valid()
+    assert "run_date" in serializer.errors
 
 
 @pytest.mark.django_db
