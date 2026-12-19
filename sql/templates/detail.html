@@ -425,7 +425,8 @@
             inline: true,
             sideBySide: true,
             minuteStep: 5,
-        }).on('changeDate', function () {
+        }).on('changeDate hide input', function () {
+            // The time can also be typed; the picker normalizes it when it closes.
             scheduleServerTime.showLocal($("#run_date").val());
         });
         // The picker's own "today" button uses the browser's clock.
