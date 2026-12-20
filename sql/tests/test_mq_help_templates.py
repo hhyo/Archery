@@ -138,6 +138,23 @@ def test_readme_rabbitmq_row_has_no_query_support():
     assert rows["RabbitMQ"][2] == "√"
 
 
+def test_mtls_instance_fields_are_translated():
+    """The admin instance form shows these labels; English must not fall back
+    to the Chinese msgid."""
+    from django.utils import translation
+
+    from sql.models import Instance
+
+    expected = {
+        "client_cert": "Client certificate",
+        "client_key": "Client key",
+        "ca_cert": "CA certificate",
+    }
+    with translation.override("en"):
+        for field, label in expected.items():
+            assert str(Instance._meta.get_field(field).verbose_name) == label
+
+
 def test_mq_controller_script_is_loaded_and_wired():
     """MQ parsing and job control live in mq_query.js (tested under Node by
     test_mq_query_js.py); the page only injects DOM and request functions."""
