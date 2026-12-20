@@ -423,6 +423,26 @@
                                            placeholder="{% translate "管理员/DBA查询结果集限制" context "configuration" %}" />
                                 </div>
                             </div>
+                            <div class="form-group">
+                                <label for="mq_query_timeout_default"
+                                       class="col-sm-4 control-label">MQ_QUERY_TIMEOUT_DEFAULT</label>
+                                <div class="col-sm-5">
+                                    <input type="number" class="form-control" id="mq_query_timeout_default"
+                                           key="mq_query_timeout_default"
+                                           value="{{ config.mq_query_timeout_default }}"
+                                           placeholder="{% translate "MQTT sub 异步查询等待时长，单位秒，默认60" context "configuration" %}" />
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="mq_query_timeout_max"
+                                       class="col-sm-4 control-label">MQ_QUERY_TIMEOUT_MAX</label>
+                                <div class="col-sm-5">
+                                    <input type="number" class="form-control" id="mq_query_timeout_max"
+                                           key="mq_query_timeout_max"
+                                           value="{{ config.mq_query_timeout_max }}"
+                                           placeholder="{% translate "MQTT sub 异步查询等待时长上限，单位秒，默认且最大3600" context "configuration" %}" />
+                                </div>
+                            </div>
 
                             <!-- 数据导出配置 -->
                             <h5 style="color: darkgrey"><b>{% translate "数据导出配置" context "configuration" %}</b></h5>
