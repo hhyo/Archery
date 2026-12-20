@@ -1290,3 +1290,65 @@ def test_revoked_query_submit_does_not_start_queued_job(
 
     assert cache.get(svc.job_cache_key(job_id))["status"] == "failed"
     assert QueryLog.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_evicted_first_row_reports_failed_instead_of_empty_done(
+    mqtt_instance, query_user, monkeypatch
+):
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _subscribe_returning(ROWS)
+    )
+    svc.run_mq_query_job(job_id)
+    cache.delete(svc.job_row_key(job_id, 0))
+
+    polled = svc.get_mq_query_job(query_user, job_id, since=0)
+
+    assert polled["status"] == "failed"
+    assert polled["error"] == svc.LOST_ROWS_MSG
+    assert polled["rows"] == []
+    assert polled["row_count"] == 2
+    assert QueryLog.objects.get().effect_row == 2
+
+
+@pytest.mark.django_db
+def test_evicted_middle_row_returns_contiguous_prefix_and_stops_active_job(
+    mqtt_instance, query_user, monkeypatch
+):
+    three_rows = [
+        ["demo", "a", 0, False],
+        ["demo", "b", 0, False],
+        ["demo", "c", 0, False],
+    ]
+    job_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    monkeypatch.setattr(
+        "sql.engines.mqtt.MqttEngine.run_subscribe", _subscribe_returning(three_rows)
+    )
+    svc.run_mq_query_job(job_id)
+
+    # Evicting an already-delivered row beyond the client's `since` cursor
+    # must not fail a poll whose unread rows are intact.
+    cache.delete(svc.job_row_key(job_id, 0))
+    ok_poll = svc.get_mq_query_job(query_user, job_id, since=1)
+    assert ok_poll["status"] == "done"
+    assert ok_poll["rows"] == three_rows[1:]
+
+    # Restore row 0 and evict row 1: a poll from 0 keeps row 0 and fails.
+    cache.set(svc.job_row_key(job_id, 0), three_rows[0], 300)
+    cache.delete(svc.job_row_key(job_id, 1))
+    gap_poll = svc.get_mq_query_job(query_user, job_id, since=0)
+    assert gap_poll["status"] == "failed"
+    assert gap_poll["error"] == svc.LOST_ROWS_MSG
+    assert gap_poll["rows"] == [three_rows[0]]
+
+    # When an active job loses an unread row, the poll also signals cancel so
+    # the worker stops subscribing promptly.
+    active_id = _queued_job(query_user, mqtt_instance, monkeypatch)
+    _simulate_dead_worker(active_id, three_rows)
+    cache.set(svc.job_lock_key(active_id), "live-worker", svc.JOB_LOCK_SEC)
+    cache.delete(svc.job_row_key(active_id, 1))
+    active_poll = svc.get_mq_query_job(query_user, active_id, since=1)
+    assert active_poll["status"] == "failed"
+    assert active_poll["error"] == svc.LOST_ROWS_MSG
+    assert cache.get(svc.cancel_cache_key(active_id)) is True

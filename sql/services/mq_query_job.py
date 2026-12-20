@@ -47,6 +47,7 @@ AUDIT_NOT_UPDATED_MSG = "审计记录的返回行数未能更新，请联系管�
 MQTT_COLUMN_LIST = ["topic", "payload", "qos", "retain"]
 RABBITMQ_ASYNC_UNSUPPORTED_MSG = "仅 MQTT 支持异步查询任务"
 ABANDONED_JOB_MSG = "查询任务已中断"
+LOST_ROWS_MSG = "部分结果已从缓存中丢失"
 
 ACTIVE_JOB_STATUSES = ("running", "partial")
 TERMINAL_JOB_STATUSES = ("done", "failed", "cancelled")
@@ -203,17 +204,17 @@ def _should_stop(job_id: str, ttl: int) -> bool:
     return True
 
 
-def _read_rows(job_id: str, start: int, end: int) -> list:
+def _read_rows(job_id: str, start: int, end: int) -> tuple[list, bool]:
     if end <= start:
-        return []
+        return [], False
     keys = [job_row_key(job_id, index) for index in range(start, end)]
     found = cache.get_many(keys)
     rows = []
     for key in keys:
         if key not in found:
-            break
+            return rows, True
         rows.append(found[key])
-    return rows
+    return rows, False
 
 
 def _append_row(job_id: str, row, ttl: int) -> None:
@@ -413,7 +414,17 @@ def get_mq_query_job(user, job_id: str, since: int = 0) -> dict:
     row_count = int(job.get("row_count") or 0)
     start = min(max(int(since or 0), 0), row_count)
     job["row_offset"] = start
-    job["rows"] = _read_rows(job_id, start, row_count)
+    rows, missing = _read_rows(job_id, start, row_count)
+    job["rows"] = rows
+    if missing:
+        if job.get("status") in ACTIVE_JOB_STATUSES:
+            cache.set(cancel_cache_key(job_id), True, ttl)
+        job["status"] = "failed"
+        existing_error = job.get("error") or ""
+        if not existing_error:
+            job["error"] = LOST_ROWS_MSG
+        elif LOST_ROWS_MSG not in existing_error:
+            job["error"] = f"{existing_error} | {LOST_ROWS_MSG}"
     return job
 
 
