@@ -244,7 +244,7 @@ def test_delete_missing_required_and_legacy_binding_keys():
         )
 
 
-# --- Codex #2: valueless MQTT connection flags must not eat the subcommand ---
+# --- valueless MQTT connection flags must not eat the subcommand ---
 
 
 def test_mqtt_valueless_flag_before_subcommand_not_consumed():
@@ -272,7 +272,7 @@ def test_mqtt_valueless_flag_after_subcommand_ignored():
     assert cmd.args["topic"] == "archery/test"
 
 
-# --- Codex #14: a trailing SQL terminator (;) must be stripped before parsing ---
+# --- a trailing SQL terminator (;) must be stripped before parsing ---
 
 
 def test_mqtt_strips_trailing_statement_terminator():
@@ -300,7 +300,7 @@ def test_quoted_payload_ending_with_semicolon_preserved():
     assert p.args["payload"] == "hello;"
 
 
-# --- Codex review: redact password connection flags from logged MQ lines ---
+# --- redact password connection flags from logged MQ lines ---
 
 
 def test_redact_mqtt_password_but_not_port():
@@ -337,7 +337,7 @@ def test_redact_unknown_engine_masks_both_short_forms():
 
 def test_redact_strips_trailing_terminator_before_requote():
     # Without stripping, shlex.quote would persist demo; / count=1; into
-    # QueryLog and break re_query (Codex).
+    # QueryLog and break re_query.
     mqtt_out = redact_mq_credentials("sub -t demo;", "mqtt")
     assert mqtt_out == "sub -t demo"
     rabbit_out = redact_mq_credentials("get queue=q count=1;", "rabbitmq")
@@ -348,7 +348,7 @@ def test_redact_strips_trailing_terminator_before_requote():
     assert "demo" in with_secret
 
 
-# --- Codex review: bound message payloads before caching job snapshots ---
+# --- bound message payloads before caching job snapshots ---
 
 
 def test_truncate_payload_caps_large_messages():

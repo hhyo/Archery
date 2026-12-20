@@ -99,7 +99,7 @@ def test_create_mq_job_requires_db_priv(monkeypatch, normal_user, mqtt_instance)
 @pytest.mark.django_db
 def test_create_rejects_non_mq_instance(db_instance, query_user, can_read_tag):
     db_instance.instance_tag.add(can_read_tag)
-    with pytest.raises(ValueError, match="仅 MQTT/RabbitMQ"):
+    with pytest.raises(ValueError, match="仅 MQTT 支持异步查询任务"):
         svc.create_mq_query_job(query_user, db_instance.id, "db", "sub -t t")
 
 
@@ -458,7 +458,7 @@ def test_cancel_check_does_not_reload_job_rows(mqtt_instance, query_user, monkey
     assert real_cache.get(key)["status"] == "cancelled"
 
 
-# --- Codex #3: mq_query_timeout_max is clamped to the 3600s hard cap ---
+# --- mq_query_timeout_max is clamped to the 3600s hard cap ---
 
 
 @pytest.mark.django_db
@@ -474,7 +474,7 @@ def test_timeout_max_clamped_to_hard_cap(
     assert cache.get(svc.job_cache_key(job_id))["timeout_sec"] == 3600
 
 
-# --- Codex #5: worker clamps fetched count to the privilege limit ---
+# --- worker clamps fetched count to the privilege limit ---
 
 
 @pytest.mark.django_db
@@ -518,7 +518,7 @@ def test_create_passes_requested_count_to_priv_check(
     assert captured["limit_num_arg"] == 7
 
 
-# --- Codex #8: engine error must not wipe incremental cached rows ---
+# --- engine error must not wipe incremental cached rows ---
 
 
 @pytest.mark.django_db
@@ -555,7 +555,7 @@ def test_failed_engine_preserves_cached_partial_rows(
     assert QueryLog.objects.latest("id").effect_row == 1
 
 
-# --- Codex #12: privilege check uses the engine's effective db/vhost ---
+# --- privilege check uses the engine's effective db/vhost ---
 
 
 @pytest.mark.django_db
@@ -574,7 +574,7 @@ def test_db_name_normalized_before_priv_check(mqtt_instance, query_user, monkeyp
     assert captured["db_name"] == "default"
 
 
-# --- Codex #4: completed async MQ reads are written to QueryLog ---
+# --- completed async MQ reads are written to QueryLog ---
 
 
 @pytest.mark.django_db
@@ -744,7 +744,7 @@ def test_failed_query_reports_audit_state_once(mqtt_instance, query_user, monkey
     assert QueryLog.objects.latest("id").effect_row == 0
 
 
-# --- Codex review: cancellation requested before the worker starts is honored ---
+# --- cancellation requested before the worker starts is honored ---
 
 
 @pytest.mark.django_db
@@ -776,7 +776,7 @@ def test_pre_start_cancellation_skips_engine(mqtt_instance, query_user, monkeypa
     assert cache.get(svc.job_cache_key(job_id))["status"] == "cancelled"
 
 
-# --- Codex review: passwords written into a command must not reach QueryLog ---
+# --- passwords written into a command must not reach QueryLog ---
 
 
 @pytest.mark.django_db
@@ -835,7 +835,7 @@ def test_create_rejects_rabbitmq_instance(rabbitmq_instance, query_user, monkeyp
             svc.create_mq_query_job(query_user, rabbitmq_instance.id, "/", line)
 
 
-# --- Codex review: pending job cache TTL must cover django-q queue delay ---
+# --- pending job cache TTL must cover django-q queue delay ---
 
 
 @pytest.mark.django_db
@@ -849,7 +849,7 @@ def test_ttl_covers_queue_delay(setup_sys_config, settings):
     assert ttl >= 13 * (3600 + 60) + 3600 + 600
 
 
-# --- Codex #R: privilege is re-checked when the worker starts the job ---
+# --- privilege is re-checked when the worker starts the job ---
 
 
 @pytest.mark.django_db
@@ -882,7 +882,7 @@ def test_run_rechecks_privilege_and_fails_if_revoked(
     assert cache.get(svc.job_cache_key(job_id))["status"] == "failed"
 
 
-# --- Codex #S/#9: a duplicate (re-queued) delivery must not execute twice ---
+# --- a duplicate (re-queued) delivery must not execute twice ---
 
 
 @pytest.mark.django_db

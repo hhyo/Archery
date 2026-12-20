@@ -268,7 +268,7 @@ Q_CLUSTER = {
     # cluster-wide and would delay the retry of every other task (SQL workflows,
     # notifications, …) by ~70 minutes after a worker failure. Long MQ jobs are
     # instead protected against django-q re-queue / duplicate execution by an
-    # atomic idempotency lock in run_mq_query_job (Codex #9 / #S).
+    # atomic idempotency lock in run_mq_query_job.
     "compress": True,
     "cpu_affinity": 1,
     "save_limit": 0,

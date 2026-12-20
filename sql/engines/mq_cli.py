@@ -183,7 +183,7 @@ def redact_mq_credentials(line: str, engine: str | None = None) -> str:
 
     The parser ignores connection credentials (the instance's saved
     credentials are used for execution), so this only keeps broker passwords
-    out of QueryLog / audit views (Codex review). ``-p``/``-P`` have opposite
+    out of QueryLog / audit views. ``-p``/``-P`` have opposite
     meanings per engine (mqtt: -P=password/-p=port; rabbitmq: -p=password/
     -P=port), so the engine selects which short flag is the password.
 
@@ -225,7 +225,7 @@ def redact_mq_credentials(line: str, engine: str | None = None) -> str:
 
 # Bound for a single decoded message payload kept in the job cache, so one
 # large broker message cannot exceed the cache backend's item limit or exhaust
-# Redis (Codex review).
+# Redis.
 MAX_MESSAGE_BYTES = 1024 * 1024
 
 

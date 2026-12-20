@@ -382,9 +382,8 @@ class TestMqttEngine(TestCase):
         result = engine.query(sql="help")
 
         self.assertEqual(result.error, None)
-        self.assertIn(["sub -t <topic> [-q N] [-C N]"], result.rows)
-        self.assertIn(["pub -t <topic> -m <payload> [-q N]"], result.rows)
-        self.assertIn(["help"], result.rows)
+        # pub only runs through a workflow, so the query page does not list it.
+        self.assertEqual(result.rows, [["sub -t <topic> [-q N] [-C N]"], ["help"]])
 
     @patch("sql.engines.mqtt._SniMqttClient")
     def test_execute_workflow_publishes(self, mock_client_cls):
@@ -461,7 +460,7 @@ class TestMqttEngine(TestCase):
         self.assertEqual(result.rows, [])
         self.assertEqual(seen, [])
 
-    # --- Codex #10: errlevel=2 rows must increment error_count ---
+    # --- errlevel=2 rows must increment error_count ---
 
     def test_execute_check_counts_errors(self):
         engine = MqttEngine(instance=self.ins)
@@ -474,7 +473,7 @@ class TestMqttEngine(TestCase):
         clean = engine.execute_check(sql='pub -t archery/test -m "hi"')
         self.assertEqual(clean.error_count, 0)
 
-    # --- Codex #13: connection failure must record the first command ---
+    # --- connection failure must record the first command ---
 
     @patch("sql.engines.mqtt._SniMqttClient")
     def test_execute_workflow_connection_failure_records_first_command(
@@ -503,7 +502,7 @@ class TestMqttEngine(TestCase):
         self.assertEqual(result.rows[1].sql, 'pub -t b -m "2"')
         self.assertEqual(result.rows[2].sql, 'pub -t c -m "3"')
 
-    # --- Codex #15: SUBACK denial must fail fast, not wait out the timeout ---
+    # --- SUBACK denial must fail fast, not wait out the timeout ---
 
     @patch("sql.engines.mqtt.time.monotonic", side_effect=[0, 0.01, 0.02, 60])
     @patch("sql.engines.mqtt._SniMqttClient")
@@ -546,7 +545,7 @@ class TestMqttEngine(TestCase):
 
         self.assertIn("订阅请求失败", result.error)
 
-    # --- Codex review: a stalled QoS publish must not hang the worker ---
+    # --- a stalled QoS publish must not hang the worker ---
 
     @patch("sql.engines.mqtt._SniMqttClient")
     def test_execute_workflow_publish_timeout_records_failure(self, mock_client_cls):
@@ -631,7 +630,7 @@ class TestMqttEngine(TestCase):
         self.assertFalse(next_job.error)
         self.assertEqual(next_job.rows[0].stagestatus, "Execute Successfully")
 
-    # --- Codex review: a mid-subscribe disconnect must fail, not look successful ---
+    # --- a mid-subscribe disconnect must fail, not look successful ---
 
     @patch("sql.engines.mqtt.time.monotonic", side_effect=[0, 0.01, 0.02, 60])
     @patch("sql.engines.mqtt._SniMqttClient")
@@ -653,7 +652,7 @@ class TestMqttEngine(TestCase):
 
         self.assertIn("断开", result.error)
 
-    # --- Codex review: TLS SNI must use the broker host through a tunnel ---
+    # --- TLS SNI must use the broker host through a tunnel ---
 
     def test_sni_client_uses_broker_host_for_tls_handshake(self):
         from sql.engines.mqtt import _SniMqttClient

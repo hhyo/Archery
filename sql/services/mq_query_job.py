@@ -350,10 +350,8 @@ def _close_if_abandoned(job_id: str, job: dict, ttl: int) -> dict:
 
 def create_mq_query_job(user, instance_id, db_name, sql_line) -> dict:
     instance = _get_readable_instance(user, instance_id)
-    if instance.db_type == "rabbitmq":
-        raise ValueError(RABBITMQ_ASYNC_UNSUPPORTED_MSG)
     if instance.db_type != "mqtt":
-        raise ValueError("仅 MQTT/RabbitMQ 支持异步查询任务")
+        raise ValueError(RABBITMQ_ASYNC_UNSUPPORTED_MSG)
 
     line = (sql_line or "").strip()
     if not line:

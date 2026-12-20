@@ -26,7 +26,7 @@ MQ_ASYNC_EXECUTE_HINT = "MQTT 的 sub 请使用异步接口 /api/v1/sqlquery/mq-
 def _reject_sync_mq_long_wait(instance, sql_content):
     """Block sync execute for the MQTT long-wait subscribe.
 
-    RabbitMQ queries are metadata lookups and run synchronously.
+    RabbitMQ only runs help on the query page, which is synchronous.
     """
     if getattr(instance, "db_type", None) != "mqtt":
         return None
@@ -110,7 +110,7 @@ def execute_sql_query(
         # MQ engines open their own connection per command, and the only
         # sync-allowed MQ query is `help`, which needs no broker connection.
         # Skip the pre-connection so help does not leak a broker connection or
-        # fail when the broker is down (Codex review).
+        # fail when the broker is down.
         if getattr(instance, "db_type", None) in ("mqtt", "rabbitmq"):
             thread_id = None
         else:
@@ -195,7 +195,7 @@ def execute_sql_query(
         # persisting to the audit log, mirroring the async job path. The
         # connection credentials are ignored for execution (the instance's
         # saved credentials are used), so they must not leak into query
-        # history / audit views (security review).
+        # history / audit views.
         if getattr(instance, "db_type", None) in ("mqtt", "rabbitmq"):
             sqllog = "\n".join(
                 redact_mq_credentials(line, instance.db_type)

@@ -252,7 +252,7 @@ class InstanceAdmin(admin.ModelAdmin):
         elif db_field.name in ["client_cert", "ca_cert", "client_key"]:
             # client_key is a multi-line PEM: a single-line PasswordInput lets
             # the browser strip newlines and corrupt the key, breaking mTLS for
-            # admin-created instances. A Textarea preserves the PEM (Codex #6).
+            # admin-created instances. A Textarea preserves the PEM.
             kwargs["widget"] = Textarea()
         return super(InstanceAdmin, self).formfield_for_dbfield(db_field, **kwargs)
 

@@ -158,9 +158,8 @@ def _row_cursor(value) -> int:
         return 0
 
 
-# Client-facing literals only — never return str(exc) (CodeQL stack-trace exposure).
+# Client-facing literals only — never return str(exc), which can expose internals.
 _MQ_VALUE_ERROR_CLIENT_MSG = {
-    "仅 MQTT/RabbitMQ 支持异步查询任务": "仅 MQTT/RabbitMQ 支持异步查询任务",
     "sql_line 不能为空": "sql_line 不能为空",
     "仅 sub 支持异步任务": "仅 sub 支持异步任务",
     SHARED_SUBSCRIPTION_MSG: SHARED_SUBSCRIPTION_MSG,

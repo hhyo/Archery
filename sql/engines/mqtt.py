@@ -15,16 +15,16 @@ from .mq_cli import parse_mqtt_line, split_mq_lines, truncate_payload
 
 logger = logging.getLogger("default")
 
+# Only the commands the query page runs; pub is a workflow-only write command.
 MQTT_HELP_ROWS = [
     ["sub -t <topic> [-q N] [-C N]"],
-    ["pub -t <topic> -m <payload> [-q N]"],
     ["help"],
 ]
 DEFAULT_QUERY_TIMEOUT_SEC = 60
 MAX_QUERY_TIMEOUT_SEC = 3600
 MAX_SUBSCRIBE_COUNT = 100
 # Bound for wait_for_publish so a broker that stalls the QoS 1/2 handshake
-# cannot block a workflow worker forever (Codex review).
+# cannot block a workflow worker forever.
 PUBLISH_TIMEOUT_SEC = 10
 PUBLISH_TIMEOUT_MSG = (
     "发布确认超时（{}s），消息投递状态未知：broker 可能已接收该消息。"
@@ -45,8 +45,8 @@ class _SniMqttClient(mqtt.Client):
     instances reached through an SSH tunnel that host is the local tunnel
     endpoint (e.g. 127.0.0.1), not the broker hostname in the certificate, so
     validation fails. Override only the server name used during the TLS
-    handshake; the TCP connection still goes to the (tunnel) connect host
-    (Codex review). Delegates all wrapping/verification to paho.
+    handshake; the TCP connection still goes to the (tunnel) connect host.
+    Delegates all wrapping/verification to paho.
     """
 
     def __init__(self, *args, tls_server_hostname=None, **kwargs):
@@ -299,7 +299,7 @@ class MqttEngine(EngineBase):
                 # A broker that accepts the connection but denies the topic
                 # (e.g. ACL) reports it through SUBACK, not on_message. Capture
                 # the failure so the wait loop can fail fast instead of idling
-                # until the full timeout (Codex #15).
+                # until the full timeout.
                 codes = (
                     reason_codes if isinstance(reason_codes, list) else [reason_codes]
                 )
@@ -315,7 +315,7 @@ class MqttEngine(EngineBase):
             def _on_disconnect(_client, _userdata, *args):
                 # Broker dropped the connection after connect/subscribe. Capture
                 # it so the wait loop fails the result instead of idling to a
-                # timeout and reporting a bogus success (Codex review). paho v2
+                # timeout and reporting a bogus success. paho v2
                 # passes (disconnect_flags, reason_code, properties); older
                 # versions pass a numeric rc — stringify whatever we get.
                 disconnect_reason["reason"] = (
@@ -471,7 +471,7 @@ class MqttEngine(EngineBase):
             if errlevel == 2:
                 # The submit page gates its warning confirmation on
                 # error_count; without this, invalid MQ workflows report zero
-                # errors and skip the confirmation (Codex #10).
+                # errors and skip the confirmation.
                 check_result.error_count += 1
         return check_result
 
@@ -484,7 +484,7 @@ class MqttEngine(EngineBase):
             retain=False,
         )
         # Bound the wait so a broker that stops completing the QoS 1/2
-        # handshake cannot block the workflow worker indefinitely (Codex review).
+        # handshake cannot block the workflow worker indefinitely.
         try:
             publish_info.wait_for_publish(timeout=PUBLISH_TIMEOUT_SEC)
         except (RuntimeError, ValueError) as exc:
@@ -503,7 +503,7 @@ class MqttEngine(EngineBase):
         line = 1
         # Initialize to the first command so a connection failure (raised
         # before the loop assigns `statement`) still records it instead of
-        # sql=None and dropping it from the pending rows (Codex #13).
+        # sql=None and dropping it from the pending rows.
         statement = statements[0] if statements else None
         try:
             client = self.get_connection(workflow.db_name)

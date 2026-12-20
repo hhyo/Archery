@@ -68,6 +68,76 @@ def test_query_and_submit_contain_required_mq_help_snippets():
     assert not missing, "\n".join(missing)
 
 
+def _help_block(template, block_id):
+    start = template.index(f'id="{block_id}"')
+    return template[start : template.index("</div>", start)]
+
+
+def _checked_radio(template, name):
+    for tag in template.split("<input")[1:]:
+        if f'name="{name}"' in tag and " checked" in tag:
+            return tag.split('value="')[1].split('"')[0]
+    return None
+
+
+def test_query_page_marks_write_commands_as_workflow_only():
+    """The query page keeps write-command syntax for reference, but must say
+    those commands only run through an approved workflow."""
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    for block_id, command in (
+        ("mqttHelpPub", "pub"),
+        ("rabbitmqHelpDeclare", "declare"),
+        ("rabbitmqHelpDelete", "delete"),
+        ("rabbitmqHelpPublish", "publish"),
+        ("rabbitmqHelpPurge", "purge"),
+    ):
+        block = _help_block(query, block_id)
+        assert f"查询页不执行 {command}" in block, block_id
+        assert "可复制示例" not in block, block_id
+        assert "同步执行" not in block, block_id
+
+
+def test_help_pages_open_on_a_command_that_page_runs():
+    query = QUERY_TEMPLATE.read_text(encoding="utf-8")
+    submit = SUBMIT_TEMPLATE.read_text(encoding="utf-8")
+    assert _checked_radio(query, "mqtt_operate") == "sub"
+    assert _checked_radio(query, "rabbitmq_operate") == "help"
+    assert _checked_radio(submit, "mqtt_operate") == "pub"
+    assert _checked_radio(submit, "rabbitmq_operate") == "declare"
+    for template, block_id in (
+        (query, "mqttHelpSub"),
+        (query, "rabbitmqHelpHelp"),
+        (submit, "mqttHelpPub"),
+        (submit, "rabbitmqHelpDeclare"),
+    ):
+        start = template.index(f'id="{block_id}"')
+        opening_tag = template[start : template.index(">", start)]
+        assert 'style="display: block"' in opening_tag, block_id
+
+
+def test_submit_page_does_not_send_rabbitmq_reads_to_query_page():
+    """RabbitMQ get/list are rejected on the query page too; only help runs
+    there. The workflow page must not point users at it for reads."""
+    submit = SUBMIT_TEMPLATE.read_text(encoding="utf-8")
+    assert "<code>get</code>（RabbitMQ）" not in submit
+    assert "仅支持 help / sub / pub" not in submit
+    for block_id in ("mqttHelpHelp", "mqttHelpSub", "rabbitmqHelpHelp"):
+        assert "工单不执行" in _help_block(submit, block_id), block_id
+
+
+def test_readme_rabbitmq_row_has_no_query_support():
+    """Query column: MQTT runs sub; RabbitMQ only runs help, so no query."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    rows = {
+        line.split("|")[1].strip(): [c.strip() for c in line.split("|")[2:-1]]
+        for line in readme.splitlines()
+        if line.startswith("| MQTT") or line.startswith("| RabbitMQ")
+    }
+    assert rows["MQTT"][0] == "√"
+    assert rows["RabbitMQ"][0] == "×"
+    assert rows["RabbitMQ"][2] == "√"
+
+
 def test_mq_controller_script_is_loaded_and_wired():
     """MQ parsing and job control live in mq_query.js (tested under Node by
     test_mq_query_js.py); the page only injects DOM and request functions."""

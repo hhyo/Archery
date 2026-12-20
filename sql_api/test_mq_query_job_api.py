@@ -207,7 +207,7 @@ def test_cancel_mq_job_returns_status(monkeypatch, api_client, super_user):
 @pytest.mark.django_db
 def test_create_mq_job_service_value_error(monkeypatch, api_client, super_user):
     def raise_value(user, instance_id, db_name, sql_line):
-        raise ValueError("仅 MQTT/RabbitMQ 支持异步查询任务")
+        raise ValueError("仅 MQTT 支持异步查询任务")
 
     monkeypatch.setattr("sql_api.api_sqlquery.create_mq_query_job", raise_value)
 
@@ -222,7 +222,7 @@ def test_create_mq_job_service_value_error(monkeypatch, api_client, super_user):
         format="json",
     )
     assert response.status_code == 400
-    assert "MQTT" in response.json()["msg"]
+    assert response.json()["msg"] == "仅 MQTT 支持异步查询任务"
 
 
 @pytest.mark.django_db

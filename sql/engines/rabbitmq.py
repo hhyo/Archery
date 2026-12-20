@@ -14,18 +14,8 @@ from .mq_cli import parse_rabbitmq_line, rabbitmq_review_sql, split_mq_lines
 
 logger = logging.getLogger("default")
 
+# Only the commands the query page runs; writes go through a workflow.
 RABBITMQ_HELP_ROWS = [
-    ["publish routing_key=… payload=… [exchange=…]"],
-    ["declare queue name=… [durable=…] [auto_delete=…]"],
-    ["declare exchange name=… type=… [durable=…] [auto_delete=…]"],
-    ["declare binding source=… destination=… [routing_key=…]"],
-    ["purge queue name=…"],
-    ["delete queue name=…"],
-    ["delete exchange name=…"],
-    [
-        "delete binding source=… destination=… "
-        "[destination_type=queue] [properties_key=…]"
-    ],
     ["help"],
 ]
 DEFAULT_QUERY_TIMEOUT_SEC = 60
@@ -124,7 +114,7 @@ class RabbitmqEngine(EngineBase):
             # Use the original instance host as the TLS server name (SNI /
             # hostname validation). With an SSH tunnel, self.host is the local
             # tunnel endpoint (e.g. 127.0.0.1) while the certificate is issued
-            # to the broker hostname (Codex review).
+            # to the broker hostname.
             return pika.SSLOptions(context, self.instance.host)
         finally:
             for path in temp_paths:
@@ -149,7 +139,7 @@ class RabbitmqEngine(EngineBase):
             # Certificate-only auth (SASL EXTERNAL): a client certificate is
             # configured but no username/password. Without explicit credentials
             # pika would fall back to PLAIN guest, which a cert-only listener
-            # rejects (Codex review).
+            # rejects.
             parameters["credentials"] = ExternalCredentials()
         ssl_options = self._ssl_options()
         if ssl_options:
@@ -333,7 +323,7 @@ class RabbitmqEngine(EngineBase):
             if errlevel == 2:
                 # The submit page gates its warning confirmation on
                 # error_count; without this, invalid MQ workflows report zero
-                # errors and skip the confirmation (Codex #10).
+                # errors and skip the confirmation.
                 check_result.error_count += 1
         return check_result
 
@@ -410,7 +400,7 @@ class RabbitmqEngine(EngineBase):
         line = 1
         # Initialize to the first command so a connection failure (raised
         # before the loop assigns `statement`) still records it instead of
-        # sql=None and dropping it from the pending rows (Codex #13).
+        # sql=None and dropping it from the pending rows.
         statement = statements[0] if statements else None
         try:
             conn = self.get_connection(db_name=workflow.db_name)

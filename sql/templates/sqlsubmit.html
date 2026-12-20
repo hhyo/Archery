@@ -136,9 +136,9 @@
                                 <div class="radio i-checks">
                                     <label> <input type="radio" value="help" name="mqtt_operate"
                                                    onclick="show_mqtt_help(this)"> <i> help </i></label>
-                                    <label> <input type="radio" value="sub" name="mqtt_operate" checked
+                                    <label> <input type="radio" value="sub" name="mqtt_operate"
                                                    onclick="show_mqtt_help(this)"> <i> sub </i></label>
-                                    <label> <input type="radio" value="pub" name="mqtt_operate"
+                                    <label> <input type="radio" value="pub" name="mqtt_operate" checked
                                                    onclick="show_mqtt_help(this)"> <i> pub </i></label>
                                     <label> <input type="radio" value="other" name="mqtt_operate"
                                                    onclick="show_mqtt_help(this)"> <i> 其它 </i></label>
@@ -146,26 +146,28 @@
 
                                 <div class="alert alert-warning" style="margin-bottom:5px">
                                     <i class="ace-icon fa fa-info-circle"></i>
-                                    <i> 本页为「SQL 上线」工单：仅执行写命令（<code>pub</code>）；<code>sub</code>（MQTT）/ <code>get</code>（RabbitMQ）与查询请到「SQL 查询」页执行。</i>
+                                    <i> 本页为「SQL 上线」工单：仅执行写命令（<code>pub</code>）；<code>sub</code> 订阅请到「SQL 查询」页执行。</i>
                                 </div>
 
                                 <div id="mqttHelpHelp" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> MQTTX 子集 · help</i></br>
-                                    <i> 分组说明：help 返回本子集支持的简短语法行，用于快速确认可用子命令。</i></br>
+                                    <i> 工单不执行 help，请到「SQL 查询」页执行。</i></br>
+                                    <i> 分组说明：help 列出查询页可执行的命令（sub、help）。</i></br>
                                     <i> 本子集语法：help（无参数）。</i></br>
                                     <i> 可复制示例：</i>
                                     <pre style="margin:0;white-space:pre-wrap;">help</pre>
                                 </div>
 
-                                <div id="mqttHelpSub" class="alert alert-info" style="display: block">
+                                <div id="mqttHelpSub" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> MQTTX 子集 · sub</i></br>
+                                    <i> 工单不执行 sub，请到「SQL 查询」页执行。</i></br>
                                     <i> 分组说明：sub 订阅指定 topic 并异步接收消息，对齐 MQTTX 的 sub 子命令。</i></br>
                                     <i> 本子集语法：</i></br>
                                     <i> · <code>-t/--topic</code> 订阅主题（必填）</i></br>
                                     <i> · <code>-q/--qos</code> QoS 等级，默认 0</i></br>
                                     <i> · <code>-C/--count</code> 期望接收条数，缺省 10，上限 100</i></br>
                                     <i> · 查询不支持共享订阅：<code>$share/组名/主题</code>（EMQX 的 <code>$queue/主题</code>）会加入该消费组并分走应用的消息。请直接订阅主题本身（如 <code>orders/#</code>），即可得到同样消息的独立副本。</i></br>
-                                    <i> 可复制示例（一行一条）：</i>
+                                    <i> 查询页示例（一行一条）：</i>
                                     <pre style="margin:0;white-space:pre-wrap;">sub -t demo/test</pre>
                                     <pre style="margin:0;white-space:pre-wrap;">sub -t demo/test -C 1</pre>
                                     <pre style="margin:0;white-space:pre-wrap;">sub -t demo/test -C 10</pre>
@@ -180,9 +182,9 @@
                                     <i> 完整 CLI 中常见但本子集未实现：MQTTX sub 的其余选项（如 <code>--format</code>、<code>--file</code> 等）本子集未支持。</i>
                                 </div>
 
-                                <div id="mqttHelpPub" class="alert alert-info" style="display: none">
+                                <div id="mqttHelpPub" class="alert alert-info" style="display: block">
                                     <i class="ace-icon fa fa-hand-o-right"> MQTTX 子集 · pub</i></br>
-                                    <i> 分组说明：pub 向指定 topic 发布一条消息，同步执行，对齐 MQTTX 的 pub 子命令。</i></br>
+                                    <i> 分组说明：pub 向指定 topic 发布一条消息，工单审核通过后执行，对齐 MQTTX 的 pub 子命令。</i></br>
                                     <i> 本子集语法：</i></br>
                                     <i> · <code>-t/--topic</code> 发布主题（必填）</i></br>
                                     <i> · <code>-m/--message</code> 消息内容（必填）</i></br>
@@ -196,12 +198,12 @@
                                     <pre style="margin:0;white-space:pre-wrap;">mqttx pub -t demo/test -m "hello from archery"</pre>
                                     <pre style="margin:0;white-space:pre-wrap;">mqttx -h 127.0.0.1 -p 1883 pub -t demo/test -m "hi"</pre>
                                     <i> 连接参数：与 sub 相同，命令中的连接旗标会被忽略，实际连接使用所选 Instance。</i></br>
-                                    <i> 超时 / 异步：pub 同步执行，不适用等待超时。</i>
+                                    <i> 超时：pub 不使用 <code>mq_query_timeout_*</code> 等待时长。</i>
                                 </div>
 
                                 <div id="mqttHelpOther" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> MQTTX 子集 · 其它</i></br>
-                                    <i> 本子集仅支持 help / sub / pub；未列出的 MQTTX 子命令与选项本子集不可用。</i>
+                                    <i> 工单只执行 pub；sub 与 help 在「SQL 查询」页执行。未列出的 MQTTX 子命令与选项本子集不可用。</i>
                                 </div>
                             </div>
                         </div>
@@ -231,12 +233,13 @@
 
                                 <div class="alert alert-warning" style="margin-bottom:5px">
                                     <i class="ace-icon fa fa-info-circle"></i>
-                                    <i> 本页为「SQL 上线」工单：仅执行写命令（<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code>）；<code>get</code>（RabbitMQ）/ <code>sub</code>（MQTT）查询请到「SQL 查询」页执行。</i>
+                                    <i> 本页为「SQL 上线」工单：仅执行写命令（<code>publish</code>、<code>declare</code>、<code>purge</code>、<code>delete</code>）。RabbitMQ 不提供消息或队列查询：「SQL 查询」页只执行 <code>help</code>，<code>get</code>、<code>list</code> 都不支持。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpHelp" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · help</i></br>
-                                    <i> 分组说明：help 返回本子集支持的简短语法行，用于快速确认可用子命令。</i></br>
+                                    <i> 工单不执行 help，请到「SQL 查询」页执行。</i></br>
+                                    <i> 分组说明：help 列出查询页可执行的命令（RabbitMQ 只有 help）。</i></br>
                                     <i> 本子集语法：help（无参数）。</i></br>
                                     <i> 可复制示例：</i>
                                     <pre style="margin:0;white-space:pre-wrap;">help</pre>
@@ -285,7 +288,7 @@
 
                                 <div id="rabbitmqHelpPublish" class="alert alert-info" style="display: none">
                                     <i class="ace-icon fa fa-hand-o-right"> rabbitmqadmin 子集 · publish</i></br>
-                                    <i> 分组说明：publish 向指定 routing_key 发布一条消息，同步执行，对齐 rabbitmqadmin 的 publish 子命令。</i></br>
+                                    <i> 分组说明：publish 向指定 routing_key 发布一条消息，工单审核通过后执行，对齐 rabbitmqadmin 的 publish 子命令。</i></br>
                                     <i> 本子集语法：</i></br>
                                     <i> · <code>routing_key=…</code> 路由键（必填）</i></br>
                                     <i> · <code>payload=…</code> 消息内容（必填）</i></br>
@@ -296,7 +299,7 @@
                                     <pre style="margin:0;white-space:pre-wrap;">publish routing_key=demo.q payload="hello from archery"</pre>
                                     <pre style="margin:0;white-space:pre-wrap;">publish routing_key=demo.q payload="hello" exchange=</pre>
                                     <pre style="margin:0;white-space:pre-wrap;">publish routing_key=demo.rk payload="hello" exchange=demo.ex</pre>
-                                    <i> 超时 / 异步：publish 同步执行，不适用等待超时。</i>
+                                    <i> 超时：publish 不使用 <code>mq_query_timeout_*</code> 等待时长。</i>
                                 </div>
 
                                 <div id="rabbitmqHelpGet" class="alert alert-info" style="display: none">

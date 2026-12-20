@@ -154,7 +154,7 @@ class TestRabbitmqEngine(TestCase):
         self.assertEqual(result.rows[0].errormessage, "禁止使用查询命令！")
 
     def test_execute_check_counts_errors(self):
-        """Codex #10: errlevel=2 rows must increment error_count."""
+        """errlevel=2 rows must increment error_count."""
         engine = RabbitmqEngine(instance=self.ins)
         # `get` is a blocked query command; `publish` without payload is a parse error.
         result = engine.execute_check(sql="get queue=q\npublish routing_key=q")
@@ -170,15 +170,8 @@ class TestRabbitmqEngine(TestCase):
         result = engine.query(sql="help")
 
         self.assertEqual(result.error, None)
-        self.assertFalse(any("list queues" in row[0] for row in result.rows))
-        self.assertFalse(any("ackmode" in row[0] for row in result.rows))
-        self.assertTrue(
-            any(
-                "source=" in row[0] and "destination=" in row[0] for row in result.rows
-            ),
-            result.rows,
-        )
-        self.assertFalse(any("list queues" in row[0] for row in result.rows))
+        # The query page only runs help; write commands go through a workflow.
+        self.assertEqual(result.rows, [["help"]])
         self.assertIn(["help"], result.rows)
 
     @patch("sql.engines.rabbitmq.pika.BlockingConnection")
@@ -600,7 +593,7 @@ class TestRabbitmqEngine(TestCase):
     def test_execute_workflow_connection_failure_records_first_command(
         self, mock_conn_cls
     ):
-        """Codex #13: a connection failure (before the loop assigns `statement`)
+        """A connection failure (before the loop assigns `statement`)
         must still record the first command instead of sql=None and dropping it."""
         mock_conn_cls.side_effect = ConnectionError("broker down")
         workflow = MagicMock()
@@ -624,7 +617,7 @@ class TestRabbitmqEngine(TestCase):
         self.assertEqual(result.rows[2].sql, "delete queue name=q3")
 
     def test_get_connection_uses_external_credentials_for_cert_only(self):
-        """Codex: a cert-only instance (no user) must use SASL EXTERNAL, not the
+        """A cert-only instance (no user) must use SASL EXTERNAL, not the
         default PLAIN guest credentials."""
         from pika.credentials import ExternalCredentials
 
@@ -644,7 +637,7 @@ class TestRabbitmqEngine(TestCase):
     @patch("sql.engines.rabbitmq.pika.SSLOptions")
     @patch("sql.engines.rabbitmq.ssl.create_default_context")
     def test_ssl_options_uses_instance_host_for_sni(self, mock_ctx, mock_ssl_options):
-        """Codex: TLS SNI / cert hostname must be the original broker host, not
+        """TLS SNI / cert hostname must be the original broker host, not
         the SSH-tunnel-rewritten endpoint."""
         self.ins.is_ssl = True
         self.ins.host = "broker.example.com"
