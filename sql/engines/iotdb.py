@@ -212,11 +212,11 @@ class IoTDBEngine(EngineBase):
     _SYSTEM_DATABASE_RE = re.compile(
         r'(?<![\w"])"?(?:information_schema|__internal)"?\s*\.', re.I
     )
-    _SELECT_RE = re.compile(r"^select\b", re.I)
+    _SELECT_RE = re.compile(r"^(?:select|with)\b", re.I)
     _SHOW_DATABASES_RE = re.compile(r"^show\s+databases$", re.I)
     _SET_OPERATORS = {"UNION", "EXCEPT", "INTERSECT"}
     # SHOW DEVICES 会返回 TAG/ATTRIBUTE 值，必须与 SELECT 一样进入列脱敏。
-    _MASKABLE_SQL_RE = re.compile(r"^(?:select|show\s+devices)\b", re.I)
+    _MASKABLE_SQL_RE = re.compile(r"^(?:select|with|show\s+devices)\b", re.I)
     _LIMIT_ALL_RE = re.compile(r"\blimit\s+(all)\s*$", re.I)
     _LIMIT_ALL_OFFSET_RE = re.compile(r"\blimit\s+(all)\s+offset\s+(\d+)\s*$", re.I)
     _OFFSET_LIMIT_ALL_RE = re.compile(r"\boffset\s+(\d+)\s+limit\s+(all)\s*$", re.I)
@@ -311,8 +311,6 @@ class IoTDBEngine(EngineBase):
         statement = cleaned[
             statement_tokens[0].start : statement_tokens[-1].end
         ].strip()
-        if not statement:
-            return "", "没有有效的SQL语句"
         if not self._is_read_only_tokens(statement_tokens):
             return "", (
                 "仅支持 SELECT、DESC/DESCRIBE 当前库的表、SHOW DATABASES、"
@@ -326,6 +324,21 @@ class IoTDBEngine(EngineBase):
         head = tokens[0]
         if self._is_word(head, "SELECT"):
             return True
+        if self._is_word(head, "WITH"):
+            try:
+                pairs = self._paren_pairs(tokens)
+            except ValueError:
+                return False
+            _, index = self._parse_with_clause(
+                tokens, 0, len(tokens), pairs, {}, None, []
+            )
+            if index >= len(tokens):
+                return False
+            if self._is_word(tokens[index], "SELECT"):
+                return True
+            if self._is_symbol(tokens[index], "("):
+                return self._starts_query(tokens, index, len(tokens), pairs)
+            return False
         if self._is_word(head, "DESC") or self._is_word(head, "DESCRIBE"):
             return len(tokens) == 2 and self._is_name(tokens[1])
         if not self._is_word(head, "SHOW"):
@@ -536,7 +549,7 @@ class IoTDBEngine(EngineBase):
 
     def _relation_stops(self, tokens, index, end):
         token = tokens[index]
-        if self._is_set_operator(token) or self._is_word(token, "MATCH_RECOGNIZE"):
+        if self._is_set_operator(token):
             return True
         if token.kind == "word" and token.value.upper() in {
             "WHERE",
@@ -588,37 +601,9 @@ class IoTDBEngine(EngineBase):
         """解析 [start, end) 内的查询，返回 (分支作用域列表, 全部作用域列表)。"""
         if scopes is None:
             scopes = []
-        local_ctes = dict(ctes or {})
-        index = start
-        if index < end and self._is_word(tokens[index], "WITH"):
-            index += 1
-            if index < end and self._is_word(tokens[index], "RECURSIVE"):
-                index += 1
-            while index < end:
-                if not self._is_name(tokens[index]):
-                    break
-                cte_name = self._name(tokens[index])
-                index += 1
-                if index < end and self._is_symbol(tokens[index], "("):
-                    index = pairs[index] + 1
-                if index < end and self._is_word(tokens[index], "AS"):
-                    index += 1
-                else:
-                    break
-                if index < end and self._is_word(tokens[index], "MATERIALIZED"):
-                    index += 1
-                if not (index < end and self._is_symbol(tokens[index], "(")):
-                    break
-                close = pairs[index]
-                cte_branches, _ = self._parse_query(
-                    tokens, index + 1, close, pairs, local_ctes, parent, scopes
-                )
-                local_ctes[cte_name] = cte_branches
-                index = close + 1
-                if index < end and self._is_symbol(tokens[index], ","):
-                    index += 1
-                    continue
-                break
+        local_ctes, index = self._parse_with_clause(
+            tokens, start, end, pairs, ctes, parent, scopes
+        )
         branches = []
         while index < end:
             token = tokens[index]
@@ -659,6 +644,40 @@ class IoTDBEngine(EngineBase):
                 continue
             break
         return branches, scopes
+
+    def _parse_with_clause(self, tokens, index, end, pairs, ctes, parent, scopes):
+        local_ctes = dict(ctes or {})
+        if not (index < end and self._is_word(tokens[index], "WITH")):
+            return local_ctes, index
+        index += 1
+        if index < end and self._is_word(tokens[index], "RECURSIVE"):
+            index += 1
+        while index < end:
+            if not self._is_name(tokens[index]):
+                break
+            cte_name = self._name(tokens[index])
+            index += 1
+            if index < end and self._is_symbol(tokens[index], "("):
+                index = pairs[index] + 1
+            if index < end and self._is_word(tokens[index], "AS"):
+                index += 1
+            else:
+                break
+            if index < end and self._is_word(tokens[index], "MATERIALIZED"):
+                index += 1
+            if not (index < end and self._is_symbol(tokens[index], "(")):
+                break
+            close = pairs[index]
+            cte_branches, _ = self._parse_query(
+                tokens, index + 1, close, pairs, local_ctes, parent, scopes
+            )
+            local_ctes[cte_name] = cte_branches
+            index = close + 1
+            if index < end and self._is_symbol(tokens[index], ","):
+                index += 1
+                continue
+            break
+        return local_ctes, index
 
     def _parse_select(
         self,
@@ -739,7 +758,8 @@ class IoTDBEngine(EngineBase):
         elif (
             index < end
             and self._is_name(tokens[index])
-            and not self._limit_clause_at(tokens, index, end)
+            and not self._is_word(tokens[index], "MATCH_RECOGNIZE")
+            and not self._relation_stops(tokens, index, end)
         ):
             alias = self._name(tokens[index])
             index += 1
@@ -825,6 +845,8 @@ class IoTDBEngine(EngineBase):
                     )
                     index = close + 1
                 alias, index = self._parse_alias(tokens, index, end, pairs)
+                if alias:
+                    sources.append({"kind": "opaque", "alias": alias, "args": []})
                 continue
             if (
                 self._is_word(token, "TABLE")
@@ -1020,7 +1042,7 @@ class IoTDBEngine(EngineBase):
         databases = {db_name} if db_name else set()
         scopes = []
         sources = []
-        if self._is_word(tokens[0], "SELECT"):
+        if self._is_word(tokens[0], "SELECT") or self._is_word(tokens[0], "WITH"):
             _, scopes = self._parse_query(tokens, 0, len(tokens), pairs)
             for scope in scopes:
                 sources.extend(scope.sources)
@@ -1050,10 +1072,24 @@ class IoTDBEngine(EngineBase):
                 if source.get("alias"):
                     known_names.add(source["alias"])
                 pending.extend(source.get("args") or [])
-        for scope in scopes:
-            for source in scope.sources:
-                if source["kind"] in ("derived", "opaque") and source.get("alias"):
-                    known_names.add(source["alias"])
+        # MATCH_RECOGNIZE 中 A.col 的 A 是 PATTERN 声明的模式变量，不是库名。
+        pattern_ranges = []
+        for index, token in enumerate(tokens[:-1]):
+            if self._is_word(token, "MATCH_RECOGNIZE") and self._is_symbol(
+                tokens[index + 1], "("
+            ):
+                start, end = index + 1, pairs[index + 1]
+                variables = set()
+                for position in range(start, end - 1):
+                    if self._is_word(tokens[position], "PATTERN") and self._is_symbol(
+                        tokens[position + 1], "("
+                    ):
+                        variables.update(
+                            self._name(item)
+                            for item in tokens[position + 2 : pairs[position + 1]]
+                            if self._is_name(item)
+                        )
+                pattern_ranges.append((start, end, variables))
         current = str(db_name).lower() if db_name else None
         for index, token in enumerate(tokens):
             if not self._is_name(token):
@@ -1066,6 +1102,16 @@ class IoTDBEngine(EngineBase):
                 continue
             qualifier = self._name(token)
             if qualifier == current or qualifier in known_names:
+                continue
+            if any(
+                start < index < end
+                and qualifier in variables
+                and not any(
+                    start < scope.range_start <= index < scope.range_end <= end
+                    for scope in scopes
+                )
+                for start, end, variables in pattern_ranges
+            ):
                 continue
             # 不在已知表、别名或 CTE 作用域内的限定名前缀按库名处理并鉴权。
             databases.add(qualifier)
@@ -1158,17 +1204,9 @@ class IoTDBEngine(EngineBase):
 
     @staticmethod
     def _source_names(source):
-        names = set()
-        if source["kind"] == "table":
-            names.add(source["alias"])
-            names.add(source["table"])
-            if source["db"]:
-                names.add(source["db"])
-        else:
-            if source.get("alias"):
-                names.add(source["alias"])
-        names.discard("")
-        return names
+        # 与 IoTDB 一致：写了别名后只能用别名限定列，未写别名时用表名；库名不能单独限定列。
+        alias = source.get("alias")
+        return {alias} if alias else set()
 
     def _resolve_source_rule(self, source, column, config, current_db, stack):
         if source["kind"] == "table":
@@ -1204,24 +1242,60 @@ class IoTDBEngine(EngineBase):
                 )
             return "ok", None
         if len(branches) > 1:
-            results = []
             for branch in branches:
-                status, value = self._resolve_output_name(
-                    branch, column, config, current_db, stack
-                )
-                if status == "error":
-                    return status, value
-                if value is not None:
-                    return (
-                        "error",
-                        "集合查询的结果列名取自第一个子查询，无法确认脱敏字段在结果中的位置",
+                for start, end in branch.items:
+                    kind, _ = self._classify_item(branch.tokens, start, end)
+                    if kind == "wildcard":
+                        return (
+                            "error",
+                            "集合查询中使用了 *，无法确认脱敏字段在结果中的位置",
+                        )
+            first = branches[0]
+            target = column.lower()
+            positions = []
+            for position, (start, end) in enumerate(first.items):
+                kind, detail = self._classify_item(first.tokens, start, end)
+                if kind == "column" and detail[1] == target:
+                    positions.append(position)
+                elif kind == "expr" and (
+                    self._expr_output_name(first.tokens, start, end) == target
+                ):
+                    positions.append(position)
+            if not positions:
+                return "ok", None
+            results = []
+            for position in positions:
+                for branch in branches:
+                    if position >= len(branch.items):
+                        return (
+                            "error",
+                            "集合查询的结果列名取自第一个子查询，无法确认脱敏字段在结果中的位置",
+                        )
+                    start, end = branch.items[position]
+                    status, value = self._resolve_item_rule(
+                        branch, start, end, config, current_db, stack
                     )
-                results.append((status, value))
-            return "ok", None
+                    if status == "error":
+                        return status, value
+                    results.append((status, value))
+            return self._combine_rules(results, column)
         status, value = self._resolve_output_name(
             branches[0], column, config, current_db, stack
         )
         return status, value
+
+    def _resolve_item_rule(self, scope, start, end, config, current_db, stack):
+        kind, detail = self._classify_item(scope.tokens, start, end)
+        if kind == "invalid":
+            return "error", detail
+        if kind == "column":
+            return self._resolve_parts(scope, detail[0], config, current_db, stack)
+        if kind == "wildcard":
+            return (
+                "error",
+                "集合查询中使用了 *，无法确认脱敏字段在结果中的位置",
+            )
+        return "ok", None
 
     def _resolve_output_name(self, scope, column, config, current_db, stack):
         column = column.lower()
@@ -1562,10 +1636,11 @@ class IoTDBEngine(EngineBase):
         pairs = self._paren_pairs(tokens)
         if self._has_column_alias_list(tokens, pairs):
             return {}, "查询使用了列别名列表，无法确认脱敏字段在结果中的位置"
-        if not config["columns"]:
-            return {}, ""
         current_db = str(db_name).lower() if db_name else None
-        if not self._is_word(tokens[0], "SELECT"):
+        is_query = self._is_word(tokens[0], "SELECT") or self._is_word(
+            tokens[0], "WITH"
+        )
+        if not is_query:
             # SHOW DEVICES FROM db.table
             from_index = None
             for index, token in enumerate(tokens):
@@ -1579,10 +1654,6 @@ class IoTDBEngine(EngineBase):
             )
             plan = {}
             errors = []
-            if not parts:
-                if any(str(name).lower() in config["columns"] for name in column_list):
-                    errors.append("无法确定 SHOW DEVICES 的表来源，无法执行数据脱敏")
-                return plan, errors[0] if errors else ""
             db = parts[-2] if len(parts) >= 2 else current_db
             table = parts[-1]
             for position, name in enumerate(column_list):
@@ -1636,9 +1707,7 @@ class IoTDBEngine(EngineBase):
         config = self._masking_config()
         if not config["columns"]:
             return
-        statement, error = self._read_only_statement(sql)
-        if error:
-            raise ValueError(error)
+        statement, _ = self._read_only_statement(sql)
         plan, error = self._masking_plan(
             db_name, statement, resultset.column_list, config
         )
@@ -1670,38 +1739,25 @@ class IoTDBEngine(EngineBase):
                 },
             )
             hide_group = int(rule.hide_group)
-            pattern = re.compile(rule.rule_regex, re.I | re.S)
-            replacement = "".join(
-                "****" if group == hide_group else f"\\{group}"
-                for group in range(1, pattern.groups + 1)
-            )
 
             def mask_builtin(value):
-                if isinstance(value, str):
-                    length = len(value)
-                    average = length // 3
-                    remainder = length % 3
-                    sizes = (
-                        average,
-                        average + (1 if remainder > 0 else 0),
-                        average + (1 if remainder > 1 else 0),
-                    )
-                    dynamic = re.compile(
-                        r"^([\s\S]{%d,}?)([\s\S]{%d,}?)([\s\S]{%d,}?)$" % sizes,
-                        re.I,
-                    )
-                    match = dynamic.search(value)
-                    if match is None:
-                        return value
-                    return "".join(
-                        (
-                            "*" * len(match.group(index))
-                            if index == hide_group
-                            else match.group(index)
-                        )
-                        for index in range(1, match.lastindex + 1)
-                    )
-                return pattern.sub(replacement, str(value))
+                # 按展示文本长度三等分，数值类型同样转换为文本后处理。
+                value = str(value)
+                average, remainder = divmod(len(value), 3)
+                sizes = (
+                    average,
+                    average + (1 if remainder > 0 else 0),
+                    average + (1 if remainder > 1 else 0),
+                )
+                groups, start = [], 0
+                for size in sizes:
+                    groups.append(value[start : start + size])
+                    start += size
+                groups[-1] += value[start:]
+                return "".join(
+                    "*" * len(group) if index == hide_group else group
+                    for index, group in enumerate(groups, start=1)
+                )
 
             return mask_builtin
         rule = DataMaskingRules.objects.get(rule_type=rule_type)

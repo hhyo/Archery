@@ -2075,3 +2075,704 @@ def test_query_api_source_rule_wins_when_alias_matches_other_masked_column(
     assert body["data"]["rows"] == [["138****5678"]]
     assert body["data"]["is_masked"] is True
     assert RAW_OWNER_PHONE not in response.content.decode()
+
+
+def test_query_check_accepts_read_only_with_query(engine):
+    result = engine.query_check(
+        db_name="demo",
+        sql="WITH p AS (SELECT device_id FROM sensor) SELECT device_id FROM p",
+    )
+    assert result["bad_query"] is False
+    result = engine.query_check(
+        db_name="demo",
+        sql="WITH p AS (SELECT 1 FROM sensor) DELETE FROM sensor",
+    )
+    assert result["bad_query"] is True
+
+
+@patch.object(IoTDBEngine, "query")
+def test_query_databases_parses_top_level_with(mock_query, engine):
+    assert engine.query_databases(
+        "demo",
+        "WITH p AS (SELECT device_id FROM private_db.sensor) "
+        "SELECT device_id FROM p",
+    ) == ["demo", "private_db"]
+    assert engine.query_databases(
+        "demo",
+        "WITH p AS (SELECT device_id FROM sensor) SELECT p.device_id FROM p",
+    ) == ["demo"]
+    mock_query.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_query_masking_masks_top_level_with(masking_rules):
+    resultset = ResultSet(column_list=["x"], rows=[("13812345678",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="WITH p AS (SELECT owner_phone AS x FROM sensor) SELECT x FROM p",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_api_normal_user_with_cross_database_cte(iotdb_normal_query_api):
+    sql = (
+        "WITH p AS (SELECT device_id FROM private_db.sensor) " "SELECT device_id FROM p"
+    )
+    response, session = _post_iotdb_query(
+        iotdb_normal_query_api,
+        sql,
+        ["device_id"],
+        [[Field(TSDataType.STRING, RAW_DEVICE_ID.encode())]],
+    )
+    body = response.json()
+    assert body["status"] == 2
+    assert "private_db" in body["msg"]
+    session.execute_query_statement.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_query_api_normal_user_runs_read_only_with(iotdb_normal_query_api):
+    response, session = _post_iotdb_query(
+        iotdb_normal_query_api,
+        "WITH p AS (SELECT device_id FROM sensor) SELECT device_id FROM p",
+        ["device_id"],
+        [[Field(TSDataType.STRING, RAW_DEVICE_ID.encode())]],
+    )
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [["SN-****01"]]
+    assert RAW_DEVICE_ID not in response.content.decode()
+    session.execute_query_statement.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_query_masking_derived_union_resolves_by_output_position(masking_rules):
+    resultset = ResultSet(column_list=["x"], rows=[("13812345678",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT x FROM (SELECT device_id AS x FROM sensor "
+        "UNION ALL SELECT owner_phone FROM sensor) t",
+        resultset=resultset,
+    )
+
+    assert result.error
+    assert result.rows == [("13812345678",)]
+
+
+@pytest.mark.django_db
+def test_query_masking_derived_union_masks_when_all_arms_match(masking_rules):
+    resultset = ResultSet(column_list=["x"], rows=[("13812345678",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT x FROM (SELECT owner_phone AS x FROM sensor "
+        "UNION ALL SELECT owner_phone FROM sensor) t",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_masking_derived_union_allows_unmasked_columns(masking_rules):
+    resultset = ResultSet(column_list=["x"], rows=[("SN-7788990001",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT x FROM (SELECT device_id AS x FROM sensor "
+        "UNION ALL SELECT device_id FROM sensor) t",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("SN-7788990001",)]
+    assert result.is_masked is False
+
+
+@pytest.mark.django_db
+def test_query_api_rejects_derived_union_second_arm_masked(iotdb_query_api):
+    client, _ = iotdb_query_api
+    phone = Field(TSDataType.STRING, RAW_OWNER_PHONE.encode())
+
+    response, _ = _post_iotdb_query(
+        client,
+        "SELECT x FROM (SELECT device_id AS x FROM sensor "
+        "UNION ALL SELECT owner_phone FROM sensor) t",
+        ["x"],
+        [[phone]],
+    )
+
+    body = response.json()
+    assert body["status"] == 1
+    assert body["msg"].startswith("数据脱敏异常")
+    assert body["data"] == {}
+    assert RAW_OWNER_PHONE not in response.content.decode()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "data_type,value,expected",
+    [
+        (TSDataType.INT64, 123456789, "123***789"),
+        (TSDataType.INT32, 123456, "12**56"),
+        (TSDataType.DOUBLE, 12345678.5, "123****8.5"),
+    ],
+)
+def test_query_api_builtin_rule_100_masks_numeric_values(
+    iotdb_query_api, data_type, value, expected
+):
+    from sql.models import DataMaskingColumns, DataMaskingRules, Instance, QueryLog
+
+    client, _ = iotdb_query_api
+    instance = Instance.objects.get(instance_name="iotdb_masking_ins")
+    DataMaskingRules.objects.create(
+        rule_type=100,
+        rule_regex=r"^([\s\S]{0,}?)([\s\S]{0,}?)([\s\S]{0,}?)$",
+        hide_group=2,
+    )
+    DataMaskingColumns.objects.create(
+        rule_type=100,
+        active=True,
+        instance=instance,
+        table_schema="demo",
+        table_name="sensor",
+        column_name="reading",
+    )
+
+    response, _ = _post_iotdb_query(
+        client,
+        "SELECT reading FROM sensor",
+        ["reading"],
+        [[Field(data_type, value)]],
+    )
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [[expected]]
+    assert str(value) not in response.content.decode()
+    log = QueryLog.objects.get(instance_name="iotdb_masking_ins")
+    assert log.masking is True
+
+
+@pytest.mark.django_db
+def test_query_masking_explicit_alias_hides_table_name_in_join(
+    cross_table_masking_rules,
+):
+    resultset = ResultSet(column_list=["owner_phone"], rows=[("13812345678",)])
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT sensor_b.owner_phone FROM sensor_a AS sensor_b "
+        "JOIN sensor_b AS b ON sensor_b.device_id = b.device_id",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_masking_alias_named_like_database_in_join(cross_table_masking_rules):
+    resultset = ResultSet(column_list=["owner_phone"], rows=[("13812345678",)])
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT private_db.owner_phone FROM sensor_a AS private_db "
+        "JOIN private_db.sensor AS p ON private_db.device_id = p.device_id",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        pytest.param(
+            "SELECT s.device_id FROM sensor s JOIN sensor t "
+            "ON s.device_id IN (SELECT device_id FROM private_db.sensor)",
+            ["demo", "private_db"],
+            id="join-on-subquery",
+        ),
+        pytest.param(
+            "SELECT s.device_id FROM sensor s JOIN sensor t ON (s.device_id = t.device_id)",
+            ["demo"],
+            id="join-on-parenthesized",
+        ),
+        pytest.param(
+            "SELECT device_id FROM sensor JOIN sensor_b USING (device_id)",
+            ["demo"],
+            id="join-using",
+        ),
+        pytest.param(
+            "SELECT * FROM TABLE(HOP(DATA => TABLE(private_db.sensor), "
+            "TIMECOL => 'time', SIZE => 1h)) AS h",
+            ["demo", "private_db"],
+            id="table-keyword-relation",
+        ),
+        pytest.param(
+            "SELECT * FROM (sensor s JOIN private_db.sensor p "
+            "ON s.device_id = p.device_id)",
+            ["demo", "private_db"],
+            id="parenthesized-relation",
+        ),
+        pytest.param(
+            "SELECT x.device_id FROM (sensor) x",
+            ["demo"],
+            id="parenthesized-relation-alias",
+        ),
+        pytest.param(
+            "SELECT * FROM HOP(DATA => (SELECT * FROM private_db.sensor), "
+            "TIMECOL => 'time', SIZE => 1h)",
+            ["demo", "private_db"],
+            id="table-function-subquery-arg",
+        ),
+        pytest.param(
+            "SELECT * FROM HOP(DATA => TABLE(SELECT * FROM private_db.sensor), "
+            "TIMECOL => 'time', SIZE => 1h)",
+            ["demo", "private_db"],
+            id="table-function-table-query-arg",
+        ),
+        pytest.param(
+            "SELECT * FROM HOP(DATA => private_db.sensor, TIMECOL => 'time', "
+            "SIZE => 1h)",
+            ["demo", "private_db"],
+            id="table-function-bare-table-arg",
+        ),
+        pytest.param(
+            "SELECT * FROM f(g(private_db.sensor), (1 + 2), , h())",
+            ["demo", "private_db"],
+            id="table-function-nested-args",
+        ),
+        pytest.param(
+            "SELECT * FROM HOP(DATA => TABLE(sensor) PARTITION BY device_id, "
+            "SIZE => (SELECT 1 FROM private_db.sensor))",
+            ["demo", "private_db"],
+            id="table-function-scalar-subquery-arg",
+        ),
+        pytest.param(
+            "SELECT * FROM sensor LIMIT ALL",
+            ["demo"],
+            id="limit-all",
+        ),
+        pytest.param(
+            "SELECT * FROM sensor FILL (PREVIOUS)",
+            ["demo"],
+            id="fill",
+        ),
+        pytest.param(
+            "SELECT * FROM sensor MATCH_RECOGNIZE (PARTITION BY device_id "
+            "ORDER BY time MEASURES A.temperature AS t PATTERN (A) "
+            "DEFINE A AS A.temperature > (SELECT 1 FROM private_db.sensor)) AS m",
+            ["demo", "private_db"],
+            id="match-recognize-subquery",
+        ),
+        pytest.param(
+            "SELECT * FROM sensor MATCH_RECOGNIZE (PARTITION BY device_id "
+            "ORDER BY time MEASURES A.temperature AS t PATTERN (A B+) "
+            "DEFINE B AS private_db.sensor.x > 1) AS m",
+            ["demo", "private_db"],
+            id="match-recognize-database-qualifier",
+        ),
+        pytest.param(
+            "SELECT m.t FROM sensor MATCH_RECOGNIZE (PARTITION BY device_id "
+            "ORDER BY time MEASURES A.temperature AS t PATTERN (A) "
+            "DEFINE A AS A.temperature > 0) AS m",
+            ["demo"],
+            id="match-recognize-output-alias",
+        ),
+        pytest.param(
+            "WITH RECURSIVE p (a) AS MATERIALIZED (SELECT device_id FROM private_db.sensor), "
+            "q AS (SELECT a FROM p) SELECT a FROM q",
+            ["demo", "private_db"],
+            id="with-recursive-materialized",
+        ),
+        pytest.param(
+            "SELECT device_id FROM sensor ORDER BY (SELECT 1 FROM private_db.sensor)",
+            ["demo", "private_db"],
+            id="order-by-subquery",
+        ),
+        pytest.param(
+            "SELECT * FROM sensor WHERE device_id IN ((SELECT device_id FROM private_db.sensor))",
+            ["demo", "private_db"],
+            id="nested-parenthesized-subquery",
+        ),
+        pytest.param(
+            ";SELECT 1 FROM sensor",
+            ["demo"],
+            id="leading-semicolon",
+        ),
+    ],
+)
+@patch.object(IoTDBEngine, "query")
+def test_query_databases_covers_relation_shapes(mock_query, engine, sql, expected):
+    assert engine.query_databases("demo", sql) == expected
+    mock_query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'SELECT "a""b" FROM sensor',
+        "SELECT X'0a' AS b FROM sensor",
+    ],
+)
+def test_query_check_accepts_escaped_literals(engine, sql):
+    assert engine.query_check(db_name="demo", sql=sql)["bad_query"] is False
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT X'0a AS b FROM sensor",
+        "WITH p AS (SELECT 1 FROM sensor",
+        "WITH p AS (SELECT 1 FROM sensor)",
+        "WITH p AS (SELECT 1 FROM sensor) VALUES 1",
+        "WITH p AS (SELECT 1 FROM sensor) (SELECT 1 FROM p)x",
+    ],
+)
+def test_query_check_rejects_invalid_with_or_literal(engine, sql):
+    result = engine.query_check(db_name="demo", sql=sql)
+    if sql.endswith("(SELECT 1 FROM p)x"):
+        assert result["bad_query"] is False
+    else:
+        assert result["bad_query"] is True
+
+
+def test_filter_sql_returns_original_for_rejected_sql(engine):
+    assert engine.filter_sql("DROP TABLE sensor ", 10) == "DROP TABLE sensor"
+
+
+@pytest.fixture
+def wildcard_masking_rules(cross_table_masking_rules):
+    from sql.models import DataMaskingColumns
+
+    instance = cross_table_masking_rules.instance
+    DataMaskingColumns.objects.create(
+        rule_type=1,
+        active=True,
+        instance=instance,
+        table_schema="*",
+        table_name="*",
+        column_name="secret",
+    )
+    for rule_type in (1, 6):
+        DataMaskingColumns.objects.create(
+            rule_type=rule_type,
+            active=True,
+            instance=instance,
+            table_schema="*",
+            table_name="*",
+            column_name="token",
+        )
+    for rule_type in (1, 6):
+        DataMaskingColumns.objects.create(
+            rule_type=rule_type,
+            active=True,
+            instance=instance,
+            table_schema="demo",
+            table_name="sensor_c",
+            column_name="owner_phone",
+        )
+    return cross_table_masking_rules
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql,columns,row,expected",
+    [
+        pytest.param(
+            "SELECT secret FROM any_table",
+            ["secret"],
+            ("13812345678",),
+            ("138****5678",),
+            id="instance-wide-rule",
+        ),
+        pytest.param(
+            "SELECT demo.sensor_a.owner_phone FROM demo.sensor_a",
+            ["owner_phone"],
+            ("13812345678",),
+            ("138****5678",),
+            id="three-part-reference",
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM (SELECT * FROM sensor_a) t",
+            ["owner_phone"],
+            ("13812345678",),
+            ("138****5678",),
+            id="derived-wildcard",
+        ),
+        pytest.param(
+            "SELECT a.* FROM sensor_a a JOIN sensor_b b ON a.device_id = b.device_id",
+            ["owner_phone"],
+            ("13812345678",),
+            ("138****5678",),
+            id="qualified-wildcard",
+        ),
+        pytest.param(
+            "SELECT count(*) AS owner_phone FROM sensor_a",
+            ["owner_phone"],
+            ("13812345678",),
+            ("138****5678",),
+            id="expression-alias-uses-source-rule",
+        ),
+        pytest.param(
+            "SELECT x FROM (SELECT count(*) AS x FROM sensor_a) t",
+            ["x"],
+            (3,),
+            (3,),
+            id="derived-expression",
+        ),
+        pytest.param(
+            "SELECT x FROM (SELECT count(*) AS x FROM sensor_a "
+            "UNION ALL SELECT count(*) FROM sensor_b) t",
+            ["x"],
+            (3,),
+            (3,),
+            id="derived-union-expression",
+        ),
+        pytest.param(
+            "SELECT temperature FROM HOP(DATA => TABLE(sensor_a), "
+            "TIMECOL => 'time', SIZE => 1h)",
+            ["temperature"],
+            (21.5,),
+            (21.5,),
+            id="table-function-unmasked-column",
+        ),
+        pytest.param(
+            "SELECT *, 1 AS one FROM plain_table",
+            ["temperature", "one"],
+            (21.5, 1),
+            (21.5, 1),
+            id="mixed-wildcard-without-masked-columns",
+        ),
+    ],
+)
+def test_query_masking_covers_source_resolution(
+    wildcard_masking_rules, sql, columns, row, expected
+):
+    resultset = ResultSet(column_list=columns, rows=[row])
+
+    result = wildcard_masking_rules.query_masking(
+        db_name="demo", sql=sql, resultset=resultset
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [expected]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql,columns,message",
+    [
+        pytest.param(
+            "SELECT token FROM any_table", ["token"], "配置冲突", id="wildcard-conflict"
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM sensor_c",
+            ["owner_phone"],
+            "配置冲突",
+            id="exact-conflict",
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM HOP(DATA => TABLE(sensor_a), "
+            "TIMECOL => 'time', SIZE => 1h)",
+            ["owner_phone"],
+            "无法确定",
+            id="table-function-masked-column",
+        ),
+        pytest.param(
+            "WITH p AS (TABLE sensor_a) SELECT owner_phone FROM p",
+            ["owner_phone"],
+            "无法确定",
+            id="cte-without-select",
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM (SELECT * FROM sensor_a "
+            "UNION ALL SELECT * FROM sensor_a) t",
+            ["owner_phone"],
+            "集合查询",
+            id="derived-union-wildcard",
+        ),
+        pytest.param("SELECT owner_phone", ["owner_phone"], "无法确定", id="no-from"),
+        pytest.param(
+            "SELECT (SELECT owner_phone) AS x FROM sensor_a",
+            ["x"],
+            "owner_phone",
+            id="scalar-subquery-outer-column",
+        ),
+        pytest.param(
+            "SELECT (SELECT a.owner_phone FROM sensor_b b) AS x FROM sensor_a a",
+            ["x"],
+            "owner_phone",
+            id="correlated-qualified-column",
+        ),
+        pytest.param(
+            "SELECT zz.owner_phone FROM sensor_a a",
+            ["owner_phone"],
+            "无法确定",
+            id="unknown-qualifier",
+        ),
+        pytest.param(
+            "SELECT upper(a.owner_phone) AS x FROM sensor_a a",
+            ["x"],
+            "表达式",
+            id="qualified-column-in-expression",
+        ),
+        pytest.param(
+            "SELECT upper(zz.owner_phone) AS x FROM sensor_a a",
+            ["x"],
+            "无法确定",
+            id="unknown-qualifier-in-expression",
+        ),
+        pytest.param(
+            "SELECT (SELECT (SELECT owner_phone FROM sensor_a) FROM sensor_b) AS x "
+            "FROM sensor_a",
+            ["x"],
+            "owner_phone",
+            id="nested-scalar-subquery",
+        ),
+        pytest.param(
+            "SELECT (SELECT * FROM sensor_a) AS x FROM sensor_a",
+            ["x"],
+            "*",
+            id="scalar-subquery-wildcard",
+        ),
+        pytest.param(
+            "SELECT * FROM sensor_a a JOIN sensor_b b ON a.device_id = b.device_id",
+            ["owner_phone"],
+            "不唯一",
+            id="join-wildcard-different-rules",
+        ),
+        pytest.param(
+            "SELECT *, owner_phone AS p FROM sensor_a",
+            ["owner_phone", "p"],
+            "通配符",
+            id="mixed-wildcard-column",
+        ),
+        pytest.param(
+            "SELECT *, count(*) AS owner_phone FROM sensor_a",
+            ["temperature", "owner_phone"],
+            "通配符",
+            id="mixed-wildcard-expression",
+        ),
+        pytest.param(
+            "SELECT owner_phone, device_id FROM sensor_a",
+            ["owner_phone"],
+            "列数",
+            id="column-count-mismatch",
+        ),
+        pytest.param(
+            "SELECT count(*) AS owner_phone FROM sensor_a a "
+            "JOIN sensor_b b ON a.device_id = b.device_id",
+            ["owner_phone"],
+            "不唯一",
+            id="expression-alias-ambiguous",
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM sensor_a MATCH_RECOGNIZE (PARTITION BY device_id "
+            "ORDER BY time MEASURES A.owner_phone AS owner_phone PATTERN (A B) "
+            "DEFINE A AS true)",
+            ["owner_phone"],
+            "MATCH_RECOGNIZE",
+            id="match-recognize",
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM sensor_a UNION SELECT owner_phone FROM sensor_b",
+            ["owner_phone"],
+            "集合查询",
+            id="set-query-masked-column",
+        ),
+        pytest.param(
+            "SELECT * FROM sensor_a UNION ALL SELECT * FROM sensor_a",
+            ["owner_phone"],
+            "集合查询",
+            id="set-query-wildcard",
+        ),
+        pytest.param(
+            "SELECT upper(owner_phone) FROM sensor_a "
+            "UNION ALL SELECT device_id FROM sensor_a",
+            ["upper"],
+            "表达式",
+            id="set-query-expression",
+        ),
+        pytest.param(
+            "SELECT s.* AS (a) FROM sensor_a s UNION ALL SELECT device_id FROM sensor_a",
+            ["a"],
+            "通配符",
+            id="set-query-invalid-wildcard",
+        ),
+    ],
+)
+def test_query_masking_rejects_unresolvable_sources(
+    wildcard_masking_rules, sql, columns, message
+):
+    resultset = ResultSet(
+        column_list=columns, rows=[tuple("13812345678" for _ in columns)]
+    )
+
+    result = wildcard_masking_rules.query_masking(
+        db_name="demo", sql=sql, resultset=resultset
+    )
+
+    assert message in result.error
+
+
+@pytest.mark.django_db
+def test_query_masking_show_devices_without_current_database(
+    cross_table_masking_rules,
+):
+    resultset = ResultSet(
+        column_list=["device_id", "owner_phone"], rows=[("a", "13812345678")]
+    )
+
+    result = cross_table_masking_rules.query_masking(
+        db_name=None, sql="SHOW DEVICES FROM sensor_b", resultset=resultset
+    )
+
+    assert "无法确定" in result.error
+
+
+@pytest.mark.django_db
+def test_query_masking_skips_unparseable_sql(masking_rules):
+    resultset = ResultSet(column_list=["owner_phone"], rows=[("13812345678",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo", sql="DROP TABLE sensor", resultset=resultset
+    )
+
+    assert result is resultset
+    assert result.rows == [("13812345678",)]
+
+
+def test_query_masking_returns_empty_resultset(engine):
+    assert engine.query_masking(db_name="demo", sql="SELECT 1", resultset=None) is None
+
+
+@pytest.mark.django_db
+def test_query_priv_check_rejects_unparseable_iotdb_sql(
+    iotdb_normal_query_api, normal_user
+):
+    from sql.models import Instance
+    from sql.query_privileges import query_priv_check
+
+    instance = Instance.objects.get(instance_name="iotdb_masking_ins")
+
+    result = query_priv_check(
+        normal_user, instance, "demo", "SELECT * FROM sensor WHERE x = 'unclosed", 100
+    )
+
+    assert result["status"] == 1
+    assert "无法校验查询语句权限" in result["msg"]
