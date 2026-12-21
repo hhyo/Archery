@@ -167,6 +167,8 @@ class TestView(TransactionTestCase):
         data = {}
         r = self.client.get("/sqlworkflow/", data=data)
         self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "title: '工单编号'")
+        self.assertContains(r, "field: 'audit_id'")
         self.assertContains(r, "function workflowDetailUrl(row)")
         self.assertContains(r, 'return "/workflow/" + row.audit_id + "/";')
         self.assertContains(r, 'return "/detail/" + row.id + "/";')
@@ -177,6 +179,8 @@ class TestView(TransactionTestCase):
         data = {}
         r = self.client.get("/sqlexportworkflow/", data=data)
         self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "title: '工单编号'")
+        self.assertContains(r, "field: 'audit_id'")
         self.assertContains(r, "function workflowDetailUrl(row)")
         self.assertContains(r, 'return "/workflow/" + row.audit_id + "/";')
         self.assertContains(r, 'return "/detail/" + row.id + "/";')
@@ -327,6 +331,8 @@ class TestView(TransactionTestCase):
         data = {}
         r = self.client.get(f"/workflow/", data=data)
         self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "title: '工单编号'")
+        self.assertContains(r, "field: 'audit_id'")
 
     def test_workflowsdetail(self):
         """测试workflows页面"""
