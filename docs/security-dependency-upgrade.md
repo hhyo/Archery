@@ -1,7 +1,7 @@
 # Security dependency update
 
-This update targets the Python 3.11/3.12 CI baseline independently of the
-Python/Django/Debian migration in #3269.
+This update targets Python 3.11 and 3.12, the versions covered by CI and the
+Docker images.
 
 | Dependency | Previous | Updated |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ now declared explicitly because Archery imports its RSA-key API directly.
 ## Compatibility boundaries
 
 - The selected Requests release requires Python 3.10 or newer. The repository's
-  tested Python 3.11/3.12 baseline is retained; Python 3.14 remains separate work.
+  tested Python 3.11/3.12 baseline is retained.
 - **PyMongo 4.18 requires MongoDB Server 4.4 or newer.** MongoDB 3.6, 4.0 and 4.2
   installations supported by the old driver must be upgraded before adopting
   this dependency set. No database server is upgraded by this code change.
