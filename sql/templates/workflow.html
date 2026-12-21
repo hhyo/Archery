@@ -89,6 +89,9 @@
                         }
                     },
                 columns: [{
+                    title: '{% translate "工单编号"|escapejs %}',
+                    field: 'audit_id' // 与 /workflow/<audit_id>/ 一致
+                }, {
                     title: '{% translate "申请标题" context "remaining pages" %}',
                     field: 'workflow_title',
                     formatter: function (value, row, index) {

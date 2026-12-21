@@ -7,6 +7,7 @@
         <h4 style="display: inline;">
             <a target="_blank"
                href="{{ workflow_detail.demand_url }}">{{ workflow_detail.workflow_name }}</a>
+            {% if audit_id %}<small>#{{ audit_id }}</small>{% endif %}
         </h4>
         <!--只允许发起人提交其他实例-->
         {% if user.username == workflow_detail.engineer and not workflow_detail.is_offline_export %}

@@ -7423,3 +7423,8 @@ msgstr "Your local time"
 #, python-format
 msgid "服务器时间（%(server_time_zone)s）"
 msgstr "Server time (%(server_time_zone)s)"
+
+#: sql/templates/sqlexportworkflow.html sql/templates/sqlworkflow.html
+#: sql/templates/workflow.html
+msgid "工单编号"
+msgstr "Workflow No."
