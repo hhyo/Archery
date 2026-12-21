@@ -1,6 +1,7 @@
 from unittest.mock import patch, MagicMock, Mock, mock_open
 from django.test import TestCase, Client
 from django.conf import settings
+from django.contrib.auth.models import Permission
 from django.http import HttpRequest
 from django.utils.translation import override
 from datetime import datetime, date
@@ -14,7 +15,14 @@ import pandas as pd
 import csv
 import xml.etree.ElementTree as ET
 
-from sql.models import SqlWorkflow, SqlWorkflowContent, Instance, Config, AuditEntry
+from sql.models import (
+    AuditEntry,
+    Config,
+    Instance,
+    ResourceGroup,
+    SqlWorkflow,
+    SqlWorkflowContent,
+)
 from sql.offlinedownload import (
     OffLineDownLoad,
     StorageFileResponse,
@@ -128,6 +136,7 @@ class TestOfflineDownload(TestCase):
         request = HttpRequest()
         request.GET = {"workflow_id": str(self.workflow.pk)}
         request.method = "HEAD"
+        request.user = self.superuser
         for language, message in [
             ("en", "No download file has been generated for this workflow."),
             ("zh-hans", "该工单未生成下载文件"),
@@ -1153,3 +1162,101 @@ class TestOfflineDownload(TestCase):
 
         self.assertEqual(response.status_code, 404)
         self.assertEqual(AuditEntry.objects.count(), 0)
+
+
+class TestOfflineFileDownloadPermission(TestCase):
+    """离线下载与工单详情使用相同的查看权限"""
+
+    def setUp(self):
+        self.group = ResourceGroup.objects.create(group_name="download_group")
+        self.other_group = ResourceGroup.objects.create(group_name="other_group")
+        self.submitter = self.create_user("submitter", self.group)
+        instance = Instance.objects.create(
+            instance_name="download_instance", type="master", db_type="mysql"
+        )
+        self.workflow = SqlWorkflow.objects.create(
+            workflow_name="download_workflow",
+            group_id=self.group.group_id,
+            group_name=self.group.group_name,
+            engineer=self.submitter.username,
+            engineer_display="submitter",
+            audit_auth_groups="",
+            status="workflow_finish",
+            is_backup=False,
+            instance=instance,
+            db_name="test_db",
+            syntax_type=3,
+            is_offline_export=1,
+            export_format="csv",
+            file_name="export.zip",
+        )
+        patcher = patch("sql.offlinedownload.DynamicStorage")
+        self.storage = patcher.start().return_value
+        self.addCleanup(patcher.stop)
+        self.storage.exists.return_value = True
+        self.storage.open.side_effect = lambda *args: BytesIO(b"zip-data")
+        self.storage.size.return_value = 8
+        self.storage.url.return_value = "https://example.com/export.zip"
+
+    @staticmethod
+    def create_user(username, group, *codenames):
+        user = User.objects.create(username=username, display=username)
+        user.resource_group.add(group)
+        user.user_permissions.add(*Permission.objects.filter(codename__in=codenames))
+        return user
+
+    def download(self, user, method="get", storage_type="local"):
+        Config.objects.update_or_create(
+            item="storage_type", defaults={"value": storage_type}
+        )
+        self.client.force_login(user)
+        return getattr(self.client, method)(
+            "/downloadfile/",
+            {"workflow_id": self.workflow.id, "file_name": self.workflow.file_name},
+        )
+
+    def test_users_who_can_view_the_workflow_can_download(self):
+        users = [
+            self.submitter,
+            self.create_user("reviewer", self.group, "sql_review"),
+            self.create_user("executor", self.group, "sql_execute_for_resource_group"),
+            User.objects.create(username="admin", display="admin", is_superuser=True),
+        ]
+        for user in users:
+            with self.subTest(user=user.username):
+                response = self.download(user)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(b"".join(response.streaming_content), b"zip-data")
+
+    def test_users_who_cannot_view_the_workflow_cannot_download(self):
+        users = [
+            self.create_user("same_group", self.group, "offline_download"),
+            self.create_user("other_group", self.other_group, "offline_download"),
+            self.create_user("other_reviewer", self.other_group, "sql_review"),
+            self.create_user(
+                "other_executor", self.other_group, "sql_execute_for_resource_group"
+            ),
+        ]
+        for user in users:
+            for method in ["get", "head"]:
+                for storage_type in ["local", "s3c"]:
+                    with self.subTest(
+                        user=user.username, method=method, storage_type=storage_type
+                    ):
+                        response = self.download(user, method, storage_type)
+                        self.assertEqual(response.status_code, 403)
+        self.storage.open.assert_not_called()
+        self.storage.url.assert_not_called()
+
+    def test_denied_response_does_not_reveal_whether_a_file_exists(self):
+        self.workflow.file_name = ""
+        self.workflow.save()
+        user = self.create_user("other_group", self.other_group)
+        response = self.download(user)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"], "权限错误，您没有权限查看该数据！")
+
+    def test_anonymous_user_is_redirected_to_login(self):
+        response = self.client.get("/downloadfile/", {"workflow_id": self.workflow.id})
+        self.assertRedirects(response, "/login/", fetch_redirect_response=False)
+        self.storage.open.assert_not_called()

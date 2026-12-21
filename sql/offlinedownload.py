@@ -24,6 +24,7 @@ from sql.models import SqlWorkflow, AuditEntry
 from sql.engines import EngineBase
 from sql.engines.models import ReviewSet, ReviewResult
 from sql.storage import DynamicStorage
+from sql.utils.sql_review import can_view
 from sql.engines import get_engine
 from common.config import SysConfig
 
@@ -553,6 +554,11 @@ def offline_file_download(request):
 
     try:
         workflow = SqlWorkflow.objects.get(id=workflow_id)
+        # 与工单详情保持一致，能查看工单的用户才能下载导出文件
+        if not can_view(request.user, workflow_id):
+            return JsonResponse(
+                {"error": _("权限错误，您没有权限查看该数据！")}, status=403
+            )
         file_name = workflow.file_name
         if not file_name:
             return JsonResponse({"error": _("该工单未生成下载文件")}, status=404)
