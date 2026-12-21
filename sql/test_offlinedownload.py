@@ -1233,6 +1233,8 @@ class TestOfflineFileDownloadPermission(TestCase):
             self.create_user("same_group", self.group, "offline_download"),
             self.create_user("other_group", self.other_group, "offline_download"),
             self.create_user("other_reviewer", self.other_group, "sql_review"),
+            # 审计员能在列表中看到工单，但不能查看工单详情
+            self.create_user("auditor", self.group, "audit_user"),
             self.create_user(
                 "other_executor", self.other_group, "sql_execute_for_resource_group"
             ),
