@@ -42,6 +42,8 @@ Features
 | OpenSearch | √ | ×  | √  | × | × | × | × | × | × | × |
 | Memcached  | √ | ×  | √  | × | × | × | × | × | × | × |
 | TDengine   | √ | √  | √  | × | × | × | √ | × | × | × |
+| MQTT       | √ | ×  | √  | × | × | × | × | × | × | × |
+| RabbitMQ   | × | ×  | √  | × | × | × | × | × | × | × |
 
 
 The interface is available in Simplified Chinese and English. English was added after v1.14.0, so it is on the master branch and will be in the next release. Choose a language on the login page or in the navigation bar, then select Apply. See [Interface language preference](docs/language-preference.rst).
@@ -103,6 +105,8 @@ Dependencies
 - ODPS connector: [pyodps](https://github.com/aliyun/aliyun-odps-python-sdk)
 - ClickHouse connector: [clickhouse-driver](https://github.com/mymarilyn/clickhouse-driver)
 - TDengine connector: [tdengine-driver](https://github.com/taosdata/taos-connector-python)
+- MQTT connector: [paho-mqtt](https://github.com/eclipse/paho.mqtt.python)
+- RabbitMQ connector: [pika](https://github.com/pika/pika)
 - SQL parsing, splitting and type detection: [sqlparse](https://github.com/andialbrecht/sqlparse)
 - MySQL binlog parsing and rollback: [python-mysql-replication](https://github.com/noplay/python-mysql-replication)
 - LDAP: [django-auth-ldap](https://github.com/django-auth-ldap/django-auth-ldap)
