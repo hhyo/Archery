@@ -1,13 +1,190 @@
 from datetime import datetime, timedelta
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import sqlparse
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 
 from common.config import SysConfig
 from sql.engines.models import ResultSet, ReviewResult, ReviewSet
 from sql.engines.oracle import OracleEngine
 from sql.models import Instance, SqlWorkflow, SqlWorkflowContent
+
+
+class TestOracleLogMinerBackup(SimpleTestCase):
+    def setUp(self):
+        self.engine = OracleEngine()
+        self.cursor = MagicMock()
+        self.cursor.connection.version = "11.2.0.3.0"
+        self.backup_conn = MagicMock()
+        self.backup_cursor = self.backup_conn.cursor.return_value
+        self.backup_connection = patch.object(
+            self.engine, "get_backup_connection", return_value=self.backup_conn
+        )
+        self.backup_connection.start()
+        self.addCleanup(self.backup_connection.stop)
+
+    def backup(self, syntax_type, sql="update notes set flag=1", affected_rows=0):
+        return self.engine.backup(
+            SimpleNamespace(id=7, syntax_type=syntax_type),
+            self.cursor,
+            datetime(2026, 1, 1, 10),
+            datetime(2026, 1, 1, 10, 0, 5),
+            execute_rows=[ReviewResult(sql=sql, affected_rows=affected_rows)],
+        )
+
+    def test_11g_assembles_fragments_and_stores_each_change_in_reverse_order(self):
+        for sql in ("update notes set flag=1", "delete from notes"):
+            with self.subTest(sql=sql):
+                self.cursor.reset_mock()
+                self.backup_conn.reset_mock()
+                self.cursor.__iter__.return_value = [
+                    ("update notes ", "update notes ", 1, 0, 3, "A", 1),
+                    ("set text = '甲&乙';", "set text = '旧值';", 0, 0, 3, "A", 1),
+                    (
+                        "delete from notes;",
+                        "insert into notes values (1);",
+                        0,
+                        0,
+                        2,
+                        "B",
+                        1,
+                    ),
+                ]
+                self.assertTrue(self.backup(2, sql))
+                self.assertIn(
+                    "sql_redo, sql_undo, csf, status",
+                    self.cursor.execute.call_args_list[1].args[0],
+                )
+                self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
+                self.backup_cursor.executemany.assert_called_once()
+                self.assertEqual(
+                    self.backup_cursor.executemany.call_args.args[1],
+                    [
+                        ("delete from notes;", "insert into notes values (1);", 7),
+                        (
+                            "update notes set text = '甲&乙';",
+                            "update notes set text = '旧值';",
+                            7,
+                        ),
+                    ],
+                )
+                self.backup_conn.commit.assert_called_once()
+
+    def test_11g_discards_incomplete_results_and_ends_logminer(self):
+        for invalid_row in [
+            (None, None, 0, 1291, 34, None, None),
+            ("unsupported", "undo", 0, 2, 3, "B", 1),
+            ("fragment", None, 1, 0, 3, "A", 1),
+            ("update", None, 0, 0, 3, "B", 1),
+            ("update", "/* No SQL_UNDO for temporary tables */", 0, 0, 3, "B", 1),
+        ]:
+            with self.subTest(invalid_row=invalid_row):
+                self.cursor.__iter__.return_value = [
+                    ("redo", "undo", 0, 0, 3, "A", 1),
+                    invalid_row,
+                ]
+                self.assertFalse(self.backup(2))
+                self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
+                self.backup_cursor.executemany.assert_not_called()
+                self.backup_conn.commit.assert_not_called()
+
+    def test_11g_rejects_fragments_from_different_changes(self):
+        # 即使后面还有完整记录，也不能用它补齐前一条缺失的续片。
+        for rs_id, ssn in (("B", 1), ("A", 2)):
+            with self.subTest(rs_id=rs_id, ssn=ssn):
+                self.cursor.__iter__.return_value = [
+                    ("update ", "update ", 1, 0, 3, "A", 1),
+                    ("redo", "undo", 0, 0, 3, rs_id, ssn),
+                ]
+                self.assertFalse(self.backup(2, affected_rows=2))
+                self.backup_cursor.executemany.assert_not_called()
+
+    def test_11g_zero_affected_rows_allow_empty_rollback(self):
+        self.cursor.__iter__.return_value = []
+        self.assertTrue(self.backup(2, affected_rows=0))
+        self.backup_cursor.executemany.assert_not_called()
+
+    def test_11g_changed_rows_require_dml_undo(self):
+        # 即使读到提交记录，也不能替代实际变更对应的回滚 SQL。
+        for records in ([], [("commit;", None, 0, 0, 7, "B", 1)]):
+            with self.subTest(records=records):
+                self.cursor.__iter__.return_value = records
+                self.assertFalse(self.backup(2, affected_rows=1))
+                self.backup_cursor.executemany.assert_not_called()
+
+    def test_11g_non_dml_uses_original_backup_query(self):
+        for syntax_type, sql in [
+            (1, "alter table notes add flag number"),
+            (2, "begin null; end;"),
+        ]:
+            with self.subTest(sql=sql):
+                self.cursor.reset_mock()
+                self.assertTrue(self.backup(syntax_type, sql))
+                self.assertIn("xmlagg", self.cursor.execute.call_args_list[1].args[0])
+                self.backup_cursor.executemany.assert_not_called()
+
+    def test_other_versions_use_original_backup_query(self):
+        for version in ("12.2.0.1.0", "18.0.0.0.0", "19.29.0.0.0"):
+            with self.subTest(version=version):
+                self.cursor.reset_mock()
+                self.cursor.connection.version = version
+                self.assertTrue(self.backup(2))
+                self.assertIn("xmlagg", self.cursor.execute.call_args_list[1].args[0])
+                self.backup_cursor.executemany.assert_not_called()
+
+    def test_11g_gap_blocks_download_without_changing_execution_status(self):
+        # 表定义已在 LogMiner 启动前写入，遇到缺口时仍需禁止下载。
+        ddl = "alter table notes add flag number"
+        dml = "update notes set flag=1"
+        review = ReviewSet(
+            rows=[
+                ReviewResult(
+                    sql=sql,
+                    stmt_type="SQL",
+                    object_owner="",
+                    object_type="",
+                    object_name="",
+                )
+                for sql in (ddl, dml)
+            ]
+        )
+        content = SimpleNamespace(
+            sql_content=f"{ddl}; {dml}", review_content=review.json()
+        )
+        workflow = SimpleNamespace(
+            id=7,
+            db_name="APP",
+            syntax_type=1,
+            is_backup=True,
+            sqlworkflowcontent=content,
+        )
+        self.cursor.connection.cursor.return_value = self.cursor
+        self.cursor.rowcount = 1
+        self.cursor.fetchall.side_effect = [
+            [('CREATE TABLE "APP"."NOTES" ("ID" NUMBER)',)],
+            [],
+            [(dml, "undo", 0), (None, None, 1)],
+        ]
+        with patch.object(
+            self.engine, "get_connection", return_value=self.cursor.connection
+        ):
+            result = self.engine.execute_workflow(workflow)
+        self.assertIsNone(result.error)
+        self.assertIsNone(result.warning)
+        self.assertTrue(
+            all(row.stagestatus == "Execute Successfully" for row in result.rows)
+        )
+        self.assertEqual(result.rows[0].errormessage, "回滚不可用：备份不完整")
+        content.execute_result = result.json()
+        with self.assertRaisesRegex(ValueError, "回滚不可用"):
+            self.engine.get_rollback(workflow)
+        self.backup_cursor.fetchall.assert_not_called()
+
+        # 历史工单没有失败标记，继续按原逻辑读取。
+        content.execute_result = "[{}]"
+        self.backup_cursor.fetchall.return_value = [("redo", "undo")]
+        self.assertEqual(self.engine.get_rollback(workflow), [["redo", "undo"]])
 
 
 class TestOracle(TestCase):

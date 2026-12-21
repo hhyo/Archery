@@ -1,0 +1,6 @@
+{% load i18n tz %}{% get_current_timezone as server_time_zone %}
+<p class="help-block" id="{{ hint_id }}" data-zone="{{ server_time_zone }}"
+   data-local-label="{% translate "浏览器当地时间" %}">
+    {% blocktranslate %}服务器时间（{{ server_time_zone }}）{% endblocktranslate %}
+    <br><span class="local-time"></span>
+</p>
