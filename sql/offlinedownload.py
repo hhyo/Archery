@@ -17,6 +17,7 @@ import gc
 import simplejson as json
 import pandas as pd
 from django.http import JsonResponse, FileResponse
+from django.utils.translation import gettext as _
 
 
 from sql.models import SqlWorkflow, AuditEntry
@@ -42,6 +43,7 @@ SQL_COUNT_ENGINES = {
 }
 
 LINE_BASED_COMMAND_ENGINES = {"redis", "memcached"}
+MQ_EXPORT_UNSUPPORTED = frozenset({"mqtt", "rabbitmq"})
 
 
 def get_single_export_statement(raw_sql, db_type):
@@ -73,6 +75,24 @@ class OffLineDownLoad(EngineBase):
         :param workflow: 工单实例
         :return: 下载结果
         """
+        instance = workflow.instance
+        raw_sql = workflow.sqlworkflowcontent.sql_content
+        if instance.db_type in MQ_EXPORT_UNSUPPORTED:
+            execute_result = ReviewSet(full_sql=raw_sql)
+            execute_result.rows = [
+                ReviewResult(
+                    stage="Execute failed",
+                    error=1,
+                    errlevel=2,
+                    stagestatus="异常终止",
+                    errormessage="MQTT/RabbitMQ 不支持离线导出",
+                    sql=raw_sql,
+                )
+            ]
+            execute_result.error = "MQTT/RabbitMQ 不支持离线导出"
+            execute_result.error_count = 1
+            return execute_result
+
         with tempfile.TemporaryDirectory() as temp_dir:
             # 获取系统配置
             config = SysConfig()
@@ -82,11 +102,10 @@ class OffLineDownLoad(EngineBase):
                 int(max_execution_time_str) if max_execution_time_str else 60
             )
             # 获取前端提交的 SQL 和其他工单信息
-            full_sql = workflow.sqlworkflowcontent.sql_content
+            full_sql = raw_sql
             full_sql = sqlparse.format(full_sql, strip_comments=True)
             full_sql = sqlparse.split(full_sql)[0]
             sql = full_sql.strip()
-            instance = workflow.instance
             execute_result = ReviewSet(full_sql=sql)
             check_engine = get_engine(instance=instance)
 
@@ -171,6 +190,20 @@ class OffLineDownLoad(EngineBase):
         db_name = getattr(workflow, "selected_db_name", workflow.db_name)
         check_result = ReviewSet(full_sql=full_sql)
         check_result.syntax_type = 3
+
+        if instance.db_type in MQ_EXPORT_UNSUPPORTED:
+            result = ReviewResult(
+                stage="自动审核失败",
+                errlevel=2,
+                stagestatus="检查未通过！",
+                errormessage="MQTT/RabbitMQ 不支持离线导出",
+                affected_rows=0,
+                sql=full_sql,
+            )
+            check_result.rows = [result]
+            check_result.error_count = 1
+            return check_result
+
         check_engine = get_engine(instance=instance)
         max_export_rows_str = config.get("max_export_rows", "10000")
         max_export_rows = int(max_export_rows_str) if max_export_rows_str else 10000
@@ -189,7 +222,7 @@ class OffLineDownLoad(EngineBase):
                 stage="自动审核失败",
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage=parse_error or "没有有效的查询语句",
+                errormessage=parse_error or _("没有有效的查询语句"),
                 affected_rows=0,
                 sql=full_sql,
             )
@@ -201,7 +234,7 @@ class OffLineDownLoad(EngineBase):
                 stage="自动审核失败",
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage="检测到多个查询语句，只能提交一个导出查询。",
+                errormessage=_("检测到多个查询语句，只能提交一个导出查询。"),
                 affected_rows=0,
                 sql=full_sql,
             )
@@ -236,7 +269,7 @@ class OffLineDownLoad(EngineBase):
                 stage="自动审核失败",
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage=query_check_info.get("msg") or "不支持的查询语法类型!",
+                errormessage=query_check_info.get("msg") or _("不支持的查询语法类型!"),
                 affected_rows=0,
                 sql=sql,
             )
@@ -309,7 +342,8 @@ class OffLineDownLoad(EngineBase):
             result = ReviewResult(
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage=f"导出数据行数({actual_rows_check})超过阈值({max_export_rows})。",
+                errormessage=_("导出数据行数(%(rows)s)超过阈值(%(limit)s)。")
+                % {"rows": actual_rows_check, "limit": max_export_rows},
                 affected_rows=actual_rows_check,
                 sql=sql,
             )
@@ -515,18 +549,18 @@ def offline_file_download(request):
     """
     workflow_id = request.GET.get("workflow_id", " ")
     if not str(workflow_id).isdigit():
-        return JsonResponse({"error": "参数错误，workflow_id必须为数字"}, status=400)
+        return JsonResponse({"error": _("参数错误，workflow_id必须为数字")}, status=400)
 
     try:
         workflow = SqlWorkflow.objects.get(id=workflow_id)
         file_name = workflow.file_name
         if not file_name:
-            return JsonResponse({"error": "该工单未生成下载文件"}, status=404)
+            return JsonResponse({"error": _("该工单未生成下载文件")}, status=404)
     except SqlWorkflow.DoesNotExist:
-        return JsonResponse({"error": "工单不存在"}, status=404)
+        return JsonResponse({"error": _("工单不存在")}, status=404)
 
     if ".." in file_name or "/" in file_name or "\\" in file_name:
-        return JsonResponse({"error": "非法的文件名"}, status=400)
+        return JsonResponse({"error": _("非法的文件名")}, status=400)
 
     action = "离线下载"
     extra_info = f"工单id：{workflow_id}，文件：{file_name}"
@@ -537,7 +571,7 @@ def offline_file_download(request):
     try:
         if not storage.exists(file_name):
             extra_info = extra_info + f"，error:文件不存在。"
-            return JsonResponse({"error": "文件不存在"}, status=404)
+            return JsonResponse({"error": _("文件不存在")}, status=404)
         elif storage.exists(file_name):
             if storage_type in ["sftp", "local"]:
                 # SFTP/LOCAL处理 - 直接提供文件流
@@ -555,7 +589,7 @@ def offline_file_download(request):
                     extra_info = extra_info + f"，error:{str(e)}"
                     logger.error(extra_info)
                     return JsonResponse(
-                        {"error": f"文件下载失败：请联系管理员。"}, status=500
+                        {"error": _("文件下载失败：请联系管理员。")}, status=500
                     )
 
             elif storage_type in ["s3c", "azure"]:
@@ -567,13 +601,13 @@ def offline_file_download(request):
                     extra_info = extra_info + f"，error:{str(e)}"
                     logger.error(extra_info)
                     return JsonResponse(
-                        {"error": f"文件下载失败：请联系管理员。"}, status=500
+                        {"error": _("文件下载失败：请联系管理员。")}, status=500
                     )
 
     except Exception as e:
         extra_info = extra_info + f"，error:{str(e)}"
         logger.error(extra_info)
-        return JsonResponse({"error": "内部错误，请联系管理员。"}, status=500)
+        return JsonResponse({"error": _("内部错误，请联系管理员。")}, status=500)
 
     finally:
         if request.method != "HEAD":

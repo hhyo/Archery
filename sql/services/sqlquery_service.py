@@ -1,4 +1,5 @@
 # -*- coding: UTF-8 -*-
+from django.utils.translation import gettext as _
 
 import datetime
 import logging
@@ -11,12 +12,33 @@ from django.db import close_old_connections, connection
 from common.config import SysConfig
 from common.utils.timer import FuncTimer
 from sql.engines import get_engine
+from sql.engines.mq_cli import parse_mqtt_line, redact_mq_credentials, split_mq_lines
 from sql.models import Instance, QueryLog
 from sql.query_privileges import query_priv_check
 from sql.utils.resource_group import user_instances
 from sql.utils.tasks import add_kill_conn_schedule, del_schedule
 
 logger = logging.getLogger("default")
+
+MQ_ASYNC_EXECUTE_HINT = "MQTT 的 sub 请使用异步接口 /api/v1/sqlquery/mq-jobs/"
+
+
+def _reject_sync_mq_long_wait(instance, sql_content):
+    """Block sync execute for the MQTT long-wait subscribe.
+
+    RabbitMQ only runs help on the query page, which is synchronous.
+    """
+    if getattr(instance, "db_type", None) != "mqtt":
+        return None
+    try:
+        lines = split_mq_lines(sql_content)
+        for line in lines:
+            if parse_mqtt_line(line).action == "sub":
+                return MQ_ASYNC_EXECUTE_HINT
+    except ValueError:
+        # Let query_check / engine surface parse errors.
+        return None
+    return None
 
 
 def execute_sql_query(
@@ -35,19 +57,19 @@ def execute_sql_query(
         limit_num = int(limit_num)
     except (TypeError, ValueError):
         result["status"] = 1
-        result["msg"] = "limit_num 非法"
+        result["msg"] = _("limit_num 非法")
         return result
 
     try:
         instance = user_instances(user).get(instance_name=instance_name)
     except Instance.DoesNotExist:
         result["status"] = 1
-        result["msg"] = "你所在组未关联该实例"
+        result["msg"] = _("你所在组未关联该实例")
         return result
 
     if None in [sql_content, db_name, instance_name, limit_num]:
         result["status"] = 1
-        result["msg"] = "页面提交参数可能为空"
+        result["msg"] = _("页面提交参数可能为空")
         return result
 
     priv_check = False
@@ -65,6 +87,12 @@ def execute_sql_query(
             return result
         sql_content = query_check_info["filtered_sql"]
 
+        sync_reject = _reject_sync_mq_long_wait(instance, sql_content)
+        if sync_reject:
+            result["status"] = 1
+            result["msg"] = sync_reject
+            return result
+
         priv_check_info = query_priv_check(
             user, instance, db_name, sql_content, limit_num
         )
@@ -78,15 +106,22 @@ def execute_sql_query(
         limit_num = 0 if re.match(r"^explain", sql_content.lower()) else limit_num
         sql_content = query_engine.filter_sql(sql=sql_content, limit_num=limit_num)
 
-        query_engine.get_connection(db_name=db_name)
-        thread_id = query_engine.thread_id
         max_execution_time = int(config.get("max_execution_time", 60))
-        if thread_id:
-            schedule_name = f"query-{time.time()}"
-            run_date = datetime.datetime.now() + datetime.timedelta(
-                seconds=max_execution_time
-            )
-            add_kill_conn_schedule(schedule_name, run_date, instance.id, thread_id)
+        # MQ engines open their own connection per command, and the only
+        # sync-allowed MQ query is `help`, which needs no broker connection.
+        # Skip the pre-connection so help does not leak a broker connection or
+        # fail when the broker is down.
+        if getattr(instance, "db_type", None) in ("mqtt", "rabbitmq"):
+            thread_id = None
+        else:
+            query_engine.get_connection(db_name=db_name)
+            thread_id = query_engine.thread_id
+            if thread_id:
+                schedule_name = f"query-{time.time()}"
+                run_date = datetime.datetime.now() + datetime.timedelta(
+                    seconds=max_execution_time
+                )
+                add_kill_conn_schedule(schedule_name, run_date, instance.id, thread_id)
         with FuncTimer() as timer:
             seconds_behind_master = query_engine.seconds_behind_master
             query_result = query_engine.query(
@@ -114,7 +149,9 @@ def execute_sql_query(
                 if masking_result.error:
                     if config.get("query_check"):
                         result["status"] = 1
-                        result["msg"] = f"数据脱敏异常：{masking_result.error}"
+                        result["msg"] = _("数据脱敏异常：%(error)s") % {
+                            "error": masking_result.error
+                        }
                     else:
                         logger.warning(
                             "数据脱敏异常，按照配置放行，查询语句：%s，错误信息：%s",
@@ -129,7 +166,9 @@ def execute_sql_query(
                 logger.error(traceback.format_exc())
                 if config.get("query_check"):
                     result["status"] = 1
-                    result["msg"] = f"数据脱敏异常，请联系管理员，错误信息：{msg}"
+                    result["msg"] = _(
+                        "数据脱敏异常，请联系管理员，错误信息：%(error)s"
+                    ) % {"error": msg}
                 else:
                     logger.warning(
                         "数据脱敏异常，按照配置放行，查询语句：%s，错误信息：%s",
@@ -152,12 +191,24 @@ def execute_sql_query(
         else:
             effect_row = 0
 
+        # Redact any broker password the user typed into an MQ command before
+        # persisting to the audit log, mirroring the async job path. The
+        # connection credentials are ignored for execution (the instance's
+        # saved credentials are used), so they must not leak into query
+        # history / audit views.
+        if getattr(instance, "db_type", None) in ("mqtt", "rabbitmq"):
+            sqllog = "\n".join(
+                redact_mq_credentials(line, instance.db_type)
+                for line in split_mq_lines(sql_content)
+            )
+        else:
+            sqllog = sql_content
         QueryLog.objects.create(
             username=user.username,
             user_display=user.display,
             db_name=db_name,
             instance_name=instance.instance_name,
-            sqllog=sql_content,
+            sqllog=sqllog,
             effect_row=effect_row,
             cost_time=query_result.query_time,
             priv_check=priv_check,
@@ -165,11 +216,19 @@ def execute_sql_query(
             masking=query_result.is_masked,
         )
     except Exception as e:
+        try:
+            if getattr(instance, "db_type", None) in ("mqtt", "rabbitmq"):
+                sql_content = "\n".join(
+                    redact_mq_credentials(line, instance.db_type)
+                    for line in split_mq_lines(sql_content)
+                )
+        except Exception:
+            pass
         logger.error(
             "查询异常报错，查询语句：%s，错误信息：%s",
             sql_content,
             traceback.format_exc(),
         )
         result["status"] = 1
-        result["msg"] = f"查询异常报错，错误信息：{e}"
+        result["msg"] = _("查询异常报错，错误信息：%(error)s") % {"error": e}
     return result
