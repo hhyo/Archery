@@ -706,24 +706,36 @@ def test_query_masking_rejects_untraceable_projection(masking_rules, sql, error)
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    "sql",
+    "sql,columns,rows",
     [
-        "SELECT device_id, temperature FROM sensor WHERE owner_phone = '1' "
-        "ORDER BY owner_phone",
-        "SELECT device_id FROM sensor WHERE device_id IN "
-        "(SELECT device_id FROM sensor WHERE owner_phone IS NOT NULL)",
-        "SELECT date_bin(1h, time) AS t, avg(temperature) FROM sensor GROUP BY 1",
+        (
+            "SELECT device_id, temperature FROM sensor WHERE owner_phone = '1' "
+            "ORDER BY owner_phone",
+            ["device_id", "temperature"],
+            [("a", 1)],
+        ),
+        (
+            "SELECT device_id FROM sensor WHERE device_id IN "
+            "(SELECT device_id FROM sensor WHERE owner_phone IS NOT NULL)",
+            ["device_id"],
+            [("a",)],
+        ),
+        (
+            "SELECT date_bin(1h, time) AS t, avg(temperature) FROM sensor GROUP BY 1",
+            ["t", "avg"],
+            [(1, 2.5)],
+        ),
     ],
 )
 def test_query_masking_reports_no_hit_when_masked_column_not_returned(
-    masking_rules, sql
+    masking_rules, sql, columns, rows
 ):
-    resultset = ResultSet(column_list=["device_id", "temperature"], rows=[("a", 1)])
+    resultset = ResultSet(column_list=columns, rows=rows)
 
     result = masking_rules.query_masking(db_name="demo", sql=sql, resultset=resultset)
 
     assert not result.error
-    assert result.rows == [("a", 1)]
+    assert result.rows == rows
     assert result.is_masked is False
     assert result.mask_rule_hit is False
 
@@ -1127,30 +1139,34 @@ CROSS_DATABASE_QUERIES = [
     pytest.param(
         "SELECT device_id FROM sensor WHERE device_id IN "
         "(SELECT device_id FROM private_db.sensor)",
+        "SN-****01",
         id="where-in-subquery",
     ),
     pytest.param(
         "SELECT device_id FROM sensor WHERE device_id IN "
         "(WITH p AS (SELECT device_id FROM private_db.sensor) "
         "SELECT device_id FROM p)",
+        "SN-****01",
         id="cte-in-subquery",
     ),
     pytest.param(
         "SELECT device_id FROM (SELECT device_id FROM private_db.sensor) t",
+        RAW_DEVICE_ID,
         id="derived-table",
     ),
     pytest.param(
         "SELECT device_id FROM sensor WHERE EXISTS "
         "(SELECT 1 FROM private_db.sensor)",
+        "SN-****01",
         id="exists-subquery",
     ),
 ]
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("sql", CROSS_DATABASE_QUERIES)
+@pytest.mark.parametrize("sql,expected", CROSS_DATABASE_QUERIES)
 def test_query_api_normal_user_cannot_read_unauthorized_database_in_subquery(
-    iotdb_normal_query_api, sql
+    iotdb_normal_query_api, sql, expected
 ):
     response, session = _post_iotdb_query(
         iotdb_normal_query_api,
@@ -1167,9 +1183,9 @@ def test_query_api_normal_user_cannot_read_unauthorized_database_in_subquery(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("sql", CROSS_DATABASE_QUERIES)
+@pytest.mark.parametrize("sql,expected", CROSS_DATABASE_QUERIES)
 def test_query_api_normal_user_reads_cross_database_when_both_granted(
-    iotdb_normal_query_api, normal_user, sql
+    iotdb_normal_query_api, normal_user, sql, expected
 ):
     _grant_database(normal_user, "private_db")
 
@@ -1182,7 +1198,8 @@ def test_query_api_normal_user_reads_cross_database_when_both_granted(
 
     body = response.json()
     assert body["status"] == 0, body["msg"]
-    assert body["data"]["rows"] == [["SN-****01"]]
+    # 脱敏规则按源表生效：只有 demo.sensor 的 device_id 配置了脱敏。
+    assert body["data"]["rows"] == [[expected]]
     session.execute_query_statement.assert_called_once()
     # 两个库中较小的行数限制生效。
     assert session.execute_query_statement.call_args[0][0].endswith("LIMIT 50")
@@ -1193,8 +1210,10 @@ def test_query_api_rejects_backslash_escape_cross_database_bypass(
     iotdb_normal_query_api,
 ):
     sql = (
-        "SELECT device_id FROM sensor WHERE device_id = '' OR device_id IN "
-        "(SELECT device_id FROM private_db.sensor) OR device_id = 'x' -- '"
+        "SELECT device_id FROM sensor WHERE device_id = '"
+        + chr(92)
+        + "' OR device_id IN (SELECT device_id FROM private_db.sensor) "
+        "OR device_id = 'x' -- '"
     )
     response, session = _post_iotdb_query(
         iotdb_normal_query_api,
@@ -1461,7 +1480,7 @@ def test_query_masking_rejects_wildcard_with_rename(masking_rules, sql):
 
 @pytest.mark.django_db
 def test_query_masking_allows_expression_without_masked_column(masking_rules):
-    resultset = ResultSet(column_list=["n"], rows=[(3,)])
+    resultset = ResultSet(column_list=["n", "avg"], rows=[(3, 21.5)])
 
     result = masking_rules.query_masking(
         db_name="demo",
@@ -1470,7 +1489,7 @@ def test_query_masking_allows_expression_without_masked_column(masking_rules):
     )
 
     assert not result.error
-    assert result.rows == [(3,)]
+    assert result.rows == [(3, 21.5)]
     assert result.is_masked is False
     assert result.mask_rule_hit is False
 
@@ -1560,3 +1579,499 @@ def test_query_masking_propagates_qualified_column_alias(masking_rules):
     assert not result.error
     assert result.rows == [("138****5678",)]
     assert result.is_masked is True
+
+
+@patch.object(IoTDBEngine, "query")
+def test_query_databases_resolves_table_alias_instead_of_database(mock_query, engine):
+    assert engine.query_databases(
+        "demo", "SELECT private_db.device_id FROM sensor AS private_db"
+    ) == ["demo"]
+    assert engine.query_databases(
+        "demo", 'SELECT "private_db".device_id FROM sensor "private_db"'
+    ) == ["demo"]
+    mock_query.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_query_api_allows_table_alias_with_database_name(iotdb_normal_query_api):
+    response, session = _post_iotdb_query(
+        iotdb_normal_query_api,
+        "SELECT private_db.device_id FROM sensor AS private_db",
+        ["device_id"],
+        [[Field(TSDataType.STRING, RAW_DEVICE_ID.encode())]],
+    )
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [["SN-****01"]]
+    assert "无private_db" not in response.content.decode()
+    session.execute_query_statement.assert_called_once()
+    assert session.execute_query_statement.call_args[0][0].startswith(
+        "SELECT private_db.device_id FROM sensor AS private_db"
+    )
+
+
+@pytest.fixture
+def cross_table_masking_rules(db):
+    from sql.models import DataMaskingColumns, DataMaskingRules, Instance
+
+    instance = Instance.objects.create(
+        instance_name="iotdb_cross_table_masking",
+        type="slave",
+        db_type="iotdb",
+        host="iotdb-host",
+        port=6667,
+        user="root",
+        password="root",
+    )
+    DataMaskingRules.objects.create(
+        rule_type=1, rule_regex="(.{3})(.*)(.{4})", hide_group=2
+    )
+    DataMaskingRules.objects.create(
+        rule_type=6, rule_regex="(.{3})(.*)(.{2})", hide_group=2
+    )
+    for schema, table, rule_type in (
+        ("demo", "sensor_a", 1),
+        ("demo", "sensor_b", 6),
+        ("private_db", "sensor", 6),
+    ):
+        DataMaskingColumns.objects.create(
+            rule_type=rule_type,
+            active=True,
+            instance=instance,
+            table_schema=schema,
+            table_name=table,
+            column_name="owner_phone",
+        )
+    DataMaskingColumns.objects.create(
+        rule_type=1,
+        active=True,
+        instance=instance,
+        table_schema="demo",
+        table_name="sensor_b",
+        column_name="device_id",
+    )
+    return IoTDBEngine(instance=instance)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql,column,value,expected",
+    [
+        pytest.param(
+            "SELECT owner_phone FROM sensor_a",
+            "owner_phone",
+            "13812345678",
+            "138****5678",
+            id="table-a",
+        ),
+        pytest.param(
+            "SELECT b.owner_phone FROM sensor_b b",
+            "owner_phone",
+            "13812345678",
+            "138****78",
+            id="table-b-alias",
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM private_db.sensor",
+            "owner_phone",
+            "13812345678",
+            "138****78",
+            id="other-database-same-table-name",
+        ),
+        pytest.param(
+            'SELECT "private_db".device_id FROM sensor_b AS "private_db"',
+            "device_id",
+            "SN-7788990001",
+            "SN-****0001",
+            id="alias-named-like-database",
+        ),
+    ],
+)
+def test_query_masking_resolves_rules_by_source_table(
+    cross_table_masking_rules, sql, column, value, expected
+):
+    resultset = ResultSet(column_list=[column], rows=[(value,)])
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo", sql=sql, resultset=resultset
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [(expected,)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_masking_masks_each_join_column_with_its_table_rule(
+    cross_table_masking_rules,
+):
+    resultset = ResultSet(
+        column_list=["owner_phone", "owner_phone"],
+        rows=[("13812345678", "13812345678")],
+    )
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT a.owner_phone, b.owner_phone FROM sensor_a a "
+        "JOIN sensor_b b ON a.device_id = b.device_id",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678", "138****78")]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql,message",
+    [
+        pytest.param(
+            "SELECT owner_phone FROM sensor_a a JOIN sensor_b b "
+            "ON a.device_id = b.device_id",
+            "脱敏规则不唯一",
+            id="different-rules",
+        ),
+        pytest.param(
+            "SELECT owner_phone FROM sensor_b b JOIN ("
+            "SELECT device_id FROM sensor_b) t ON b.device_id = t.device_id",
+            "无法确定",
+            id="one-side-unmasked",
+        ),
+    ],
+)
+def test_query_masking_rejects_ambiguous_source_in_join(
+    cross_table_masking_rules, sql, message
+):
+    resultset = ResultSet(column_list=["owner_phone"], rows=[("13812345678",)])
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo", sql=sql, resultset=resultset
+    )
+
+    assert message in result.error
+
+
+@pytest.mark.django_db
+def test_query_masking_show_devices_uses_source_table_rule(
+    cross_table_masking_rules,
+):
+    resultset = ResultSet(
+        column_list=["device_id", "owner_phone"], rows=[("a", "13812345678")]
+    )
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo",
+        sql="SHOW DEVICES FROM sensor_b",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("a", "138****78")]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_masking_wildcard_uses_each_source_table_rule(
+    cross_table_masking_rules,
+):
+    resultset = ResultSet(
+        column_list=["device_id", "owner_phone", "temperature"],
+        rows=[("SN-7788990001", "13812345678", 21.5)],
+    )
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT * FROM sensor_a",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("SN-7788990001", "138****5678", 21.5)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_masking_derived_table_keeps_source_table_rule(
+    cross_table_masking_rules,
+):
+    resultset = ResultSet(column_list=["phone"], rows=[("13812345678",)])
+
+    result = cross_table_masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT phone FROM (SELECT owner_phone AS phone FROM sensor_b) t",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****78",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_api_masks_join_columns_with_different_table_rules(iotdb_query_api):
+    from sql.models import DataMaskingColumns, Instance
+
+    client, _ = iotdb_query_api
+    instance = Instance.objects.get(instance_name="iotdb_masking_ins")
+    DataMaskingColumns.objects.create(
+        rule_type=1,
+        active=True,
+        instance=instance,
+        table_schema="demo",
+        table_name="sensor_a",
+        column_name="owner_phone",
+    )
+    DataMaskingColumns.objects.create(
+        rule_type=6,
+        active=True,
+        instance=instance,
+        table_schema="demo",
+        table_name="sensor_b",
+        column_name="owner_phone",
+    )
+    phone = Field(TSDataType.STRING, RAW_OWNER_PHONE.encode())
+
+    response, _ = _post_iotdb_query(
+        client,
+        "SELECT a.owner_phone, b.owner_phone FROM sensor_a a "
+        "JOIN sensor_b b ON a.device_id = b.device_id",
+        ["owner_phone", "owner_phone"],
+        [[phone, phone]],
+    )
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [["138****5678", "138****78"]]
+    assert body["data"]["is_masked"] is True
+    assert RAW_OWNER_PHONE not in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_query_api_show_devices_uses_source_table_rules(iotdb_query_api):
+    from sql.models import DataMaskingColumns, Instance
+
+    client, _ = iotdb_query_api
+    instance = Instance.objects.get(instance_name="iotdb_masking_ins")
+    DataMaskingColumns.objects.create(
+        rule_type=6,
+        active=True,
+        instance=instance,
+        table_schema="demo",
+        table_name="sensor_b",
+        column_name="owner_phone",
+    )
+
+    response, _ = _post_iotdb_query(
+        client,
+        "SHOW DEVICES FROM sensor_b",
+        ["device_id", "owner_phone"],
+        [
+            [
+                Field(TSDataType.STRING, b"tagA"),
+                Field(TSDataType.STRING, RAW_OWNER_PHONE.encode()),
+            ]
+        ],
+    )
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [["tagA", "138****78"]]
+    assert body["data"]["is_masked"] is True
+    assert RAW_OWNER_PHONE not in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_query_api_rejects_unqualified_column_across_tables(iotdb_query_api):
+    from sql.models import DataMaskingColumns, Instance
+
+    client, _ = iotdb_query_api
+    instance = Instance.objects.get(instance_name="iotdb_masking_ins")
+    DataMaskingColumns.objects.create(
+        rule_type=6,
+        active=True,
+        instance=instance,
+        table_schema="demo",
+        table_name="sensor_b",
+        column_name="owner_phone",
+    )
+    phone = Field(TSDataType.STRING, RAW_OWNER_PHONE.encode())
+
+    response, _ = _post_iotdb_query(
+        client,
+        "SELECT owner_phone FROM sensor_a a JOIN sensor_b b "
+        "ON a.device_id = b.device_id",
+        ["owner_phone"],
+        [[phone]],
+    )
+
+    body = response.json()
+    assert body["status"] == 1
+    assert body["msg"].startswith("数据脱敏异常")
+    assert body["data"] == {}
+    assert RAW_OWNER_PHONE not in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_query_masking_uses_source_rule_when_alias_matches_other_column(
+    masking_rules,
+):
+    from sql.models import DataMaskingColumns, DataMaskingRules
+
+    DataMaskingRules.objects.get_or_create(
+        rule_type=6,
+        defaults={"rule_regex": "(.{3})(.*)(.{2})", "hide_group": 2},
+    )
+    DataMaskingColumns.objects.create(
+        rule_type=6,
+        active=True,
+        instance=masking_rules.instance,
+        table_schema="demo",
+        table_name="sensor",
+        column_name="device_id",
+    )
+    resultset = ResultSet(column_list=["device_id"], rows=[("13812345678",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT owner_phone AS device_id FROM sensor",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678",)]
+    assert result.is_masked is True
+
+    resultset = ResultSet(column_list=["owner_phone"], rows=[("SN-7788990001",)])
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT device_id AS owner_phone FROM sensor",
+        resultset=resultset,
+    )
+    assert not result.error, result.error
+    assert result.rows == [("SN-****01",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_masking_keeps_table_scoped_contact_rules_distinct(masking_rules):
+    from sql.models import DataMaskingColumns, DataMaskingRules
+
+    DataMaskingRules.objects.create(
+        rule_type=99,
+        rule_regex=r"^(.+)@(.+)$",
+        hide_group=1,
+    )
+    DataMaskingColumns.objects.create(
+        rule_type=99,
+        active=True,
+        instance=masking_rules.instance,
+        table_schema="demo",
+        table_name="other_table",
+        column_name="contact",
+    )
+    DataMaskingColumns.objects.create(
+        rule_type=1,
+        active=True,
+        instance=masking_rules.instance,
+        table_schema="demo",
+        table_name="sensor",
+        column_name="contact",
+    )
+    resultset = ResultSet(column_list=["contact"], rows=[("13812345678",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT contact FROM sensor",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+def test_query_masking_builtin_rule_100_masks_by_value_length(masking_rules):
+    from sql.models import DataMaskingColumns, DataMaskingRules
+
+    DataMaskingRules.objects.create(
+        rule_type=100,
+        rule_regex=r"^([\s\S]{0,}?)([\s\S]{0,}?)([\s\S]{0,}?)$",
+        hide_group=2,
+    )
+    DataMaskingColumns.objects.create(
+        rule_type=100,
+        active=True,
+        instance=masking_rules.instance,
+        table_schema="demo",
+        table_name="sensor",
+        column_name="remark",
+    )
+    resultset = ResultSet(column_list=["remark"], rows=[("13812345678",), ("abcdef",)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT remark FROM sensor",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678",), ("ab**ef",)]
+    assert result.is_masked is True
+    assert "13812345678" not in str(result.rows)
+
+
+@pytest.mark.django_db
+def test_query_api_builtin_rule_100_never_returns_raw_value(iotdb_query_api):
+    from sql.models import DataMaskingColumns, DataMaskingRules, Instance
+
+    client, _ = iotdb_query_api
+    instance = Instance.objects.get(instance_name="iotdb_masking_ins")
+    DataMaskingRules.objects.create(
+        rule_type=100,
+        rule_regex=r"^([\s\S]{0,}?)([\s\S]{0,}?)([\s\S]{0,}?)$",
+        hide_group=2,
+    )
+    DataMaskingColumns.objects.create(
+        rule_type=100,
+        active=True,
+        instance=instance,
+        table_schema="demo",
+        table_name="sensor",
+        column_name="remark",
+    )
+
+    response, _ = _post_iotdb_query(
+        client,
+        "SELECT remark FROM sensor",
+        ["remark"],
+        [[Field(TSDataType.STRING, RAW_OWNER_PHONE.encode())]],
+    )
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [["138****5678"]]
+    assert RAW_OWNER_PHONE not in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_query_api_source_rule_wins_when_alias_matches_other_masked_column(
+    iotdb_query_api,
+):
+    client, _ = iotdb_query_api
+    phone = Field(TSDataType.STRING, RAW_OWNER_PHONE.encode())
+
+    response, _ = _post_iotdb_query(
+        client,
+        "SELECT owner_phone AS device_id FROM sensor",
+        ["device_id"],
+        [[phone]],
+    )
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [["138****5678"]]
+    assert body["data"]["is_masked"] is True
+    assert RAW_OWNER_PHONE not in response.content.decode()
