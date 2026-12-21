@@ -1,8 +1,103 @@
 from pytest_mock import MockFixture
 from unittest.mock import Mock
+import pytest
 
 from sql.engines.doris import DorisEngine
 from sql.engines.models import ResultSet
+
+
+def test_doris_replication_status_preserves_connection(mocker: MockFixture):
+    engine = DorisEngine.__new__(DorisEngine)
+    connection = Mock()
+    engine.conn = connection
+    mock_query = mocker.patch.object(engine, "query")
+    mock_close = mocker.patch.object(engine, "close")
+
+    assert engine.seconds_behind_master is None
+
+    assert engine.conn is connection
+    mock_query.assert_not_called()
+    mock_close.assert_not_called()
+    connection.close.assert_not_called()
+
+
+def test_doris_query_keeps_selected_database(mocker: MockFixture):
+    # Follow query.py: select the database, read replication lag, then query.
+    engine = DorisEngine.__new__(DorisEngine)
+    engine.conn = None
+    engine.host = "localhost"
+    engine.port = 9030
+    engine.user = "reader"
+    engine.password = "password"
+    engine.instance = Mock(charset="utf8mb4")
+    connection = Mock()
+    connection.get_server_info.return_value = "5.7.99"
+    cursor = connection.cursor.return_value
+    cursor.description = [("count(1)", 8)]
+    cursor.fetchall.return_value = ((42,),)
+    cursor.execute.return_value = 1
+    connect = mocker.patch("sql.engines.mysql.MySQLdb.connect", return_value=connection)
+
+    engine.get_connection(db_name="test_db")
+    assert engine.seconds_behind_master is None
+    result = engine.query(db_name="test_db", sql="select count(1) from test_table")
+
+    assert result.error is None
+    assert result.rows == ((42,),)
+    connect.assert_called_once()
+    assert connect.call_args.kwargs["db"] == "test_db"
+    assert cursor.execute.call_args_list == [
+        mocker.call("set session max_execution_time=0;"),
+        mocker.call("select count(1) from test_table", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "version_string, expected",
+    [
+        ("tencent-cdw-doris-3.0.9-f635ac3-2604131", (3, 0, 9)),
+        ("doris-2.1.11-rc01-97b77e6cda", (2, 1, 11)),
+        ("doris-10.20.30-beta", (10, 20, 30)),
+        ("3.0.9", (3, 0, 9)),
+        ("doris-3.0.9+build123", (3, 0, 9)),
+    ],
+)
+@pytest.mark.parametrize("columns", [["Version", "Status"], None])
+def test_doris_cloud_version_no_db(mocker, version_string, expected, columns):
+    # Only exercise metadata parsing; bypass configuration and connection setup.
+    engine = object.__new__(DorisEngine)
+    query = mocker.patch.object(
+        engine,
+        "query",
+        return_value=ResultSet(rows=[(version_string, "Yes")], column_list=columns),
+    )
+
+    assert engine.server_version == expected
+    query.assert_called_once_with(sql="show frontends")
+
+
+@pytest.mark.parametrize(
+    "version_string",
+    ["", "Yes", "doris-cdw", "doris-3.0", "doris-3.x.9", "doris-3.0.9oops"],
+)
+def test_doris_invalid_version_no_db(mocker, version_string):
+    engine = object.__new__(DorisEngine)
+    mocker.patch.object(
+        engine,
+        "query",
+        return_value=ResultSet(rows=[(version_string,)], column_list=["Version"]),
+    )
+
+    with pytest.raises(ValueError, match="Unexpected version format"):
+        _ = engine.server_version
+
+
+def test_doris_empty_frontends_no_db(mocker):
+    engine = object.__new__(DorisEngine)
+    mocker.patch.object(engine, "query", return_value=ResultSet(rows=[]))
+
+    with pytest.raises(ValueError, match="No frontend information returned"):
+        _ = engine.server_version
 
 
 def test_doris_server_info(db_instance, mocker: MockFixture):

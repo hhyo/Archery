@@ -65,6 +65,8 @@ env = environ.Env(
             "opensearch",
             "memcached",
             "tdengine",
+            "mqtt",
+            "rabbitmq",
         ],
     ),
     ENABLED_NOTIFIERS=(
@@ -119,6 +121,8 @@ AVAILABLE_ENGINES = {
     "opensearch": {"path": "sql.engines.elasticsearch:OpenSearchEngine"},
     "memcached": {"path": "sql.engines.memcached:MemcachedEngine"},
     "tdengine": {"path": "sql.engines.tdengine:TDengineEngine"},
+    "mqtt": {"path": "sql.engines.mqtt:MqttEngine"},
+    "rabbitmq": {"path": "sql.engines.rabbitmq:RabbitmqEngine"},
 }
 
 ENABLED_NOTIFIERS = env("ENABLED_NOTIFIERS")
@@ -148,6 +152,7 @@ INSTALLED_APPS = (
 
 MIDDLEWARE = (
     "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.locale.LocaleMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -182,6 +187,9 @@ WSGI_APPLICATION = "archery.wsgi.application"
 
 # Internationalization
 LANGUAGE_CODE = "zh-hans"
+LANGUAGES = [("zh-hans", "简体中文"), ("en", "English")]
+LANGUAGE_COOKIE_AGE = 60 * 60 * 24 * 365
+LANGUAGE_COOKIE_SAMESITE = "Lax"
 
 TIME_ZONE = "Asia/Shanghai"
 
@@ -256,6 +264,11 @@ Q_CLUSTER = {
     "workers": env("Q_CLUISTER_WORKERS", default=4),
     "recycle": 500,
     "timeout": env("Q_CLUISTER_TIMEOUT", default=60),
+    # NOTE: do NOT raise the cluster `retry` to accommodate long MQ jobs — it is
+    # cluster-wide and would delay the retry of every other task (SQL workflows,
+    # notifications, …) by ~70 minutes after a worker failure. Long MQ jobs are
+    # instead protected against django-q re-queue / duplicate execution by an
+    # atomic idempotency lock in run_mq_query_job.
     "compress": True,
     "cpu_affinity": 1,
     "save_limit": 0,
