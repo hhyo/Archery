@@ -7393,6 +7393,28 @@ msgstr "You already have full access to database %(db)s on instance %(instance)s
 msgid "你已拥有%(instance)s实例%(db)s.%(table)s表的查询权限，不能重复申请"
 msgstr "You already have query access to table %(db)s.%(table)s on instance %(instance)s; a duplicate request is not allowed."
 
+#: sql/models.py
+msgid "客户端证书"
+msgstr "Client certificate"
+
+#: sql/models.py
+msgid "客户端密钥"
+msgstr "Client key"
+
+#: sql/models.py
+msgid "CA证书"
+msgstr "CA certificate"
+
+#: common/templates/config.html
+msgctxt "configuration"
+msgid "MQTT sub 异步查询等待时长，单位秒，默认60"
+msgstr "How long an MQTT sub query waits for messages, in seconds (default 60)"
+
+#: common/templates/config.html
+msgctxt "configuration"
+msgid "MQTT sub 异步查询等待时长上限，单位秒，默认且最大3600"
+msgstr "Maximum wait for an MQTT sub query, in seconds (default and maximum 3600)"
+
 #: sql/templates/server_time_hint.html
 msgid "浏览器当地时间"
 msgstr "Your local time"
