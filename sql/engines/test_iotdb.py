@@ -155,11 +155,14 @@ def test_query_check_accepts_read_only_statements(engine):
     for sql in [
         "select * from sensor",
         "/* query */ SHOW TABLES;",
+        "show databases",
+        "SHOW DEVICES FROM sensor WHERE device_id = 'd1'",
         "DESC sensor;",
         "describe sensor",
+        'DESCRIBE "sensor"',
     ]:
         result = engine.query_check(db_name="demo", sql=sql)
-        assert result["bad_query"] is False
+        assert result["bad_query"] is False, sql
 
 
 def test_query_check_strips_comments_and_extra_statements(engine):
@@ -170,6 +173,35 @@ def test_query_check_strips_comments_and_extra_statements(engine):
 
     assert result["bad_query"] is False
     assert result["filtered_sql"] == "SELECT time FROM sensor"
+
+
+# 运维/管理类 SHOW 与系统库查询：首版不对普通查询开放。
+ADMIN_STATEMENTS = [
+    "SHOW CLUSTER",
+    "SHOW CLUSTER DETAILS",
+    "SHOW QUERIES",
+    "SHOW REGIONS",
+    "SHOW DATANODES",
+    "SHOW CONFIGNODES",
+    "SHOW VARIABLES",
+    "SHOW USERS",
+    "LIST USER",
+    "SHOW CURRENT_USER",
+    "SHOW CURRENT_SQL_DIALECT",
+    "SHOW FUNCTIONS",
+    "SHOW PIPES",
+    "SHOW TOPICS",
+    "SHOW SUBSCRIPTIONS",
+    "SHOW CREATE TABLE sensor",
+    "SHOW TABLES DETAILS",
+    "SHOW TABLES FROM other_db",
+    "SHOW DEVICES",
+    "DESC other_db.sensor",
+    "SELECT * FROM information_schema.queries",
+    'SELECT * FROM "information_schema"."configurations"',
+    "SELECT * FROM sensor WHERE device_id IN "
+    "(SELECT query_id FROM information_schema.current_queries)",
+]
 
 
 @pytest.mark.parametrize(
@@ -184,13 +216,35 @@ def test_query_check_strips_comments_and_extra_statements(engine):
         "use demo",
         "",
         "-- only a comment\n",
-    ],
+    ]
+    + ADMIN_STATEMENTS,
 )
 def test_query_check_rejects_non_read_only_or_empty_sql(engine, sql):
     result = engine.query_check(db_name="demo", sql=sql)
 
     assert result["bad_query"] is True
     assert result["msg"]
+
+
+@pytest.mark.parametrize("db_name", ["information_schema", "INFORMATION_SCHEMA"])
+def test_query_check_rejects_system_database_context(engine, db_name):
+    result = engine.query_check(db_name=db_name, sql="SELECT * FROM queries")
+
+    assert result["bad_query"] is True
+    assert "系统库" in result["msg"]
+
+
+@pytest.mark.parametrize("sql", ADMIN_STATEMENTS)
+@patch("sql.engines.iotdb.TableSession")
+def test_query_rejects_admin_statements(mock_table_session, engine, sql):
+    mock_table_session.return_value.execute_query_statement.return_value = FakeDataSet(
+        ["value"], []
+    )
+
+    result = engine.query(db_name="demo", sql=sql)
+
+    assert result.error
+    mock_table_session.assert_not_called()
 
 
 def test_query_check_marks_select_star(engine):
@@ -764,3 +818,102 @@ def test_query_api_rejects_result_when_masking_rule_fails(
     assert body["data"] == {}
     assert RAW_DEVICE_ID not in response.content.decode()
     assert RAW_OWNER_PHONE not in response.content.decode()
+
+
+# ---------------------------------------------------------------------------
+# 非管理员查询用户：资源组 + query_submit 权限 + 库级查询权限，
+# 确认正常查表、查设备不受影响，管理类命令不开放。
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def iotdb_normal_query_api(iotdb_query_api, normal_user):
+    from datetime import date, timedelta
+
+    from django.contrib.auth.models import Permission
+    from rest_framework.test import APIClient
+
+    from sql.models import Instance, QueryPrivileges, ResourceGroup
+
+    instance = Instance.objects.get(instance_name="iotdb_masking_ins")
+    group = ResourceGroup.objects.create(group_name="iotdb_query_group")
+    instance.resource_group.add(group)
+    normal_user.resource_group.add(group)
+    normal_user.user_permissions.add(Permission.objects.get(codename="query_submit"))
+    QueryPrivileges.objects.create(
+        user_name=normal_user.username,
+        user_display=normal_user.display,
+        instance=instance,
+        db_name="demo",
+        table_name="",
+        valid_date=date.today() + timedelta(days=1),
+        limit_num=100,
+        priv_type=1,
+    )
+    assert not normal_user.is_superuser
+    assert not normal_user.has_perm("sql.query_all_instances")
+    client = APIClient()
+    client.force_authenticate(user=normal_user)
+    return client
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sql,columns,rows,expected_row", MASKING_QUERY_CASES)
+def test_query_api_normal_user_queries_table_and_devices(
+    iotdb_normal_query_api, sql, columns, rows, expected_row
+):
+    response, session = _post_iotdb_query(iotdb_normal_query_api, sql, columns, rows)
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["rows"] == [expected_row]
+    assert body["data"]["is_masked"] is True
+    assert RAW_DEVICE_ID not in response.content.decode()
+    assert RAW_OWNER_PHONE not in response.content.decode()
+    session.execute_query_statement.assert_called_once()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql,columns,rows",
+    [
+        (
+            "SHOW TABLES",
+            ["TableName", "TTL(ms)"],
+            [[Field(TSDataType.STRING, b"sensor"), Field(TSDataType.STRING, b"INF")]],
+        ),
+        (
+            "DESC sensor",
+            ["ColumnName", "DataType", "Category"],
+            [
+                [
+                    Field(TSDataType.STRING, b"device_id"),
+                    Field(TSDataType.STRING, b"STRING"),
+                    Field(TSDataType.STRING, b"TAG"),
+                ]
+            ],
+        ),
+    ],
+    ids=["show-tables", "desc"],
+)
+def test_query_api_normal_user_reads_metadata(
+    iotdb_normal_query_api, sql, columns, rows
+):
+    response, session = _post_iotdb_query(iotdb_normal_query_api, sql, columns, rows)
+
+    body = response.json()
+    assert body["status"] == 0, body["msg"]
+    assert body["data"]["column_list"] == columns
+    session.execute_query_statement.assert_called_once()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sql", ADMIN_STATEMENTS)
+def test_query_api_normal_user_cannot_run_admin_statements(iotdb_normal_query_api, sql):
+    response, session = _post_iotdb_query(iotdb_normal_query_api, sql, ["value"], [])
+
+    body = response.json()
+    assert body["status"] == 1
+    assert body["msg"]
+    assert body["data"] == {}
+    session.execute_query_statement.assert_not_called()

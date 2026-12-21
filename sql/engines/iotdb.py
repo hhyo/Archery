@@ -24,7 +24,20 @@ class IoTDBEngine(EngineBase):
     _DEFAULT_FETCH_SIZE = 5000
     _CONNECTION_TIMEOUT_MS = 10000
     _SYSTEM_DATABASES = {"information_schema", "__internal"}
-    _READ_ONLY_RE = re.compile(r"^(?:select|show|desc|describe)\b", re.I)
+    # 只开放查询页实际用到的元数据命令。SHOW CLUSTER、SHOW QUERIES、SHOW REGIONS 等
+    # 是管理员查看运行信息的命令，不属于普通查询。SHOW TABLES 和 DESC 只作用于当前
+    # 选择的库，避免绕过按库授权查看其他库的结构。
+    _READ_ONLY_RE = re.compile(
+        r"^(?:select\b"
+        r'|desc(?:ribe)?\s+(?:"(?:[^"]|"")+"|[^\s".]+)$'
+        r"|show\s+databases$"
+        r"|show\s+tables$"
+        r"|show\s+devices\s+from\s)",
+        re.I,
+    )
+    _SYSTEM_DATABASE_RE = re.compile(
+        r'(?<![\w"])"?(?:information_schema|__internal)"?\s*\.', re.I
+    )
     _SELECT_RE = re.compile(r"^select\b", re.I)
     # SHOW DEVICES 会返回 TAG/ATTRIBUTE 值，必须与 SELECT 一样进入列脱敏。
     _MASKABLE_SQL_RE = re.compile(r"^(?:select|show\s+devices)\b", re.I)
@@ -105,7 +118,7 @@ class IoTDBEngine(EngineBase):
     def _row_to_tuple(self, row):
         return tuple(self._field_value(field) for field in row.get_fields() or [])
 
-    def _read_only_statement(self, sql):
+    def _read_only_statement(self, sql, db_name=None):
         try:
             sql = sqlparse.format(sql or "", strip_comments=True)
             statements = sqlparse.split(sql)
@@ -117,12 +130,24 @@ class IoTDBEngine(EngineBase):
         if not statement:
             return "", "没有有效的SQL语句"
         if not self._READ_ONLY_RE.match(statement):
-            return "", "仅支持 SELECT、SHOW、DESC、DESCRIBE 只读查询！"
+            return "", (
+                "仅支持 SELECT、DESC/DESCRIBE 当前库的表、SHOW DATABASES、"
+                "SHOW TABLES、SHOW DEVICES FROM 只读查询！"
+            )
+        if self._references_system_database(statement, db_name):
+            return "", "不支持查询 IoTDB 系统库！"
         return statement, ""
+
+    def _references_system_database(self, statement, db_name):
+        # information_schema 中的 queries、regions、configurations 等表与运维类
+        # SHOW 返回相同的运行信息，普通查询同样不开放。
+        if db_name and str(db_name).lower() in self._SYSTEM_DATABASES:
+            return True
+        return bool(self._SYSTEM_DATABASE_RE.search(statement))
 
     def query_check(self, db_name=None, sql=""):
         result = {"msg": "", "bad_query": False, "filtered_sql": sql, "has_star": False}
-        statement, error = self._read_only_statement(sql)
+        statement, error = self._read_only_statement(sql, db_name=db_name)
         if error:
             result["bad_query"] = True
             result["msg"] = error
@@ -145,7 +170,7 @@ class IoTDBEngine(EngineBase):
         """执行只读查询，返回 ResultSet。"""
         result_set = ResultSet(full_sql=sql)
         try:
-            statement, error = self._read_only_statement(sql)
+            statement, error = self._read_only_statement(sql, db_name=db_name)
             if error:
                 result_set.error = error
                 return result_set
