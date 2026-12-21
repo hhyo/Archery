@@ -23,6 +23,7 @@ from django_q.tasks import async_task
 from common.config import SysConfig
 from common.utils.const import WorkflowStatus, WorkflowType, WorkflowAction
 from common.utils.extend_json_encoder import ExtendJSONEncoder
+from sql.engines import get_engine
 from sql.models import (
     QueryPrivilegesApply,
     QueryPrivileges,
@@ -116,6 +117,28 @@ def query_priv_check(user, instance, db_name, sql_content, limit_num):
             "rabbitmq",
         ]:
             dbs = [db_name]
+        elif instance.db_type == "iotdb":
+            # IoTDB 的子查询、CTE、派生表和表函数都能用 db.table 引用其他库，
+            # 由引擎按词法收集全部库引用，无法解析时拒绝执行。
+            try:
+                dbs = get_engine(instance=instance).query_databases(
+                    db_name, sql_content
+                )
+            except Exception as msg:
+                result["status"] = 1
+                result["msg"] = _(
+                    "无法校验查询语句权限，请联系管理员，错误信息：%(error)s"
+                ) % {"error": msg}
+                return result
+            # SHOW DATABASES 会列出实例的全部库名，只对拥有全部库权限的用户开放。
+            if dbs is None:
+                if not _db_priv(user, instance, "*"):
+                    result["status"] = 2
+                    result["msg"] = _(
+                        "SHOW DATABASES 需要该实例全部库（*）的查询权限！请先到查询权限管理进行申请"
+                    )
+                    return result
+                dbs = ["*"]
         else:
             dbs = [
                 i["schema"].strip("`")
