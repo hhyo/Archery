@@ -7,4 +7,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: psf/black@258e7dbf348bc23cb70b8cdf693481c04634ebcc # stable (existing formatter action)
+      - uses: psf/black@d90b523343f036139c25bec90a5f3cc13945b33f # 26.12.0
