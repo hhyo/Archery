@@ -916,13 +916,16 @@ class IoTDBEngine(EngineBase):
             and self._is_name(tokens[end - 1])
         ):
             return end - 1
-        if (
-            end - start >= 2
-            and tokens[end - 2].kind == "symbol"
-            and tokens[end - 2].value == ")"
-            and self._is_name(tokens[end - 1])
-        ):
-            return end - 1
+        if end - start >= 2 and self._is_name(tokens[end - 1]):
+            # 省略 AS 的别名：名称紧跟在 )、数字、字符串或 END 之后只能是别名；
+            # 跟在运算符、关键字或其他名称之后时仍按列引用检查。
+            before = tokens[end - 2]
+            if (
+                self._is_symbol(before, ")")
+                or before.kind in ("number", "string")
+                or self._is_word(before, "END")
+            ):
+                return end - 1
         return None
 
     def _mask_result(self, db_name, statement, resultset):

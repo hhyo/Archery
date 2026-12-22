@@ -2699,3 +2699,44 @@ def test_query_masking_window_clause_masks_projection(masking_rules):
 
     assert not result.error, result.error
     assert result.rows == [("138****5678", 21.5)]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT temperature + 1 owner_phone FROM sensor",
+        "SELECT 'x' owner_phone FROM sensor",
+        "SELECT CASE WHEN temperature > 0 THEN 1 ELSE 0 END owner_phone FROM sensor",
+        "SELECT cast(temperature AS INT32) owner_phone FROM sensor",
+    ],
+)
+def test_query_masking_allows_implicit_alias_named_like_masked_column(
+    masking_rules, sql
+):
+    resultset = ResultSet(column_list=["owner_phone"], rows=[(22,)])
+
+    result = masking_rules.query_masking(db_name="demo", sql=sql, resultset=resultset)
+
+    assert not result.error, result.error
+    assert result.rows == [(22,)]
+    assert result.is_masked is False
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT temperature + owner_phone FROM sensor",
+        "SELECT NOT owner_phone FROM sensor",
+        "SELECT temperature + device_id owner_phone FROM sensor",
+        "SELECT CASE WHEN true THEN owner_phone END x FROM sensor",
+        "SELECT 1 + owner_phone x FROM sensor",
+    ],
+)
+def test_query_masking_still_rejects_masked_operand_without_alias(masking_rules, sql):
+    resultset = ResultSet(column_list=["x"], rows=[(PHONE,)])
+
+    result = masking_rules.query_masking(db_name="demo", sql=sql, resultset=resultset)
+
+    assert result.error
