@@ -164,29 +164,6 @@ def _lex_sql(sql):
     return tokens, "".join(chars)
 
 
-class _Scope:
-    __slots__ = (
-        "tokens",
-        "select_index",
-        "range_start",
-        "range_end",
-        "items",
-        "sources",
-        "ctes",
-        "parent",
-    )
-
-    def __init__(self, tokens, select_index, range_start, range_end, ctes, parent):
-        self.tokens = tokens
-        self.select_index = select_index
-        self.range_start = range_start
-        self.range_end = range_end
-        self.items = []
-        self.sources = []
-        self.ctes = ctes
-        self.parent = parent
-
-
 class IoTDBEngine(EngineBase):
     """Apache IoTDB engine using the Table model in read-only mode."""
 
@@ -198,25 +175,35 @@ class IoTDBEngine(EngineBase):
     _DEFAULT_FETCH_SIZE = 5000
     _CONNECTION_TIMEOUT_MS = 10000
     _SYSTEM_DATABASES = {"information_schema", "__internal"}
-    # 只开放查询页实际用到的元数据命令。SHOW CLUSTER、SHOW QUERIES、SHOW REGIONS 等
-    # 是管理员查看运行信息的命令，不属于普通查询。SHOW TABLES 和 DESC 只作用于当前
-    # 选择的库，避免绕过按库授权查看其他库的结构。
-    _READ_ONLY_RE = re.compile(
-        r"^(?:select\b"
-        r'|desc(?:ribe)?\s+(?:"(?:[^"]|"")+"|[^\s".]+)$'
-        r"|show\s+databases$"
-        r"|show\s+tables$"
-        r"|show\s+devices\s+from\s)",
-        re.I,
-    )
-    _SYSTEM_DATABASE_RE = re.compile(
-        r'(?<![\w"])"?(?:information_schema|__internal)"?\s*\.', re.I
-    )
-    _SELECT_RE = re.compile(r"^(?:select|with)\b", re.I)
+    _SELECT_RE = re.compile(r"^select\b", re.I)
     _SHOW_DATABASES_RE = re.compile(r"^show\s+databases$", re.I)
-    _SET_OPERATORS = {"UNION", "EXCEPT", "INTERSECT"}
+    # 首版只开放能确定库权限和脱敏来源的查询写法，出现这些关键字直接拒绝。
+    _UNSUPPORTED_KEYWORDS = {
+        "WITH": "WITH/CTE",
+        "TABLE": "TABLE 写法",
+        "VALUES": "VALUES",
+        "UNION": "集合查询",
+        "EXCEPT": "集合查询",
+        "INTERSECT": "集合查询",
+        "MATCH_RECOGNIZE": "MATCH_RECOGNIZE",
+        "USING": "JOIN ... USING",
+        "NATURAL": "NATURAL JOIN",
+        "ASOF": "ASOF JOIN",
+    }
+    _JOIN_WORDS = {"JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER"}
+    _JOIN_FORMS = {
+        ("JOIN",),
+        ("INNER", "JOIN"),
+        ("LEFT", "JOIN"),
+        ("LEFT", "OUTER", "JOIN"),
+        ("RIGHT", "JOIN"),
+        ("RIGHT", "OUTER", "JOIN"),
+        ("FULL", "JOIN"),
+        ("FULL", "OUTER", "JOIN"),
+        ("CROSS", "JOIN"),
+    }
     # SHOW DEVICES 会返回 TAG/ATTRIBUTE 值，必须与 SELECT 一样进入列脱敏。
-    _MASKABLE_SQL_RE = re.compile(r"^(?:select|with|show\s+devices)\b", re.I)
+    _MASKABLE_SQL_RE = re.compile(r"^(?:select|show\s+devices)\b", re.I)
     _LIMIT_ALL_RE = re.compile(r"\blimit\s+(all)\s*$", re.I)
     _LIMIT_ALL_OFFSET_RE = re.compile(r"\blimit\s+(all)\s+offset\s+(\d+)\s*$", re.I)
     _OFFSET_LIMIT_ALL_RE = re.compile(r"\boffset\s+(\d+)\s+limit\s+(all)\s*$", re.I)
@@ -318,27 +305,19 @@ class IoTDBEngine(EngineBase):
             )
         if self._references_system_database(statement_tokens, db_name):
             return "", "不支持查询 IoTDB 系统库！"
+        try:
+            self._parse_statement(statement_tokens)
+        except ValueError as e:
+            return "", f"不支持的查询写法：{e}"
         return statement, ""
 
+    # 只开放查询页实际用到的元数据命令。SHOW CLUSTER、SHOW QUERIES、SHOW REGIONS 等
+    # 是管理员查看运行信息的命令，不属于普通查询。SHOW TABLES 和 DESC 只作用于当前
+    # 选择的库，避免绕过按库授权查看其他库的结构。
     def _is_read_only_tokens(self, tokens):
         head = tokens[0]
         if self._is_word(head, "SELECT"):
             return True
-        if self._is_word(head, "WITH"):
-            try:
-                pairs = self._paren_pairs(tokens)
-            except ValueError:
-                return False
-            _, index = self._parse_with_clause(
-                tokens, 0, len(tokens), pairs, {}, None, []
-            )
-            if index >= len(tokens):
-                return False
-            if self._is_word(tokens[index], "SELECT"):
-                return True
-            if self._is_symbol(tokens[index], "("):
-                return self._starts_query(tokens, index, len(tokens), pairs)
-            return False
         if self._is_word(head, "DESC") or self._is_word(head, "DESCRIBE"):
             return len(tokens) == 2 and self._is_name(tokens[1])
         if not self._is_word(head, "SHOW"):
@@ -482,9 +461,6 @@ class IoTDBEngine(EngineBase):
     def _name(token):
         return token.value.lower()
 
-    def _is_set_operator(self, token):
-        return token.kind == "word" and token.value.upper() in self._SET_OPERATORS
-
     @staticmethod
     def _lex_tokens(statement):
         return _lex_sql(statement)[0]
@@ -509,263 +485,233 @@ class IoTDBEngine(EngineBase):
     def _is_symbol(token, value):
         return token.kind == "symbol" and token.value == value
 
-    @staticmethod
-    def _is_join_word(token):
-        return token.kind == "word" and token.value.upper() in {
-            "JOIN",
-            "INNER",
-            "LEFT",
-            "RIGHT",
-            "FULL",
-            "OUTER",
-            "CROSS",
-            "NATURAL",
-            "ASOF",
-        }
+    def _check_supported_keywords(self, tokens):
+        for index, token in enumerate(tokens):
+            if token.kind != "word":
+                continue
+            label = self._UNSUPPORTED_KEYWORDS.get(token.value.upper())
+            if label:
+                raise ValueError(f"不支持 {label}")
+            # COLUMNS(...) 按正则展开为实际列，无法从投影确定输出列来源；COLUMNS
+            # 是非保留字，只拒绝函数调用形式，不影响名为 columns 的列或别名。
+            if (
+                token.value.upper() == "COLUMNS"
+                and index + 1 < len(tokens)
+                and self._is_symbol(tokens[index + 1], "(")
+            ):
+                raise ValueError("不支持 COLUMNS(...)")
 
-    def _limit_clause_at(self, tokens, index, end):
-        token = tokens[index]
-        if token.kind != "word" or token.value.upper() not in {
-            "LIMIT",
-            "OFFSET",
-            "FILL",
-            "SLIMIT",
-            "SOFFSET",
-        }:
-            return False
-        if index + 1 >= end:
-            return True
-        following = tokens[index + 1]
-        if following.kind == "number":
-            return True
-        if following.kind == "word" and following.value.upper() in {
-            "ALL",
-            "PREVIOUS",
-            "LINEAR",
-            "NONE",
-        }:
-            return True
-        return self._is_symbol(following, "(")
+    def _parse_statement(self, tokens):
+        """按首版白名单解析 SELECT 和 SHOW DEVICES，其他元数据命令返回 None。"""
+        if not tokens:
+            raise ValueError("没有有效的SQL语句")
+        self._check_supported_keywords(tokens)
+        pairs = self._paren_pairs(tokens)
+        if self._is_word(tokens[0], "SELECT"):
+            return self._parse_select(tokens, 0, len(tokens), pairs, nested=False)
+        if self._is_word(tokens[0], "SHOW") and len(tokens) > 1:
+            if self._is_word(tokens[1], "DEVICES"):
+                return self._parse_show_devices(tokens, pairs)
+        return None
 
-    def _relation_stops(self, tokens, index, end):
-        token = tokens[index]
-        if self._is_set_operator(token):
-            return True
-        if token.kind == "word" and token.value.upper() in {
-            "WHERE",
-            "GROUP",
-            "HAVING",
-            "ORDER",
-        }:
-            return True
-        return self._limit_clause_at(tokens, index, end)
-
-    @staticmethod
-    def _starts_query(tokens, start, end, pairs):
-        while (
-            start < end
-            and tokens[start].kind == "symbol"
-            and tokens[start].value == "("
+    def _parse_show_devices(self, tokens, pairs):
+        query = {"items": [], "sources": [], "subqueries": []}
+        index = self._parse_table_ref(tokens, 3, len(tokens), query)
+        if index < len(tokens) and not self._is_clause_start(
+            tokens, index, len(tokens)
         ):
-            close = pairs.get(start)
-            if close is None or close > end:
-                break
-            start += 1
-            end = close
-        if start >= end:
-            return False
-        token = tokens[start]
-        return token.kind == "word" and token.value.upper() in ("SELECT", "WITH")
+            raise ValueError(f"无法识别的写法：{tokens[index].value}")
+        self._scan_expression(tokens, index, len(tokens), pairs, query, False)
+        return query
 
-    def _scan_for_subqueries(self, tokens, start, end, pairs, ctes, parent, scopes):
+    def _parse_select(self, tokens, start, end, pairs, nested):
+        query = {"items": [], "sources": [], "subqueries": []}
+        index = start + 1
+        while index < end and (
+            self._is_word(tokens[index], "DISTINCT")
+            or self._is_word(tokens[index], "ALL")
+        ):
+            index += 1
+        projection_start = item_start = index
+        while index < end and not self._is_word(tokens[index], "FROM"):
+            if self._is_symbol(tokens[index], "("):
+                index = pairs[index] + 1
+                continue
+            if self._is_symbol(tokens[index], ","):
+                query["items"].append((item_start, index))
+                item_start = index + 1
+            index += 1
+        query["items"].append((item_start, index))
+        if any(item_start >= item_end for item_start, item_end in query["items"]):
+            raise ValueError("投影不完整")
+        if index >= end:
+            raise ValueError("查询必须包含 FROM")
+        self._scan_expression(tokens, projection_start, index, pairs, query, False)
+        index = self._parse_from(tokens, index + 1, end, pairs, query, nested)
+        self._parse_clauses(tokens, index, end, pairs, query, nested)
+        return query
+
+    def _parse_from(self, tokens, index, end, pairs, query, nested):
+        index = self._parse_table_ref(tokens, index, end, query)
+        while index < end:
+            if self._is_clause_start(tokens, index, end):
+                break
+            if self._is_symbol(tokens[index], ","):
+                if nested:
+                    raise ValueError("子查询只能引用一张表")
+                index = self._parse_table_ref(tokens, index + 1, end, query)
+                continue
+            join_end = self._join_end(tokens, index, end)
+            if join_end is None:
+                raise ValueError(f"无法识别的写法：{tokens[index].value}")
+            if nested:
+                raise ValueError("子查询不能使用 JOIN")
+            cross = self._is_word(tokens[index], "CROSS")
+            index = self._parse_table_ref(tokens, join_end, end, query)
+            if cross:
+                continue
+            if not (index < end and self._is_word(tokens[index], "ON")):
+                raise ValueError("JOIN 必须使用 ON 条件")
+            index += 1
+            condition_start = index
+            while index < end and not (
+                self._is_symbol(tokens[index], ",")
+                or self._join_end(tokens, index, end) is not None
+                or self._is_clause_start(tokens, index, end)
+            ):
+                if self._is_symbol(tokens[index], "("):
+                    index = pairs[index] + 1
+                    continue
+                index += 1
+            if condition_start == index:
+                raise ValueError("JOIN 条件为空")
+            self._scan_expression(tokens, condition_start, index, pairs, query, False)
+        return index
+
+    def _join_end(self, tokens, index, end):
+        """返回 JOIN 关键字之后的位置；不是 JOIN 时返回 None。"""
+        words = []
+        cursor = index
+        while cursor < end and tokens[cursor].kind == "word" and len(words) < 3:
+            words.append(tokens[cursor].value.upper())
+            if words[-1] == "JOIN":
+                break
+            cursor += 1
+        if not words or words[0] not in self._JOIN_WORDS:
+            return None
+        if tuple(words) not in self._JOIN_FORMS:
+            raise ValueError(
+                "仅支持 [INNER|LEFT|RIGHT|FULL] [OUTER] JOIN 和 CROSS JOIN"
+            )
+        return index + len(words)
+
+    def _parse_table_ref(self, tokens, index, end, query):
+        parts = self._read_name_chain(tokens, index, end)
+        if not parts:
+            raise ValueError("FROM/JOIN 只能直接引用表名或 库.表")
+        if len(parts) > 2:
+            raise ValueError("表名只能写成 表 或 库.表")
+        index += len(parts) * 2 - 1
+        if index < end and self._is_symbol(tokens[index], "("):
+            raise ValueError("不支持表函数")
+        alias = None
+        if index < end and self._is_word(tokens[index], "AS"):
+            index += 1
+            if not (index < end and self._is_name(tokens[index])):
+                raise ValueError("表别名无效")
+            alias = self._name(tokens[index])
+            index += 1
+        elif (
+            index < end
+            and self._is_name(tokens[index])
+            and not self._is_clause_start(tokens, index, end)
+        ):
+            alias = self._name(tokens[index])
+            index += 1
+        if index < end and self._is_symbol(tokens[index], "("):
+            raise ValueError("不支持列别名列表")
+        query["sources"].append(
+            {
+                "db": parts[0] if len(parts) == 2 else None,
+                "table": parts[-1],
+                "alias": alias or parts[-1],
+                "explicit": alias is not None,
+            }
+        )
+        return index
+
+    def _is_clause_start(self, tokens, index, end):
+        token = tokens[index]
+        if token.kind != "word":
+            return False
+        keyword = token.value.upper()
+        if keyword in ("WHERE", "GROUP", "HAVING", "FILL", "ORDER"):
+            return True
+        if keyword == "WINDOW":
+            # WINDOW 是非保留字，只有 WINDOW name AS (...) 才是窗口子句，否则是表别名。
+            return (
+                index + 3 < end
+                and self._is_name(tokens[index + 1])
+                and self._is_word(tokens[index + 2], "AS")
+                and self._is_symbol(tokens[index + 3], "(")
+            )
+        if keyword not in ("LIMIT", "OFFSET") or index + 1 >= end:
+            return False
+        following = tokens[index + 1]
+        return (
+            following.kind == "number"
+            or self._is_word(following, "ALL")
+            or self._is_symbol(following, "?")
+        )
+
+    def _parse_clauses(self, tokens, index, end, pairs, query, nested):
+        clause, clause_start = None, index
+        while index <= end:
+            if index == end or self._is_clause_start(tokens, index, end):
+                self._scan_expression(
+                    tokens,
+                    clause_start,
+                    index,
+                    pairs,
+                    query,
+                    clause == "WHERE" and not nested,
+                )
+                if index == end:
+                    break
+                clause, clause_start = tokens[index].value.upper(), index + 1
+            elif self._is_symbol(tokens[index], "("):
+                index = pairs[index]
+            index += 1
+
+    def _scan_expression(
+        self, tokens, start, end, pairs, query, allow_subquery, top_level=True
+    ):
+        """检查表达式；子查询只能是 WHERE 中的单表 SELECT。"""
         index = start
         while index < end:
             token = tokens[index]
             if self._is_symbol(token, "("):
                 close = pairs[index]
-                if self._starts_query(tokens, index + 1, close, pairs):
-                    self._parse_query(
-                        tokens, index + 1, close, pairs, ctes, parent, scopes
+                head = tokens[index + 1] if index + 1 < close else None
+                if head is not None and self._is_word(head, "SELECT"):
+                    if not allow_subquery:
+                        raise ValueError("仅 WHERE 条件中允许一层子查询")
+                    query["subqueries"].append(
+                        self._parse_select(tokens, index + 1, close, pairs, nested=True)
                     )
+                elif head is not None and self._is_word(head, "FROM"):
+                    raise ValueError("不支持 FROM 开头的查询")
                 else:
-                    self._scan_for_subqueries(
-                        tokens, index + 1, close, pairs, ctes, parent, scopes
+                    self._scan_expression(
+                        tokens, index + 1, close, pairs, query, allow_subquery, False
                     )
                 index = close + 1
                 continue
+            if self._is_word(token, "SELECT") or self._is_word(token, "JOIN"):
+                raise ValueError(f"无法识别的写法：{token.value}")
+            if top_level and self._is_word(token, "FROM"):
+                raise ValueError("无法识别的写法：FROM")
             index += 1
-
-    def _parse_query(
-        self, tokens, start, end, pairs, ctes=None, parent=None, scopes=None
-    ):
-        """解析 [start, end) 内的查询，返回 (分支作用域列表, 全部作用域列表)。"""
-        if scopes is None:
-            scopes = []
-        local_ctes, index = self._parse_with_clause(
-            tokens, start, end, pairs, ctes, parent, scopes
-        )
-        branches = []
-        while index < end:
-            token = tokens[index]
-            if self._is_symbol(token, "("):
-                close = pairs[index]
-                if self._starts_query(tokens, index + 1, close, pairs):
-                    sub_branches, _ = self._parse_query(
-                        tokens, index + 1, close, pairs, local_ctes, parent, scopes
-                    )
-                    branches.extend(sub_branches)
-                else:
-                    self._scan_for_subqueries(
-                        tokens, index + 1, close, pairs, local_ctes, parent, scopes
-                    )
-                index = close + 1
-            elif self._is_word(token, "SELECT"):
-                scope, index = self._parse_select(
-                    tokens,
-                    index,
-                    end,
-                    pairs,
-                    local_ctes,
-                    parent,
-                    scopes,
-                    start,
-                    end,
-                )
-                branches.append(scope)
-            else:
-                index += 1
-            if index < end and self._is_set_operator(tokens[index]):
-                index += 1
-                if index < end and (
-                    self._is_word(tokens[index], "DISTINCT")
-                    or self._is_word(tokens[index], "ALL")
-                ):
-                    index += 1
-                continue
-            break
-        return branches, scopes
-
-    def _parse_with_clause(self, tokens, index, end, pairs, ctes, parent, scopes):
-        local_ctes = dict(ctes or {})
-        if not (index < end and self._is_word(tokens[index], "WITH")):
-            return local_ctes, index
-        index += 1
-        if index < end and self._is_word(tokens[index], "RECURSIVE"):
-            index += 1
-        while index < end:
-            if not self._is_name(tokens[index]):
-                break
-            cte_name = self._name(tokens[index])
-            index += 1
-            if index < end and self._is_symbol(tokens[index], "("):
-                index = pairs[index] + 1
-            if index < end and self._is_word(tokens[index], "AS"):
-                index += 1
-            else:
-                break
-            if index < end and self._is_word(tokens[index], "MATERIALIZED"):
-                index += 1
-            if not (index < end and self._is_symbol(tokens[index], "(")):
-                break
-            close = pairs[index]
-            cte_branches, _ = self._parse_query(
-                tokens, index + 1, close, pairs, local_ctes, parent, scopes
-            )
-            local_ctes[cte_name] = cte_branches
-            index = close + 1
-            if index < end and self._is_symbol(tokens[index], ","):
-                index += 1
-                continue
-            break
-        return local_ctes, index
-
-    def _parse_select(
-        self,
-        tokens,
-        select_index,
-        end,
-        pairs,
-        ctes,
-        parent,
-        scopes,
-        range_start,
-        range_end,
-    ):
-        scope = _Scope(tokens, select_index, range_start, range_end, ctes, parent)
-        scopes.append(scope)
-        cursor = select_index + 1
-        while cursor < end and (
-            self._is_word(tokens[cursor], "DISTINCT")
-            or self._is_word(tokens[cursor], "ALL")
-        ):
-            cursor += 1
-        items = []
-        item_start = cursor
-        while cursor < end:
-            token = tokens[cursor]
-            if self._is_symbol(token, "("):
-                close = pairs[cursor]
-                if self._starts_query(tokens, cursor + 1, close, pairs):
-                    self._parse_query(
-                        tokens, cursor + 1, close, pairs, ctes, scope, scopes
-                    )
-                else:
-                    self._scan_for_subqueries(
-                        tokens, cursor + 1, close, pairs, ctes, scope, scopes
-                    )
-                cursor = close + 1
-                continue
-            if self._is_word(token, "FROM") or self._is_set_operator(token):
-                break
-            if self._is_symbol(token, ","):
-                items.append((item_start, cursor))
-                item_start = cursor + 1
-            cursor += 1
-        items.append((item_start, cursor))
-        scope.items = items
-        if cursor < end and self._is_word(tokens[cursor], "FROM"):
-            cursor += 1
-            sources, cursor = self._parse_relations(
-                tokens, cursor, end, pairs, ctes, scope, scopes
-            )
-            scope.sources = sources
-        while cursor < end:
-            token = tokens[cursor]
-            if self._is_set_operator(token):
-                break
-            if self._is_symbol(token, "("):
-                close = pairs[cursor]
-                if self._starts_query(tokens, cursor + 1, close, pairs):
-                    self._parse_query(
-                        tokens, cursor + 1, close, pairs, ctes, scope, scopes
-                    )
-                else:
-                    self._scan_for_subqueries(
-                        tokens, cursor + 1, close, pairs, ctes, scope, scopes
-                    )
-                cursor = close + 1
-                continue
-            cursor += 1
-        return scope, cursor
-
-    def _parse_alias(self, tokens, index, end, pairs):
-        alias = None
-        if index < end and self._is_word(tokens[index], "AS"):
-            index += 1
-            if index < end and self._is_name(tokens[index]):
-                alias = self._name(tokens[index])
-                index += 1
-        elif (
-            index < end
-            and self._is_name(tokens[index])
-            and not self._is_word(tokens[index], "MATCH_RECOGNIZE")
-            and not self._relation_stops(tokens, index, end)
-        ):
-            alias = self._name(tokens[index])
-            index += 1
-        if alias and index < end and self._is_symbol(tokens[index], "("):
-            index = pairs[index] + 1
-        return alias, index
 
     def _read_name_chain(self, tokens, start, end):
         parts = []
@@ -782,254 +728,10 @@ class IoTDBEngine(EngineBase):
                 index += 2
         return parts
 
-    @staticmethod
-    def _table_source(parts, alias=None):
-        db = parts[-2] if len(parts) >= 2 else None
-        table = parts[-1]
-        return {
-            "kind": "table",
-            "db": db,
-            "table": table,
-            "alias": alias or table,
-            "parts": parts,
-        }
-
-    def _parse_relations(self, tokens, start, end, pairs, ctes, scope, scopes):
-        sources = []
-        index = start
-        while index < end:
-            token = tokens[index]
-            if self._relation_stops(tokens, index, end):
-                break
-            if self._is_symbol(token, ","):
-                index += 1
-                continue
-            if self._is_join_word(token):
-                index += 1
-                continue
-            if self._is_word(token, "ON"):
-                index += 1
-                while index < end:
-                    current = tokens[index]
-                    if (
-                        self._relation_stops(tokens, index, end)
-                        or self._is_join_word(current)
-                        or self._is_symbol(current, ",")
-                    ):
-                        break
-                    if self._is_symbol(current, "("):
-                        close = pairs[index]
-                        if self._starts_query(tokens, index + 1, close, pairs):
-                            self._parse_query(
-                                tokens, index + 1, close, pairs, ctes, scope, scopes
-                            )
-                        else:
-                            self._scan_for_subqueries(
-                                tokens, index + 1, close, pairs, ctes, scope, scopes
-                            )
-                        index = close + 1
-                        continue
-                    index += 1
-                continue
-            if self._is_word(token, "USING"):
-                index += 1
-                if index < end and self._is_symbol(tokens[index], "("):
-                    index = pairs[index] + 1
-                continue
-            if self._is_word(token, "MATCH_RECOGNIZE"):
-                index += 1
-                if index < end and self._is_symbol(tokens[index], "("):
-                    close = pairs[index]
-                    self._scan_for_subqueries(
-                        tokens, index + 1, close, pairs, ctes, scope, scopes
-                    )
-                    index = close + 1
-                alias, index = self._parse_alias(tokens, index, end, pairs)
-                if alias:
-                    sources.append({"kind": "opaque", "alias": alias, "args": []})
-                continue
-            if (
-                self._is_word(token, "TABLE")
-                and index + 1 < end
-                and self._is_symbol(tokens[index + 1], "(")
-            ):
-                close = pairs[index + 1]
-                inner_sources, _ = self._parse_relations(
-                    tokens, index + 2, close, pairs, ctes, scope, scopes
-                )
-                sources.extend(inner_sources)
-                index = close + 1
-                alias, index = self._parse_alias(tokens, index, end, pairs)
-                if alias:
-                    sources.append({"kind": "opaque", "alias": alias, "args": []})
-                continue
-            if self._is_symbol(token, "("):
-                close = pairs[index]
-                if self._starts_query(tokens, index + 1, close, pairs):
-                    sub_branches, _ = self._parse_query(
-                        tokens, index + 1, close, pairs, ctes, scope, scopes
-                    )
-                    index = close + 1
-                    alias, index = self._parse_alias(tokens, index, end, pairs)
-                    sources.append(
-                        {
-                            "kind": "derived",
-                            "alias": alias or "",
-                            "branches": sub_branches,
-                        }
-                    )
-                else:
-                    inner_sources, _ = self._parse_relations(
-                        tokens, index + 1, close, pairs, ctes, scope, scopes
-                    )
-                    sources.extend(inner_sources)
-                    index = close + 1
-                    alias, index = self._parse_alias(tokens, index, end, pairs)
-                    if alias:
-                        sources.append({"kind": "opaque", "alias": alias, "args": []})
-                continue
-            if self._is_name(token):
-                parts = [self._name(token)]
-                index += 1
-                while (
-                    index + 1 < end
-                    and self._is_symbol(tokens[index], ".")
-                    and self._is_name(tokens[index + 1])
-                ):
-                    parts.append(self._name(tokens[index + 1]))
-                    index += 2
-                if index < end and self._is_symbol(tokens[index], "("):
-                    close = pairs[index]
-                    args = self._parse_table_args(
-                        tokens, index + 1, close, pairs, ctes, scope, scopes
-                    )
-                    index = close + 1
-                    alias, index = self._parse_alias(tokens, index, end, pairs)
-                    sources.append(
-                        {
-                            "kind": "opaque",
-                            "alias": alias or parts[-1],
-                            "args": args,
-                        }
-                    )
-                else:
-                    alias, index = self._parse_alias(tokens, index, end, pairs)
-                    if len(parts) == 1 and parts[0] in ctes:
-                        sources.append(
-                            {
-                                "kind": "derived",
-                                "alias": alias or parts[-1],
-                                "branches": ctes[parts[0]],
-                            }
-                        )
-                    else:
-                        sources.append(self._table_source(parts, alias))
-                continue
-            index += 1
-        return sources, index
-
-    def _parse_table_args(self, tokens, start, end, pairs, ctes, scope, scopes):
-        sources = []
-        segments = []
-        segment_start = start
-        index = start
-        while index < end:
-            token = tokens[index]
-            if self._is_symbol(token, "("):
-                index = pairs[index] + 1
-                continue
-            if self._is_symbol(token, ","):
-                segments.append((segment_start, index))
-                segment_start = index + 1
-            index += 1
-        segments.append((segment_start, end))
-        for seg_start, seg_end in segments:
-            if seg_start >= seg_end:
-                continue
-            position = seg_start
-            if (
-                position + 2 < seg_end
-                and self._is_name(tokens[position])
-                and self._is_symbol(tokens[position + 1], "=")
-                and self._is_symbol(tokens[position + 2], ">")
-            ):
-                position += 3
-            if position >= seg_end:
-                continue
-            token = tokens[position]
-            if (
-                self._is_word(token, "TABLE")
-                and position + 1 < seg_end
-                and self._is_symbol(tokens[position + 1], "(")
-            ):
-                close = pairs[position + 1]
-                if self._starts_query(tokens, position + 2, close, pairs):
-                    sub_branches, _ = self._parse_query(
-                        tokens, position + 2, close, pairs, ctes, scope, scopes
-                    )
-                    sources.append(
-                        {"kind": "derived", "alias": "", "branches": sub_branches}
-                    )
-                else:
-                    parts = self._read_name_chain(tokens, position + 2, close)
-                    if parts:
-                        sources.append(self._table_source(parts))
-                self._scan_for_subqueries(
-                    tokens, close + 1, seg_end, pairs, ctes, scope, scopes
-                )
-                continue
-            if self._is_symbol(token, "("):
-                close = pairs[position]
-                if self._starts_query(tokens, position + 1, close, pairs):
-                    sub_branches, _ = self._parse_query(
-                        tokens, position + 1, close, pairs, ctes, scope, scopes
-                    )
-                    sources.append(
-                        {"kind": "derived", "alias": "", "branches": sub_branches}
-                    )
-                else:
-                    self._scan_for_subqueries(
-                        tokens, position + 1, close, pairs, ctes, scope, scopes
-                    )
-                self._scan_for_subqueries(
-                    tokens, close + 1, seg_end, pairs, ctes, scope, scopes
-                )
-                continue
-            if self._is_name(token):
-                parts = [self._name(token)]
-                position += 1
-                while (
-                    position + 1 < seg_end
-                    and self._is_symbol(tokens[position], ".")
-                    and self._is_name(tokens[position + 1])
-                ):
-                    parts.append(self._name(tokens[position + 1]))
-                    position += 2
-                if position < seg_end and self._is_symbol(tokens[position], "("):
-                    close = pairs[position]
-                    nested = self._parse_table_args(
-                        tokens, position + 1, close, pairs, ctes, scope, scopes
-                    )
-                    sources.extend(nested)
-                    self._scan_for_subqueries(
-                        tokens, close + 1, seg_end, pairs, ctes, scope, scopes
-                    )
-                    continue
-                sources.append(self._table_source(parts))
-                self._scan_for_subqueries(
-                    tokens, position, seg_end, pairs, ctes, scope, scopes
-                )
-                continue
-            self._scan_for_subqueries(
-                tokens, seg_start, seg_end, pairs, ctes, scope, scopes
-            )
-        return sources
-
     def query_databases(self, db_name, sql):
         """返回查询涉及的全部库，供按库鉴权；返回 None 表示需要实例级权限。
 
-        按查询作用域解析 FROM/JOIN、子查询、CTE、派生表和表函数里的表引用，
-        再补充表达式中无法解释为表或别名限定符的库前缀。
+        白名单内的查询只能在 FROM/JOIN 和 WHERE 子查询中直接引用表，收集这些表的库即可。
         """
         statement, error = self._read_only_statement(sql, db_name=db_name)
         if error:
@@ -1037,88 +739,17 @@ class IoTDBEngine(EngineBase):
         if self._SHOW_DATABASES_RE.match(statement):
             # SHOW DATABASES 会列出实例账号可见的全部库名。
             return None
-        tokens = self._lex_tokens(statement)
-        pairs = self._paren_pairs(tokens)
         databases = {db_name} if db_name else set()
-        scopes = []
-        sources = []
-        if self._is_word(tokens[0], "SELECT") or self._is_word(tokens[0], "WITH"):
-            _, scopes = self._parse_query(tokens, 0, len(tokens), pairs)
-            for scope in scopes:
-                sources.extend(scope.sources)
-        elif self._is_word(tokens[0], "SHOW"):
-            from_index = None
-            for index, token in enumerate(tokens):
-                if self._is_word(token, "FROM"):
-                    from_index = index + 1
-                    break
-            if from_index is not None:
-                dummy = _Scope(tokens, 0, 0, len(tokens), {}, None)
-                parsed, _ = self._parse_relations(
-                    tokens, from_index, len(tokens), pairs, {}, dummy, scopes
+        query = self._parse_statement(self._lex_tokens(statement))
+        if query:
+            for item in [query, *query["subqueries"]]:
+                databases.update(
+                    source["db"] for source in item["sources"] if source["db"]
                 )
-                sources.extend(parsed)
-        known_names = set()
-        pending = list(sources)
-        while pending:
-            source = pending.pop()
-            if source["kind"] == "table":
-                if source["db"]:
-                    databases.add(source["db"])
-                known_names.add(source["table"])
-                if source["alias"]:
-                    known_names.add(source["alias"])
-            elif source["kind"] in ("derived", "opaque"):
-                if source.get("alias"):
-                    known_names.add(source["alias"])
-                pending.extend(source.get("args") or [])
-        # MATCH_RECOGNIZE 中 A.col 的 A 是 PATTERN 声明的模式变量，不是库名。
-        pattern_ranges = []
-        for index, token in enumerate(tokens[:-1]):
-            if self._is_word(token, "MATCH_RECOGNIZE") and self._is_symbol(
-                tokens[index + 1], "("
-            ):
-                start, end = index + 1, pairs[index + 1]
-                variables = set()
-                for position in range(start, end - 1):
-                    if self._is_word(tokens[position], "PATTERN") and self._is_symbol(
-                        tokens[position + 1], "("
-                    ):
-                        variables.update(
-                            self._name(item)
-                            for item in tokens[position + 2 : pairs[position + 1]]
-                            if self._is_name(item)
-                        )
-                pattern_ranges.append((start, end, variables))
-        current = str(db_name).lower() if db_name else None
-        for index, token in enumerate(tokens):
-            if not self._is_name(token):
-                continue
-            if not (
-                index + 1 < len(tokens)
-                and self._is_symbol(tokens[index + 1], ".")
-                and not (index > 0 and self._is_symbol(tokens[index - 1], "."))
-            ):
-                continue
-            qualifier = self._name(token)
-            if qualifier == current or qualifier in known_names:
-                continue
-            if any(
-                start < index < end
-                and qualifier in variables
-                and not any(
-                    start < scope.range_start <= index < scope.range_end <= end
-                    for scope in scopes
-                )
-                for start, end, variables in pattern_ranges
-            ):
-                continue
-            # 不在已知表、别名或 CTE 作用域内的限定名前缀按库名处理并鉴权。
-            databases.add(qualifier)
         return sorted(databases)
 
     def query_masking(self, db_name=None, sql="", resultset=None):
-        """按脱敏字段配置对每个输出列位置脱敏；无法确认敏感列输出位置时返回错误。"""
+        """按脱敏字段配置对每个输出列位置脱敏；无法确定敏感列来源时返回错误。"""
         if not resultset:
             return resultset
         statement, error = self._read_only_statement(sql)
@@ -1128,7 +759,7 @@ class IoTDBEngine(EngineBase):
             resultset.error = "查询结果缺少列名，无法执行数据脱敏"
             return resultset
         try:
-            self._mask_result(db_name, sql, resultset)
+            self._mask_result(db_name, statement, resultset)
         except Exception as e:
             resultset.error = str(e) or "IoTDB 数据脱敏失败"
         return resultset
@@ -1180,553 +811,6 @@ class IoTDBEngine(EngineBase):
         if rule is not None:
             return "ok", rule
         return "ok", None
-
-    @staticmethod
-    def _combine_rules(results, column):
-        errors = [value for status, value in results if status == "error"]
-        if errors:
-            return "error", errors[0]
-        rules = [value for status, value in results if status == "ok"]
-        masked = {rule for rule in rules if rule is not None}
-        if not masked:
-            return "ok", None
-        if len(masked) > 1:
-            return (
-                "error",
-                f"脱敏字段 {column} 的脱敏规则不唯一，无法确认其在结果中的位置",
-            )
-        if any(rule is None for rule in rules):
-            return (
-                "error",
-                f"无法确定脱敏字段 {column} 的来源，无法确认其在结果中的位置",
-            )
-        return "ok", next(iter(masked))
-
-    @staticmethod
-    def _source_names(source):
-        # 与 IoTDB 一致：写了别名后只能用别名限定列，未写别名时用表名；库名不能单独限定列。
-        alias = source.get("alias")
-        return {alias} if alias else set()
-
-    def _resolve_source_rule(self, source, column, config, current_db, stack):
-        if source["kind"] == "table":
-            db = source["db"] or current_db
-            return self._lookup_rule(config, db, source["table"], column)
-        if source["kind"] == "derived":
-            return self._resolve_derived_rule(
-                source["branches"], column, config, current_db, stack
-            )
-        column = column.lower()
-        if column in config["columns"]:
-            return (
-                "error",
-                f"无法确定脱敏字段 {column} 的来源，无法确认其在结果中的位置",
-            )
-        return "ok", None
-
-    def _resolve_derived_rule(self, branches, column, config, current_db, stack):
-        key = (id(branches), column.lower())
-        if key in stack:
-            if column.lower() in config["columns"]:
-                return (
-                    "error",
-                    f"无法确定脱敏字段 {column} 的来源，无法确认其在结果中的位置",
-                )
-            return "ok", None
-        stack = stack | {key}
-        if not branches:
-            if column.lower() in config["columns"]:
-                return (
-                    "error",
-                    f"无法确定脱敏字段 {column} 的来源，无法确认其在结果中的位置",
-                )
-            return "ok", None
-        if len(branches) > 1:
-            for branch in branches:
-                for start, end in branch.items:
-                    kind, _ = self._classify_item(branch.tokens, start, end)
-                    if kind == "wildcard":
-                        return (
-                            "error",
-                            "集合查询中使用了 *，无法确认脱敏字段在结果中的位置",
-                        )
-            first = branches[0]
-            target = column.lower()
-            positions = []
-            for position, (start, end) in enumerate(first.items):
-                kind, detail = self._classify_item(first.tokens, start, end)
-                if kind == "column" and detail[1] == target:
-                    positions.append(position)
-                elif kind == "expr" and (
-                    self._expr_output_name(first.tokens, start, end) == target
-                ):
-                    positions.append(position)
-            if not positions:
-                return "ok", None
-            results = []
-            for position in positions:
-                for branch in branches:
-                    if position >= len(branch.items):
-                        return (
-                            "error",
-                            "集合查询的结果列名取自第一个子查询，无法确认脱敏字段在结果中的位置",
-                        )
-                    start, end = branch.items[position]
-                    status, value = self._resolve_item_rule(
-                        branch, start, end, config, current_db, stack
-                    )
-                    if status == "error":
-                        return status, value
-                    results.append((status, value))
-            return self._combine_rules(results, column)
-        status, value = self._resolve_output_name(
-            branches[0], column, config, current_db, stack
-        )
-        return status, value
-
-    def _resolve_item_rule(self, scope, start, end, config, current_db, stack):
-        kind, detail = self._classify_item(scope.tokens, start, end)
-        if kind == "invalid":
-            return "error", detail
-        if kind == "column":
-            return self._resolve_parts(scope, detail[0], config, current_db, stack)
-        if kind == "wildcard":
-            return (
-                "error",
-                "集合查询中使用了 *，无法确认脱敏字段在结果中的位置",
-            )
-        return "ok", None
-
-    def _resolve_output_name(self, scope, column, config, current_db, stack):
-        column = column.lower()
-        results = []
-        matched = False
-        tokens = scope.tokens
-        for start, end in scope.items:
-            kind, detail = self._classify_item(tokens, start, end)
-            if kind == "column":
-                parts, output = detail
-                if output == column:
-                    matched = True
-                    results.append(
-                        self._resolve_parts(scope, parts, config, current_db, stack)
-                    )
-            elif kind == "wildcard":
-                matched = True
-                target_sources = self._wildcard_sources(scope, tokens, start, end)
-                results.append(
-                    self._resolve_column_in_sources(
-                        target_sources, column, config, current_db, stack
-                    )
-                )
-            elif kind == "expr":
-                output = self._expr_output_name(tokens, start, end)
-                if output == column:
-                    matched = True
-                    results.append(
-                        self._resolve_parts(scope, [column], config, current_db, stack)
-                    )
-        if not matched:
-            return "ok", None
-        return self._combine_rules(results, column)
-
-    def _wildcard_sources(self, scope, tokens, start, end):
-        parts = []
-        for token in tokens[start:end]:
-            if self._is_symbol(token, "*"):
-                break
-            if self._is_name(token):
-                parts.append(self._name(token))
-        if not parts:
-            return list(scope.sources)
-        matches = [
-            source for source in scope.sources if parts[0] in self._source_names(source)
-        ]
-        if matches:
-            return matches
-        current = scope
-        while current.parent is not None:
-            current = current.parent
-            matches = [
-                source
-                for source in current.sources
-                if parts[0] in self._source_names(source)
-            ]
-            if matches:
-                return matches
-        return []
-
-    def _resolve_column_in_sources(self, sources, column, config, current_db, stack):
-        if not sources:
-            if column.lower() in config["columns"]:
-                return (
-                    "error",
-                    f"无法确定脱敏字段 {column} 的来源，无法确认其在结果中的位置",
-                )
-            return "ok", None
-        results = [
-            self._resolve_source_rule(source, column, config, current_db, stack)
-            for source in sources
-        ]
-        return self._combine_rules(results, column)
-
-    def _resolve_parts(self, scope, parts, config, current_db, stack):
-        parts = [part.lower() for part in parts]
-        column = parts[-1]
-        if len(parts) == 1:
-            if not scope.sources:
-                if scope.parent is not None:
-                    return self._resolve_parts(
-                        scope.parent, parts, config, current_db, stack
-                    )
-                if column in config["columns"]:
-                    return (
-                        "error",
-                        f"无法确定脱敏字段 {column} 的来源，无法确认其在结果中的位置",
-                    )
-                return "ok", None
-            status, value = self._resolve_column_in_sources(
-                scope.sources, column, config, current_db, stack
-            )
-            return status, value
-        qualifier = parts[0]
-        if len(parts) >= 3:
-            db, table = parts[-3], parts[-2]
-            matches = [
-                source
-                for source in scope.sources
-                if source["kind"] == "table"
-                and (source["db"] or current_db) == db
-                and source["table"] == table
-            ]
-        else:
-            matches = [
-                source
-                for source in scope.sources
-                if qualifier in self._source_names(source)
-            ]
-        if not matches:
-            if scope.parent is not None:
-                status, value = self._resolve_parts(
-                    scope.parent, parts, config, current_db, stack
-                )
-                if status == "error" or value is not None:
-                    return status, value
-            if column in config["columns"]:
-                return (
-                    "error",
-                    f"无法确定脱敏字段 {column} 的来源，无法确认其在结果中的位置",
-                )
-            return "ok", None
-        results = [
-            self._resolve_source_rule(source, column, config, current_db, stack)
-            for source in matches
-        ]
-        return self._combine_rules(results, column)
-
-    def _expr_output_name(self, tokens, start, end):
-        alias_index = self._alias_index(tokens, start, end)
-        if alias_index is not None:
-            return self._name(tokens[alias_index])
-        return None
-
-    def _check_expression(self, scope, start, end, ctx, stack):
-        tokens = ctx["tokens"]
-        config = ctx["config"]
-        current_db = ctx["current_db"]
-        nested = [
-            child
-            for child in ctx["scopes"]
-            if child.range_start >= start
-            and child.range_end <= end
-            and child.range_start < child.range_end
-        ]
-        alias_index = self._alias_index(tokens, start, end)
-        index = start
-        while index < end:
-            if index == alias_index:
-                index += 1
-                continue
-            if any(child.range_start <= index < child.range_end for child in nested):
-                index += 1
-                continue
-            token = tokens[index]
-            if not self._is_name(token):
-                index += 1
-                continue
-            if index > start and self._is_symbol(tokens[index - 1], "."):
-                index += 1
-                continue
-            parts = [self._name(token)]
-            cursor = index + 1
-            while (
-                cursor + 1 < end
-                and self._is_symbol(tokens[cursor], ".")
-                and self._is_name(tokens[cursor + 1])
-            ):
-                parts.append(self._name(tokens[cursor + 1]))
-                cursor += 2
-            is_function = cursor < end and self._is_symbol(tokens[cursor], "(")
-            if not is_function:
-                status, value = self._resolve_parts(
-                    scope, parts, config, current_db, stack
-                )
-                if status == "error":
-                    return value
-                if value is not None:
-                    return (
-                        f"脱敏字段 {parts[-1]} 出现在投影表达式中，"
-                        "无法确认其在结果中的位置"
-                    )
-            index = cursor
-        memo = ctx["taint"]
-        for child in nested:
-            error = self._scope_taint(child, ctx, stack)
-            if error:
-                return error
-        return ""
-
-    def _scope_taint(self, scope, ctx, stack):
-        key = id(scope)
-        memo = ctx["taint"]
-        if key in memo:
-            return memo[key]
-        memo[key] = ""
-        tokens = ctx["tokens"]
-        result = ""
-        for start, end in scope.items:
-            kind, detail = self._classify_item(tokens, start, end)
-            if kind == "invalid":
-                result = detail
-                break
-            if kind == "wildcard":
-                result = "子查询的投影使用了 *，无法确认脱敏字段在结果中的位置"
-                break
-            if kind == "column":
-                parts, _ = detail
-                status, value = self._resolve_parts(
-                    scope, parts, ctx["config"], ctx["current_db"], stack
-                )
-                if status == "error":
-                    result = value
-                    break
-                if value is not None:
-                    result = (
-                        f"脱敏字段 {parts[-1]} 出现在投影表达式中，"
-                        "无法确认其在结果中的位置"
-                    )
-                    break
-            if kind == "expr":
-                error = self._check_expression(scope, start, end, ctx, stack)
-                if error:
-                    result = error
-                    break
-        memo[key] = result
-        return result
-
-    def _validate_scopes(self, ctx):
-        tokens = ctx["tokens"]
-        for scope in ctx["scopes"]:
-            for start, end in scope.items:
-                kind, detail = self._classify_item(tokens, start, end)
-                if kind == "invalid":
-                    return detail
-                if kind == "column":
-                    parts, _ = detail
-                    status, value = self._resolve_parts(
-                        scope, parts, ctx["config"], ctx["current_db"], set()
-                    )
-                    if status == "error":
-                        return value
-                elif kind == "expr":
-                    error = self._check_expression(scope, start, end, ctx, set())
-                    if error:
-                        return error
-        return ""
-
-    def _plan_for_scope(self, scope, ctx, column_list):
-        tokens = ctx["tokens"]
-        config = ctx["config"]
-        current_db = ctx["current_db"]
-        plan = {}
-        errors = []
-        classified = [
-            (start, end, self._classify_item(tokens, start, end))
-            for start, end in scope.items
-        ]
-        wildcard_items = [entry for entry in classified if entry[2][0] == "wildcard"]
-        if wildcard_items:
-            if len(classified) == 1 and len(wildcard_items) == 1:
-                start, end, _ = classified[0]
-                targets = self._wildcard_sources(scope, tokens, start, end)
-                for position, name in enumerate(column_list):
-                    status, value = self._resolve_column_in_sources(
-                        targets, str(name), config, current_db, set()
-                    )
-                    if status == "error":
-                        errors.append(value)
-                    elif value is not None:
-                        plan[position] = value
-                return plan, errors[0] if errors else ""
-            for start, end, (kind, detail) in classified:
-                if kind == "invalid":
-                    errors.append(detail)
-                elif kind == "column":
-                    status, value = self._resolve_parts(
-                        scope, detail[0], config, current_db, set()
-                    )
-                    if status == "error" or value is not None:
-                        errors.append(
-                            "投影中同时使用了通配符和其他列，无法确认脱敏字段在结果中的位置"
-                        )
-                elif kind == "expr":
-                    output = self._expr_output_name(tokens, start, end)
-                    if output:
-                        status, value = self._resolve_parts(
-                            scope, [output], config, current_db, set()
-                        )
-                        if status == "error" or value is not None:
-                            errors.append(
-                                "投影中同时使用了通配符和其他列，无法确认脱敏字段在结果中的位置"
-                            )
-            for start, end, _ in wildcard_items:
-                targets = self._wildcard_sources(scope, tokens, start, end)
-                for name in column_list:
-                    status, value = self._resolve_column_in_sources(
-                        targets, str(name), config, current_db, set()
-                    )
-                    if status == "error" or value is not None:
-                        errors.append(
-                            "投影中同时使用了通配符和其他列，无法确认脱敏字段在结果中的位置"
-                        )
-                        break
-            return {}, errors[0] if errors else ""
-        if len(classified) != len(column_list):
-            return (
-                {},
-                "查询结果列数与投影不一致，无法确认脱敏字段在结果中的位置",
-            )
-        for position, (start, end, (kind, detail)) in enumerate(classified):
-            if kind == "invalid":
-                errors.append(detail)
-            elif kind == "column":
-                status, value = self._resolve_parts(
-                    scope, detail[0], config, current_db, set()
-                )
-                if status == "error":
-                    errors.append(value)
-                elif value is not None:
-                    plan[position] = value
-            elif kind == "expr":
-                name = self._expr_output_name(tokens, start, end)
-                if name is None:
-                    name = str(column_list[position]).lower()
-                if name in config["columns"]:
-                    status, value = self._resolve_parts(
-                        scope, [name], config, current_db, set()
-                    )
-                    if status == "error":
-                        errors.append(value)
-                    elif value is not None:
-                        plan[position] = value
-        return plan, errors[0] if errors else ""
-
-    def _masking_plan(self, db_name, statement, column_list, config):
-        tokens = self._lex_tokens(statement)
-        pairs = self._paren_pairs(tokens)
-        if self._has_column_alias_list(tokens, pairs):
-            return {}, "查询使用了列别名列表，无法确认脱敏字段在结果中的位置"
-        current_db = str(db_name).lower() if db_name else None
-        is_query = self._is_word(tokens[0], "SELECT") or self._is_word(
-            tokens[0], "WITH"
-        )
-        if not is_query:
-            # SHOW DEVICES FROM db.table
-            from_index = None
-            for index, token in enumerate(tokens):
-                if self._is_word(token, "FROM"):
-                    from_index = index + 1
-                    break
-            parts = (
-                self._read_name_chain(tokens, from_index, len(tokens))
-                if from_index is not None
-                else []
-            )
-            plan = {}
-            errors = []
-            db = parts[-2] if len(parts) >= 2 else current_db
-            table = parts[-1]
-            for position, name in enumerate(column_list):
-                status, value = self._lookup_rule(config, db, table, str(name))
-                if status == "error":
-                    errors.append(value)
-                elif value is not None:
-                    plan[position] = value
-            return plan, errors[0] if errors else ""
-        names = {self._name(token) for token in tokens if self._is_name(token)}
-        if any(self._is_word(token, "MATCH_RECOGNIZE") for token in tokens) and (
-            names & config["columns"]
-        ):
-            return {}, "MATCH_RECOGNIZE 查询引用了脱敏字段，无法确认其在结果中的位置"
-        branches, scopes = self._parse_query(tokens, 0, len(tokens), pairs)
-        ctx = {
-            "tokens": tokens,
-            "config": config,
-            "current_db": current_db,
-            "scopes": scopes,
-            "taint": {},
-        }
-        validation_error = self._validate_scopes(ctx)
-        if len(branches) > 1:
-            set_error = ""
-            plan = {}
-            for branch in branches:
-                branch_plan, branch_error = self._plan_for_scope(
-                    branch, ctx, column_list
-                )
-                if branch_error:
-                    set_error = branch_error
-                for start, end in branch.items:
-                    kind, detail = self._classify_item(tokens, start, end)
-                    if kind == "wildcard":
-                        return (
-                            {},
-                            "集合查询中使用了 *，无法确认脱敏字段在结果中的位置",
-                        )
-                if branch_plan:
-                    set_error = "集合查询的结果列名取自第一个子查询，无法确认脱敏字段在结果中的位置"
-            if validation_error and "表达式" in validation_error:
-                return {}, validation_error
-            return plan, set_error
-        if not branches:
-            return {}, validation_error
-        plan, plan_error = self._plan_for_scope(branches[0], ctx, column_list)
-        return plan, validation_error or plan_error
-
-    def _mask_result(self, db_name, sql, resultset):
-        config = self._masking_config()
-        if not config["columns"]:
-            return
-        statement, _ = self._read_only_statement(sql)
-        plan, error = self._masking_plan(
-            db_name, statement, resultset.column_list, config
-        )
-        positions = sorted(plan.items())
-        resultset.mask_rule_hit = bool(positions)
-        if positions:
-            rules = {}
-            rows = [list(row) for row in resultset.rows]
-            for index, rule_type in positions:
-                if rule_type not in rules:
-                    rules[rule_type] = self._masking_rule(rule_type)
-                mask_value = rules[rule_type]
-                for row in rows:
-                    if row[index] is not None:
-                        row[index] = mask_value(row[index])
-            resultset.rows = [tuple(row) for row in rows]
-            resultset.is_masked = True
-        if error:
-            raise ValueError(error)
 
     @staticmethod
     def _masking_rule(rule_type):
@@ -1841,37 +925,182 @@ class IoTDBEngine(EngineBase):
             return end - 1
         return None
 
-    def _has_column_alias_list(self, tokens, pairs):
-        """识别 t (a, b)、AS t (a, b)、(子查询) t (a, b) 和 WITH w (a, b) AS (...)。"""
-        for open_index, close in pairs.items():
-            inner = tokens[open_index + 1 : close]
-            if not inner or len(inner) % 2 == 0:
-                continue
-            if not all(
-                (
-                    self._is_name(token)
-                    if offset % 2 == 0
-                    else (token.kind == "symbol" and token.value == ",")
+    def _mask_result(self, db_name, statement, resultset):
+        config = self._masking_config()
+        if not config["columns"]:
+            return
+        tokens = self._lex_tokens(statement)
+        query = self._parse_statement(tokens)
+        plan, error = self._masking_plan(
+            db_name, tokens, query, resultset.column_list, config
+        )
+        positions = sorted(plan.items())
+        resultset.mask_rule_hit = bool(positions)
+        if positions:
+            rules = {}
+            rows = [list(row) for row in resultset.rows]
+            for index, rule_type in positions:
+                if rule_type not in rules:
+                    rules[rule_type] = self._masking_rule(rule_type)
+                mask_value = rules[rule_type]
+                for row in rows:
+                    if row[index] is not None:
+                        row[index] = mask_value(row[index])
+            resultset.rows = [tuple(row) for row in rows]
+            resultset.is_masked = True
+        if error:
+            raise ValueError(error)
+
+    def _masking_plan(self, db_name, tokens, query, column_list, config):
+        """返回 {输出列位置: 脱敏规则} 和第一条错误；只分析最外层投影。"""
+        current_db = str(db_name).lower() if db_name else None
+        sources = query["sources"]
+        plan, errors = {}, []
+
+        def record(position, result):
+            status, value = result
+            if status == "error":
+                errors.append(value)
+            elif value is not None:
+                plan[position] = value
+
+        if not query["items"]:
+            # SHOW DEVICES 的列名就是该表的 TAG/ATTRIBUTE 名。
+            for position, name in enumerate(column_list):
+                record(
+                    position,
+                    self._source_rule(config, current_db, sources[0], str(name)),
                 )
-                for offset, token in enumerate(inner)
-            ):
+            return plan, errors[0] if errors else ""
+        items = [
+            (start, end, self._classify_item(tokens, start, end))
+            for start, end in query["items"]
+        ]
+        wildcards = [item for item in items if item[2][0] == "wildcard"]
+        if len(wildcards) > 1:
+            return {}, "投影中只能使用一个通配符"
+        width = len(column_list) - len(items) + 1
+        if width < 1 or (not wildcards and width != 1):
+            return {}, "查询结果列数与投影不一致，无法确认脱敏字段在结果中的位置"
+        position = 0
+        for start, end, (kind, detail) in items:
+            if kind == "wildcard":
+                candidates, error = self._wildcard_sources(
+                    tokens, start, end, sources, current_db
+                )
+                for offset in range(width):
+                    if error:
+                        errors.append(error)
+                        break
+                    record(
+                        position + offset,
+                        self._resolve_name(
+                            config,
+                            current_db,
+                            candidates,
+                            str(column_list[position + offset]),
+                        ),
+                    )
+                position += width
                 continue
-            if (
-                close + 2 < len(tokens)
-                and self._is_word(tokens[close + 1], "AS")
-                and self._is_symbol(tokens[close + 2], "(")
-            ):
-                return True
-            if open_index < 2:
+            if kind == "invalid":
+                errors.append(detail)
+            elif kind == "column":
+                record(
+                    position,
+                    self._column_rule(config, current_db, sources, detail[0]),
+                )
+            else:
+                error = self._expression_error(
+                    tokens, start, end, sources, config, current_db
+                )
+                if error:
+                    errors.append(error)
+            position += 1
+        return plan, errors[0] if errors else ""
+
+    def _source_rule(self, config, current_db, source, column):
+        return self._lookup_rule(
+            config, source["db"] or current_db, source["table"], column
+        )
+
+    def _resolve_name(self, config, current_db, candidates, column):
+        """在候选表中解析未限定的列；多张表都可能提供受保护列时无法确定来源。"""
+        results = [
+            self._source_rule(config, current_db, source, column)
+            for source in candidates
+        ]
+        for status, value in results:
+            if status == "error":
+                return status, value
+        rules = [value for _, value in results if value is not None]
+        if not rules:
+            return "ok", None
+        if len(candidates) == 1:
+            return "ok", rules[0]
+        return (
+            "error",
+            f"多表查询中的脱敏字段 {column} 需要写成 表.列，无法确定其来源",
+        )
+
+    def _match_sources(self, sources, qualifier, current_db):
+        """按 IoTDB 规则匹配限定符：写了别名只能用别名，未写别名可用 表 或 库.表。"""
+        if len(qualifier) == 1:
+            return [source for source in sources if source["alias"] == qualifier[0]]
+        if len(qualifier) == 2:
+            db, table = qualifier
+            return [
+                source
+                for source in sources
+                if not source["explicit"]
+                and source["table"] == table
+                and (source["db"] or current_db) == db
+            ]
+        return []
+
+    def _column_rule(self, config, current_db, sources, parts):
+        if len(parts) == 1:
+            return self._resolve_name(config, current_db, sources, parts[0])
+        matches = self._match_sources(sources, parts[:-1], current_db)
+        if len(matches) != 1:
+            return "error", f"无法确定列 {'.'.join(parts)} 的来源"
+        return self._source_rule(config, current_db, matches[0], parts[-1])
+
+    def _wildcard_sources(self, tokens, start, end, sources, current_db):
+        qualifier = [
+            self._name(token) for token in tokens[start:end] if self._is_name(token)
+        ]
+        if not qualifier:
+            if len(sources) > 1:
+                # 多表时 * 会混入各表同名列，首版要求写成 表.* 指定唯一来源。
+                return [], "多表查询中不能使用 *，请写成 表.* 指定来源"
+            return sources, ""
+        matches = self._match_sources(sources, qualifier, current_db)
+        if len(matches) != 1:
+            return [], f"无法确定 {'.'.join(qualifier)}.* 的来源"
+        return matches, ""
+
+    def _expression_error(self, tokens, start, end, sources, config, current_db):
+        """投影表达式引用受保护列时返回错误；函数名和末尾的输出别名不是列引用。"""
+        alias_index = self._alias_index(tokens, start, end)
+        index = start
+        while index < end:
+            if index == alias_index or not self._is_name(tokens[index]):
+                index += 1
                 continue
-            if not self._is_name(tokens[open_index - 1]):
+            parts = self._read_name_chain(tokens, index, end)
+            index += len(parts) * 2 - 1
+            if index < end and self._is_symbol(tokens[index], "("):
                 continue
-            before = tokens[open_index - 2]
-            if self._is_symbol(before, ")") or self._is_word(before, "AS"):
-                return True
-            if self._is_name(before):
-                return True
-        return False
+            status, value = self._column_rule(config, current_db, sources, parts)
+            if status == "error":
+                return value
+            if value is not None:
+                return (
+                    f"脱敏字段 {parts[-1]} 出现在投影表达式中，"
+                    "无法确认其在结果中的位置"
+                )
+        return ""
 
     def get_all_databases(self):
         result = self.query(sql="SHOW DATABASES")

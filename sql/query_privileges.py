@@ -118,8 +118,8 @@ def query_priv_check(user, instance, db_name, sql_content, limit_num):
         ]:
             dbs = [db_name]
         elif instance.db_type == "iotdb":
-            # IoTDB 的子查询、CTE、派生表和表函数都能用 db.table 引用其他库，
-            # 由引擎按词法收集全部库引用，无法解析时拒绝执行。
+            # IoTDB 只开放能确定来源的查询写法，由引擎收集 FROM/JOIN 和 WHERE
+            # 子查询中直接引用的全部库，不在白名单内的写法拒绝执行。
             try:
                 dbs = get_engine(instance=instance).query_databases(
                     db_name, sql_content
