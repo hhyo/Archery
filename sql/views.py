@@ -824,7 +824,12 @@ def sqlexport_pre_check(request):
         "warning_count": check_result.warning_count,
         "rows": check_result.to_dict(),
     }
+    if not check_result.rows:
+        # 没拿到统计结果不等于统计为零
+        result["status"] = 1
+        result["msg"] = _("未获取到导出行数统计结果")
+        return JsonResponse(result)
     if check_result.error_count:
         result["status"] = 1
-        result["msg"] = check_result.rows[0].errormessage if check_result.rows else ""
+        result["msg"] = check_result.rows[0].errormessage
     return JsonResponse(result)

@@ -215,6 +215,9 @@
                         return filterParams;
                     },
                 columns: [{
+                    title: '{% translate "工单编号"|escapejs %}',
+                    field: 'audit_id' // 与 /workflow/<audit_id>/ 一致
+                }, {
                     title: '{% translate "工单名称"|escapejs %}',
                     field: 'workflow_name',
                     formatter: function (value, row, index) {
