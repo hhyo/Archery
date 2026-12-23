@@ -16,8 +16,8 @@ mysql-replication moves with PyMySQL. sshtunnel 0.5.1 supports modern Paramiko
 versions that no longer expose `DSSKey`. Paramiko is now declared explicitly
 because Archery imports its RSA-key API directly.
 
-PyMongo is not part of this update: it stays at 4.6.3 and is handled separately,
-because the releases with the published fixes require MongoDB Server 4.4 or newer.
+PyMongo is updated separately, because it changes the minimum MongoDB version.
+See [PyMongo and the minimum MongoDB version](#pymongo-and-the-minimum-mongodb-version).
 
 ## Compatibility boundaries
 
@@ -69,3 +69,23 @@ metadata and MINIMAL metadata with explicit column-name caching were tested.
 Default MINIMAL behavior was checked separately and yields unnamed row keys as
 noted above. These checks do not establish compatibility with all MySQL/MariaDB
 versions or production SSH/authentication policies.
+
+## PyMongo and the minimum MongoDB version
+
+| Dependency | Previous | Updated |
+| --- | --- | --- |
+| PyMongo | 4.6.3 | 4.20.3 |
+
+**MongoDB 4.4 or newer is now required.** PyMongo 4.6.3 is affected by published
+security advisories, and the releases with the fixes no longer support older
+servers. After this upgrade Archery cannot connect to MongoDB 4.2 or older:
+queries, SQL release workflows and management of those instances stop working,
+and the connection test reports the version PyMongo requires.
+
+Before upgrading Archery, check the version of every MongoDB instance and upgrade
+the older ones. MongoDB 4.4 is only the compatibility minimum and has itself
+reached end of life, so choose a release that MongoDB still maintains as the
+upgrade target.
+
+Archery 1.14.x can still connect to older servers, but it keeps PyMongo 4.6.3,
+which is affected by these advisories. Staying on 1.14.x is not a security fix.
