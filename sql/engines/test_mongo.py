@@ -6,6 +6,7 @@ from unittest.mock import patch, MagicMock
 from bson.objectid import ObjectId
 from bson.int64 import Int64
 from bson.regex import Regex
+from bson.timestamp import Timestamp
 
 from sql.engines.mongo import MongoEngine, JsonDecoder, mongo_error
 from sql.engines.models import ResultSet
@@ -318,7 +319,37 @@ class TestExecuteShellSql:
         )
         assert success is True
         assert affected == 3
-        mock_coll.update_many.assert_called_once()
+        # multi 只用于选择方法，pymongo 不接受该参数
+        mock_coll.update_many.assert_called_once_with({"a": 1}, {"$set": {"b": 2}})
+
+    def test_update_with_multi_keeps_other_options(self, mongo_engine):
+        mock_coll = self._mock_collection(mongo_engine)
+        mock_coll.update_many.return_value = MagicMock(
+            acknowledged=True, matched_count=0, modified_count=0
+        )
+
+        success, _, _ = mongo_engine._execute_shell_sql(
+            "db.test.update({'a':1},{'$set':{'b':2}},{'upsert':true,'multi':true})",
+            "test_db",
+        )
+        assert success is True
+        mock_coll.update_many.assert_called_once_with(
+            {"a": 1}, {"$set": {"b": 2}}, upsert=True
+        )
+
+    def test_update_with_multi_false(self, mongo_engine):
+        mock_coll = self._mock_collection(mongo_engine)
+        mock_coll.update_one.return_value = MagicMock(
+            acknowledged=True, matched_count=1, modified_count=1
+        )
+
+        success, _, affected = mongo_engine._execute_shell_sql(
+            "db.test.update({'a':1},{'$set':{'b':2}},{'multi':false})", "test_db"
+        )
+        assert success is True
+        assert affected == 1
+        mock_coll.update_one.assert_called_once_with({"a": 1}, {"$set": {"b": 2}})
+        mock_coll.update_many.assert_not_called()
 
     def test_update_without_multi(self, mongo_engine):
         mock_coll = self._mock_collection(mongo_engine)
@@ -519,6 +550,23 @@ class TestExecuteShellSql:
         assert json.loads(result)["ok"] == 1
         mock_db.command.assert_called_once_with("convertToCapped", "test", size=1024)
         assert mock_conn.__getitem__.called
+
+    def test_convertToCapped_on_replica_set(self, mongo_engine):
+        """副本集的返回中带有无法序列化为 JSON 的 Timestamp"""
+        _, mock_db, _ = _mock_collection(mongo_engine)
+        cluster_time = Timestamp(1767225600, 1)
+        mock_db.command.return_value = {
+            "ok": 1.0,
+            "$clusterTime": {"clusterTime": cluster_time},
+            "operationTime": cluster_time,
+        }
+
+        success, result, affected = mongo_engine._execute_shell_sql(
+            "db.test.convertToCapped({'size':1024})", "test_db"
+        )
+        assert success is True
+        assert affected == 0
+        assert json.loads(result) == {"ok": 1}
 
     def test_convertToCapped_with_numeric_size(self, mongo_engine):
         _, mock_db, _ = _mock_collection(mongo_engine)
