@@ -79,6 +79,23 @@ class TestJsonDecoder:
     def test_decode_empty_array(self):
         assert self.de.decode("[]") == []
 
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('{\n    "id":1,\n    name:"ceshi",\n}', {"id": 1, "name": "ceshi"}),
+            ("[1,2,]", [1, 2]),
+            ("{'a':{'b':2,},'c':[1,{'d':3,},],}", {"a": {"b": 2}, "c": [1, {"d": 3}]}),
+        ],
+    )
+    def test_decode_trailing_comma(self, text, expected):
+        """尾随逗号不应丢弃已解析的内容"""
+        assert self.de.decode(text) == expected
+
+    @pytest.mark.parametrize("text", ["{,}", "[,]", "{'a':1,,}", "[1,,]"])
+    def test_decode_extra_comma(self, text):
+        with pytest.raises(Exception):
+            self.de.decode(text)
+
     def test_decode_none_when_empty_string(self):
         assert self.de.decode("") is None
 
@@ -357,6 +374,18 @@ class TestExecuteShellSql:
         )
         assert success is True
         assert affected == 5
+
+    def test_deleteMany_trailing_comma_keeps_filter(self, mongo_engine):
+        mock_coll = self._mock_collection(mongo_engine)
+        mock_coll.delete_many.return_value = MagicMock(
+            acknowledged=True, deleted_count=1
+        )
+
+        success, _, _ = mongo_engine._execute_shell_sql(
+            "db.test.deleteMany({'a':1,})", "test_db"
+        )
+        assert success is True
+        mock_coll.delete_many.assert_called_once_with({"a": 1})
 
     def test_remove_justOne(self, mongo_engine):
         mock_coll = self._mock_collection(mongo_engine)
@@ -1276,6 +1305,20 @@ class TestQuery:
             filter={"a": 1}, projection={"name": 1}, sort=[("name", 1)], limit=5, skip=2
         )
         mongo_engine.close.assert_not_called()
+
+    def test_query_find_trailing_comma_keeps_filter(self, mongo_engine):
+        _, _, mock_coll = self._mock_query_collection(mongo_engine)
+        mock_coll.find.return_value = [{"id": 1, "name": "ceshi"}]
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql='db.t1.find({\n    "id":1,\n    name:"ceshi",\n}, {name:1})',
+            limit_num=10,
+        )
+        assert result.error is None
+        mock_coll.find.assert_called_once_with(
+            filter={"id": 1, "name": "ceshi"}, projection={"name": 1}, limit=10
+        )
 
     def test_query_explain_filters_server_info_and_ok(self, mongo_engine):
         _, _, mock_coll = self._mock_query_collection(mongo_engine)

@@ -50,7 +50,7 @@ class JsonDecoder:
             tokener.next()
             tk_temp = tokener.cur_token()
             if tk_temp == "}":
-                return {}
+                return obj
             # 限制key的格式
             if not isinstance(
                 tk_temp, str
@@ -90,7 +90,7 @@ class JsonDecoder:
             tokener.next()
             tk_temp = tokener.cur_token()
             if tk_temp == "]":
-                return []
+                return arr
             if tk_temp == "{":
                 val = self.__json_object(tokener)
             elif tk_temp == "[":
