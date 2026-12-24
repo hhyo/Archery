@@ -650,6 +650,46 @@ class TestWorkflow(APITestCase):
         self.assertEqual(r.json()["workflow"]["engineer"], self.user.username)
         self.assertEqual(r.json()["workflow"]["engineer_display"], self.user.display)
 
+    def test_submit_workflow_without_is_offline_export(self):
+        """测试不传is_offline_export时按SQL上线工单处理"""
+        json_data = {
+            "workflow": {
+                "workflow_name": "上线工单1",
+                "group_id": 1,
+                "db_name": "test_db",
+                "instance": self.ins.id,
+            },
+            "sql_content": "alter table abc add column note varchar(64);",
+        }
+        r = self.client.post("/api/v1/workflow/", json_data, format="json")
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED)
+        workflow = SqlWorkflow.objects.get(id=r.json()["workflow"]["id"])
+        self.assertEqual(workflow.is_offline_export, 0)
+
+    @patch("sql_api.serializers.get_engine")
+    def test_submit_workflow_without_is_offline_export_forces_backup(
+        self, mock_get_engine
+    ):
+        """测试不传is_offline_export时仍按规则强制备份"""
+        check_result = ReviewSet(rows=[ReviewResult(errlevel=0, affected_rows=1)])
+        check_result.syntax_type = 1
+        mock_get_engine.return_value.auto_backup = True
+        mock_get_engine.return_value.execute_check.return_value = check_result
+        json_data = {
+            "workflow": {
+                "workflow_name": "上线工单1",
+                "group_id": 1,
+                "db_name": "test_db",
+                "instance": self.ins.id,
+                "is_backup": False,
+            },
+            "sql_content": "alter table abc add column note varchar(64);",
+        }
+        r = self.client.post("/api/v1/workflow/", json_data, format="json")
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED)
+        workflow = SqlWorkflow.objects.get(id=r.json()["workflow"]["id"])
+        self.assertTrue(workflow.is_backup)
+
     def test_submit_workflow_super(self):
         """测试管理员提交SQL上线工单，可以指定用户"""
         User.objects.filter(id=self.user.id).update(is_superuser=1)
