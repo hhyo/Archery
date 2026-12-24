@@ -589,7 +589,8 @@ class MongoEngine(EngineBase):
                     parsed_args[2] if len(parsed_args) > 2 else {}
                 )
                 opts = opts or {}
-                use_many = opts.get("multi", False) if isinstance(opts, dict) else False
+                # multi 只用于选择方法，pymongo 不接受该参数
+                use_many = opts.pop("multi", False) if isinstance(opts, dict) else False
                 if use_many:
                     result = coll.update_many(parsed_args[0], parsed_args[1], **opts)
                 else:
@@ -701,9 +702,10 @@ class MongoEngine(EngineBase):
                     if isinstance(parsed_args[0], dict)
                     else parsed_args[0]
                 )
-                result = db.command("convertToCapped", collection, size=size)
+                # 执行失败时 command 会抛出异常；副本集的返回带有 Timestamp，无法转为 JSON，故不直接返回
+                db.command("convertToCapped", collection, size=size)
                 affected_rows = 0
-                result_doc = result
+                result_doc = {"ok": 1}
             elif method == "bulkWrite":
                 from pymongo.operations import (
                     InsertOne,
