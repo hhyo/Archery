@@ -67,6 +67,7 @@ env = environ.Env(
             "tdengine",
             "mqtt",
             "rabbitmq",
+            "iotdb",
         ],
     ),
     ENABLED_NOTIFIERS=(
@@ -123,6 +124,7 @@ AVAILABLE_ENGINES = {
     "tdengine": {"path": "sql.engines.tdengine:TDengineEngine"},
     "mqtt": {"path": "sql.engines.mqtt:MqttEngine"},
     "rabbitmq": {"path": "sql.engines.rabbitmq:RabbitmqEngine"},
+    "iotdb": {"path": "sql.engines.iotdb:IoTDBEngine"},
 }
 
 ENABLED_NOTIFIERS = env("ENABLED_NOTIFIERS")
