@@ -609,17 +609,39 @@ class IoTDBEngine(EngineBase):
         # SHOW 返回相同的运行信息，普通查询同样不开放。
         if db_name and str(db_name).lower() in self._SYSTEM_DATABASES:
             return True
-        for index in range(len(tokens) - 1):
-            token = tokens[index]
-            next_token = tokens[index + 1]
+        for index, token in enumerate(tokens):
+            if not (
+                self._is_name(token) and self._name(token) in self._SYSTEM_DATABASES
+            ):
+                continue
             if (
-                self._is_name(token)
-                and self._name(token) in self._SYSTEM_DATABASES
-                and next_token.kind == "symbol"
-                and next_token.value == "."
+                index + 1 < len(tokens)
+                and tokens[index + 1].kind == "symbol"
+                and tokens[index + 1].value == "."
             ):
                 return True
+            # DDL 直接指定库名时没有点号，例如 DROP DATABASE information_schema。
+            # 允许 IF EXISTS / IF NOT EXISTS 这几类语法词出现在 DATABASE 与库名之间。
+            for previous in range(index - 1, max(index - 5, -1), -1):
+                previous_token = tokens[previous]
+                if self._is_word(previous_token, "DATABASE"):
+                    return True
+                if not (
+                    self._is_word(previous_token, "IF")
+                    or self._is_word(previous_token, "NOT")
+                    or self._is_word(previous_token, "EXISTS")
+                ):
+                    break
         return False
+
+    def _write_system_database_error(self, statement, db_name):
+        try:
+            tokens, _ = _lex_sql(statement)
+        except ValueError as e:
+            return f"SQL解析失败：{e}"
+        if self._references_system_database(tokens, db_name):
+            return "不支持写入 IoTDB 系统库！"
+        return ""
 
     def query_check(self, db_name=None, sql=""):
         result = {"msg": "", "bad_query": False, "filtered_sql": sql, "has_star": False}
@@ -1697,6 +1719,12 @@ class IoTDBEngine(EngineBase):
                     errormessage="仅支持DML和DDL语句，查询语句请使用SQL查询功能！",
                 )
 
+            system_database_error = self._write_system_database_error(
+                statement, db_name
+            )
+            if system_database_error:
+                return syntax_error(system_database_error)
+
             if critical_regex:
                 try:
                     matched = critical_regex.match(
@@ -2006,12 +2034,22 @@ class IoTDBEngine(EngineBase):
         """执行 DDL/DML 语句。"""
         result = ResultSet(full_sql=sql)
         try:
-            conn = self.get_connection(db_name=db_name)
             formatted_sql = sqlparse.format(sql or "", strip_comments=True)
+            statements = []
             for statement in sqlparse.split(formatted_sql):
                 statement = statement.strip().rstrip(";").strip()
                 if statement:
-                    conn.execute_non_query_statement(statement)
+                    statements.append(statement)
+            for statement in statements:
+                system_database_error = self._write_system_database_error(
+                    statement, db_name
+                )
+                if system_database_error:
+                    result.error = system_database_error
+                    return result
+            conn = self.get_connection(db_name=db_name)
+            for statement in statements:
+                conn.execute_non_query_statement(statement)
         except Exception as e:
             logger.warning(f"IoTDB语句执行报错，语句：{sql}，错误信息{e}")
             result.error = str(e)

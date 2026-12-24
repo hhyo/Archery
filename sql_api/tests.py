@@ -523,6 +523,20 @@ class TestWorkflow(APITestCase):
         self.async_task_patcher.stop()
         self.notify_patcher.stop()
 
+    def _create_iotdb_instance(self, instance_name):
+        instance = Instance.objects.create(
+            instance_name=instance_name,
+            type="master",
+            db_type="iotdb",
+            host="127.0.0.1",
+            port=6667,
+            user="root",
+            password="root",
+        )
+        instance.resource_group.add(self.res_group)
+        instance.instance_tag.add(self.ins_tag.id)
+        return instance
+
     def test_get_sql_workflow_list(self):
         """测试获取SQL上线工单列表"""
         r = self.client.get("/api/v1/workflow/", format="json")
@@ -594,6 +608,42 @@ class TestWorkflow(APITestCase):
         r = self.client.post("/api/v1/workflow/sqlcheck/", json_data, format="json")
         print(json.loads(r.content))
         self.assertDictEqual(json.loads(r.content), {"errors": "RuntimeError"})
+
+    def test_check_allows_blank_db_name_for_iotdb(self):
+        """全新 IoTDB 实例没有用户库时，CREATE DATABASE 检查不能因 db_name 为空被拦下。"""
+        from sql.engines.iotdb import IoTDBEngine
+        from sql.engines.models import ResultSet
+
+        iotdb = self._create_iotdb_instance("iotdb_fresh_check")
+        json_data = {
+            "full_sql": "CREATE DATABASE demo",
+            "db_name": "",
+            "instance_id": iotdb.id,
+        }
+
+        def fake_query(self, db_name=None, sql="", **kwargs):
+            if sql == "SHOW DATABASES":
+                return ResultSet(rows=[("information_schema",), ("__internal",)])
+            raise AssertionError(f"unexpected metadata query: {sql}")
+
+        with patch.object(IoTDBEngine, "query", fake_query):
+            r = self.client.post("/api/v1/workflow/sqlcheck/", json_data, format="json")
+
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.json()["error_count"], 0)
+
+    @patch("sql_api.api_workflow.get_engine")
+    def test_check_requires_db_name_for_non_iotdb(self, mock_get_engine):
+        json_data = {
+            "full_sql": "alter table abc add column note varchar(64);",
+            "db_name": "",
+            "instance_id": self.ins.id,
+        }
+
+        r = self.client.post("/api/v1/workflow/sqlcheck/", json_data, format="json")
+
+        self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST)
+        mock_get_engine.assert_not_called()
 
     @patch("sql_api.api_workflow.get_engine")
     def test_check(self, _get_engine):
@@ -676,6 +726,63 @@ class TestWorkflow(APITestCase):
         self.assertEqual(r.json()["workflow"]["workflow_name"], "上线工单1")
         self.assertEqual(r.json()["workflow"]["engineer"], self.user.username)
         self.assertEqual(r.json()["workflow"]["engineer_display"], self.user.display)
+
+    def test_submit_workflow_allows_blank_db_name_for_iotdb(self):
+        iotdb = self._create_iotdb_instance("iotdb_fresh_submit")
+        json_data = {
+            "workflow": {
+                "workflow_name": "创建首个 IoTDB 数据库",
+                "group_id": 1,
+                "db_name": "",
+                "instance": iotdb.id,
+                "is_offline_export": 0,
+            },
+            "sql_content": "CREATE DATABASE demo",
+        }
+
+        r = self.client.post("/api/v1/workflow/", json_data, format="json")
+
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED)
+        workflow = SqlWorkflow.objects.get(id=r.json()["workflow"]["id"])
+        self.assertEqual(workflow.db_name, "")
+
+    @patch("sql_api.api_workflow_operations.async_task")
+    def test_submit_sql_workflows_ui_allows_blank_db_name_for_iotdb(
+        self, mock_async_task
+    ):
+        iotdb = self._create_iotdb_instance("iotdb_ui_submit")
+        json_data = {
+            "workflow": {
+                "workflow_name": "创建首个 IoTDB 数据库",
+                "group_id": 1,
+                "db_name": "",
+                "instance": iotdb.id,
+                "is_offline_export": 0,
+            },
+            "sql_content": "CREATE DATABASE demo",
+        }
+
+        r = self.client.post("/api/v1/sql-workflows/", json_data, format="json")
+
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED)
+        workflow = SqlWorkflow.objects.get(id=r.json()["data"]["workflow_id"])
+        self.assertEqual(workflow.db_name, "")
+
+    def test_submit_workflow_requires_db_name_for_non_iotdb(self):
+        json_data = {
+            "workflow": {
+                "workflow_name": "缺少数据库的普通 SQL 工单",
+                "group_id": 1,
+                "db_name": "",
+                "instance": self.ins.id,
+                "is_offline_export": 0,
+            },
+            "sql_content": "alter table abc add column note varchar(64);",
+        }
+
+        r = self.client.post("/api/v1/workflow/", json_data, format="json")
+
+        self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_submit_workflow_without_is_offline_export(self):
         """测试不传is_offline_export时按SQL上线工单处理"""

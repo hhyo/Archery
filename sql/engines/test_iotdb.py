@@ -1003,6 +1003,67 @@ def test_execute_check_accepts_ddl_dml_and_comments():
 @pytest.mark.parametrize(
     "sql",
     [
+        "DROP DATABASE information_schema",
+        "DROP DATABASE __internal",
+        "DROP DATABASE IF EXISTS information_schema",
+        "CREATE DATABASE information_schema",
+        "CREATE TABLE information_schema.leak (time TIMESTAMP TIME, value TEXT FIELD)",
+        "ALTER DATABASE __internal SET PROPERTIES TTL = 1",
+        "INSERT INTO demo.sensor SELECT * FROM information_schema.queries",
+        "DROP TABLE __internal.sensor",
+    ],
+)
+def test_execute_check_rejects_system_database_references(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "__internal", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    assert "系统库" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_rejects_system_database_context():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="information_schema",
+        sql="DROP TABLE demo.sensor",
+    )
+
+    assert result.error_count == 1
+    assert "系统库" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_allows_system_database_like_names():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": []},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            CREATE DATABASE information_schema_demo;
+            CREATE TABLE demo.information_schema (x INT32 FIELD);
+        """,
+    )
+
+    assert result.error_count == 0
+    assert [row.errlevel for row in result.rows] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         "CREATE TABLE demo.new_sensor (x INT32 FIELD) junk;",
         "CREATE TABLE demo.new_sensor (x INT32 FIELD) COMMENT 'ok' junk;",
         "CREATE TABLE demo.new_sensor (x INT32 FIELD) WITH (TTL = 1000) junk;",
@@ -1242,6 +1303,24 @@ def test_execute_reports_driver_error_and_closes(mock_table_session, engine):
 
     assert result.error == "boom"
     session.close.assert_called_once()
+
+
+@patch("sql.engines.iotdb.TableSession")
+def test_execute_rejects_system_database_references(mock_table_session, engine):
+    session = Mock()
+    mock_table_session.return_value = session
+
+    result = engine.execute(
+        db_name="demo",
+        sql=(
+            "INSERT INTO demo.sensor(time, x) "
+            "SELECT time, x FROM information_schema.queries"
+        ),
+    )
+
+    assert result.error
+    assert "系统库" in result.error
+    session.execute_non_query_statement.assert_not_called()
 
 
 @patch.object(IoTDBEngine, "execute")
