@@ -160,6 +160,8 @@ def test_query_check_accepts_read_only_statements(engine):
         "DESC sensor;",
         "describe sensor",
         'DESCRIBE "sensor"',
+        "SELECT * FROM sensor WHERE limit = 1",
+        "SELECT * FROM sensor ORDER BY limit",
     ]:
         result = engine.query_check(db_name="demo", sql=sql)
         assert result["bad_query"] is False, sql
@@ -1232,6 +1234,26 @@ def test_query_api_masks_every_duplicate_column(iotdb_query_api):
 
 
 @pytest.mark.django_db
+def test_query_api_rejects_lateral_alias_leak(iotdb_query_api):
+    client, _ = iotdb_query_api
+    phone = Field(TSDataType.STRING, RAW_OWNER_PHONE.encode())
+
+    response, session = _post_iotdb_query(
+        client,
+        "SELECT owner_phone AS p, p FROM sensor",
+        ["p", "p"],
+        [[phone, phone]],
+    )
+
+    body = response.json()
+    assert body["status"] == 1
+    assert body["msg"].startswith("数据脱敏异常")
+    assert body["data"] == {}
+    assert RAW_OWNER_PHONE not in response.content.decode()
+    session.execute_query_statement.assert_called_once()
+
+
+@pytest.mark.django_db
 def test_query_api_marks_unmasked_result_and_query_log(iotdb_query_api):
     from sql.models import QueryLog
 
@@ -1381,7 +1403,6 @@ def test_query_masking_handles_comments(masking_rules, sql):
 @pytest.mark.parametrize(
     "sql",
     [
-        "SELECT s.* AS (a, b, c, d) FROM sensor s",
         "SELECT * AS x FROM sensor",
         "SELECT count(t.*) FROM sensor t",
     ],
@@ -1733,6 +1754,60 @@ def test_query_masking_uses_source_rule_when_alias_matches_other_column(
     )
     assert not result.error, result.error
     assert result.rows == [("SN-****01",)]
+    assert result.is_masked is True
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT owner_phone AS p, p FROM sensor",
+        "SELECT owner_phone AS p, upper(p) FROM sensor",
+        "SELECT owner_phone AS p, p AS q FROM sensor",
+    ],
+)
+def test_query_masking_rejects_lateral_alias_of_masked_column(masking_rules, sql):
+    resultset = ResultSet(
+        column_list=["p", "_col1"], rows=[("13812345678", "13812345678")]
+    )
+
+    result = masking_rules.query_masking(db_name="demo", sql=sql, resultset=resultset)
+
+    assert "前序别名" in result.error
+
+
+@pytest.mark.django_db
+def test_query_masking_allows_lateral_alias_of_public_column(masking_rules):
+    resultset = ResultSet(column_list=["t", "x"], rows=[(21.5, 22.5)])
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT temperature AS t, t + 1 AS x FROM sensor",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [(21.5, 22.5)]
+    assert result.is_masked is False
+
+
+@pytest.mark.django_db
+def test_query_masking_allows_same_name_alias_with_later_column_reference(
+    masking_rules,
+):
+    resultset = ResultSet(
+        column_list=["owner_phone", "owner_phone"],
+        rows=[("13812345678", "13812345678")],
+    )
+
+    result = masking_rules.query_masking(
+        db_name="demo",
+        sql="SELECT owner_phone AS owner_phone, owner_phone FROM sensor",
+        resultset=resultset,
+    )
+
+    assert not result.error, result.error
+    assert result.rows == [("138****5678", "138****5678")]
     assert result.is_masked is True
 
 
@@ -2166,6 +2241,22 @@ UNSUPPORTED_QUERIES = [
         "SELECT device_id, avg(temperature) OVER "
         "(PARTITION BY (SELECT 1 FROM private_db.sensor)) FROM sensor",
         id="over-subquery",
+    ),
+    pytest.param(
+        "SELECT s.* AS (a, b, c, d) FROM sensor s",
+        id="select-all-column-alias-list",
+    ),
+    pytest.param("SELECT s.* AS (a) FROM sensor s", id="select-all-column-alias"),
+    pytest.param(
+        "SELECT * AS (a) FROM sensor", id="unqualified-select-all-column-alias"
+    ),
+    pytest.param(
+        "SELECT * FROM sensor WHERE x = 1 LIMIT " "(SELECT 1 FROM private_db.sensor)",
+        id="limit-subquery",
+    ),
+    pytest.param(
+        "SELECT * FROM sensor WHERE x = 1 OFFSET " "(SELECT 1 FROM private_db.sensor)",
+        id="offset-subquery",
     ),
 ]
 

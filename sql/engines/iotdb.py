@@ -544,6 +544,11 @@ class IoTDBEngine(EngineBase):
         query["items"].append((item_start, index))
         if any(item_start >= item_end for item_start, item_end in query["items"]):
             raise ValueError("投影不完整")
+        if any(
+            self._has_wildcard_alias_list(tokens, item_start, item_end)
+            for item_start, item_end in query["items"]
+        ):
+            raise ValueError("不支持通配符列的别名列表")
         if index >= end:
             raise ValueError("查询必须包含 FROM")
         self._scan_expression(tokens, projection_start, index, pairs, query, False)
@@ -640,7 +645,17 @@ class IoTDBEngine(EngineBase):
         )
         return index
 
-    def _is_clause_start(self, tokens, index, end):
+    def _is_row_count_start(self, tokens, index, end):
+        if index >= end:
+            return False
+        following = tokens[index]
+        return (
+            following.kind == "number"
+            or self._is_word(following, "ALL")
+            or self._is_symbol(following, "?")
+        )
+
+    def _is_clause_start(self, tokens, index, end, in_clauses=False):
         token = tokens[index]
         if token.kind != "word":
             return False
@@ -655,19 +670,20 @@ class IoTDBEngine(EngineBase):
                 and self._is_word(tokens[index + 2], "AS")
                 and self._is_symbol(tokens[index + 3], "(")
             )
-        if keyword not in ("LIMIT", "OFFSET") or index + 1 >= end:
+        if keyword not in ("LIMIT", "OFFSET"):
             return False
-        following = tokens[index + 1]
-        return (
-            following.kind == "number"
-            or self._is_word(following, "ALL")
-            or self._is_symbol(following, "?")
-        )
+        if in_clauses and index + 1 < end and self._is_symbol(tokens[index + 1], "("):
+            # 子句扫描阶段把 LIMIT/OFFSET 后的括号表达式按非法 rowCount 拒绝，
+            # 避免其中子查询被当成 WHERE 子查询；普通标识符用法保留原有判断。
+            return True
+        return self._is_row_count_start(tokens, index + 1, end)
 
     def _parse_clauses(self, tokens, index, end, pairs, query, nested):
         clause, clause_start = None, index
         while index <= end:
-            if index == end or self._is_clause_start(tokens, index, end):
+            if index == end or self._is_clause_start(
+                tokens, index, end, in_clauses=True
+            ):
                 self._scan_expression(
                     tokens,
                     clause_start,
@@ -679,6 +695,10 @@ class IoTDBEngine(EngineBase):
                 if index == end:
                     break
                 clause, clause_start = tokens[index].value.upper(), index + 1
+                if clause in ("LIMIT", "OFFSET") and not self._is_row_count_start(
+                    tokens, clause_start, end
+                ):
+                    raise ValueError("LIMIT/OFFSET 后只允许整数、ALL 或 ?")
             elif self._is_symbol(tokens[index], "("):
                 index = pairs[index]
             index += 1
@@ -908,6 +928,25 @@ class IoTDBEngine(EngineBase):
             index += 2
         return False
 
+    def _has_wildcard_alias_list(self, tokens, start, end):
+        """投影中使用通配符时不允许再写 AS 列别名列表。"""
+        if not self._is_wildcard_usage(tokens, start, end):
+            return False
+        depth = 0
+        for index in range(start, end - 1):
+            token = tokens[index]
+            if self._is_symbol(token, "("):
+                depth += 1
+            elif self._is_symbol(token, ")"):
+                depth -= 1
+            elif (
+                depth == 0
+                and self._is_word(token, "AS")
+                and self._is_symbol(tokens[index + 1], "(")
+            ):
+                return True
+        return False
+
     def _alias_index(self, tokens, start, end):
         """表达式投影末尾的输出别名位置；别名本身就是结果列名，按列名脱敏即可。"""
         if (
@@ -927,6 +966,35 @@ class IoTDBEngine(EngineBase):
             ):
                 return end - 1
         return None
+
+    @staticmethod
+    def _column_alias(tokens, start, end, parts):
+        """简单列投影末尾的输出别名；仅对分类为 column 的投影项调用。"""
+        if end - start == len(parts) * 2 - 1:
+            return None
+        return tokens[end - 1].value.lower()
+
+    def _lateral_alias_reference_error(
+        self, tokens, start, end, alias_index, sensitive_aliases
+    ):
+        """后续投影项引用前面脱敏列的输出别名时拒绝。"""
+        if not sensitive_aliases:
+            return ""
+        index = start
+        while index < end:
+            if index == alias_index or not self._is_name(tokens[index]):
+                index += 1
+                continue
+            parts = self._read_name_chain(tokens, index, end)
+            index += len(parts) * 2 - 1
+            if index < end and self._is_symbol(tokens[index], "("):
+                continue
+            if len(parts) == 1 and parts[0] in sensitive_aliases:
+                return (
+                    f"投影引用了脱敏字段的前序别名 {parts[0]}，"
+                    "无法确认脱敏字段在结果中的位置"
+                )
+        return ""
 
     def _mask_result(self, db_name, statement, resultset):
         config = self._masking_config()
@@ -985,8 +1053,24 @@ class IoTDBEngine(EngineBase):
         width = len(column_list) - len(items) + 1
         if width < 1 or (not wildcards and width != 1):
             return {}, "查询结果列数与投影不一致，无法确认脱敏字段在结果中的位置"
+        # 后续投影项可以引用前面的输出别名，脱敏列的别名一旦被引用就拒绝。
+        sensitive_aliases = set()
         position = 0
         for start, end, (kind, detail) in items:
+            alias = None
+            alias_index = None
+            if kind == "column":
+                alias = self._column_alias(tokens, start, end, detail[0])
+                if alias is not None:
+                    alias_index = end - 1
+            elif kind == "expr":
+                alias_index = self._alias_index(tokens, start, end)
+            if kind in ("column", "expr"):
+                error = self._lateral_alias_reference_error(
+                    tokens, start, end, alias_index, sensitive_aliases
+                )
+                if error:
+                    errors.append(error)
             if kind == "wildcard":
                 candidates, error = self._wildcard_sources(
                     tokens, start, end, sources, current_db
@@ -1009,10 +1093,15 @@ class IoTDBEngine(EngineBase):
             if kind == "invalid":
                 errors.append(detail)
             elif kind == "column":
-                record(
-                    position,
-                    self._column_rule(config, current_db, sources, detail[0]),
-                )
+                result = self._column_rule(config, current_db, sources, detail[0])
+                record(position, result)
+                if (
+                    alias is not None
+                    and alias != detail[0][-1]
+                    and result[0] == "ok"
+                    and result[1] is not None
+                ):
+                    sensitive_aliases.add(alias)
             else:
                 error = self._expression_error(
                     tokens, start, end, sources, config, current_db
