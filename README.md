@@ -46,8 +46,6 @@
 | RabbitMQ   | × | ×  | √  | × | × | × | × | × | × | × |
 | IoTDB      | √ | √  | √  | × | × | × | × | × | × | × |
 
-> IoTDB 通过原生客户端（默认端口 6667）支持 2.0.x Table 模型的 SQL 查询与 SQL 上线。查询侧支持 SHOW DATABASES、SHOW TABLES、SHOW DEVICES FROM、DESC/DESCRIBE 元数据命令，以及单条 SELECT 查询（FROM/JOIN 直接引用表或 库.表，支持 JOIN ... ON、CROSS JOIN 和逗号连接，WHERE 中可使用一层单表子查询）；支持按库配置查询权限与行数限制、按字段配置数据脱敏。SQL 上线支持数据库/表 DDL 及 INSERT/UPDATE/DELETE，不支持跨语句事务回滚；不支持 Tree 模型、备份、会话管理等能力。暂不支持 CTE、派生表、集合查询、带括号的 JOIN、JOIN ... USING、表函数和 COLUMNS(...) 等写法。
-
 
 快速开始
 ===============
