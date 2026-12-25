@@ -1,7 +1,8 @@
 # -*- coding: UTF-8 -*-
-"""IoTDB 引擎单元测试（Table 模型只读查询）。"""
+"""IoTDB 引擎单元测试（Table 模型查询、脱敏与 SQL 上线）。"""
 
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import pytest
 from iotdb.table_session import TableSessionConfig
@@ -57,6 +58,34 @@ def make_row(fields):
     return RowRecord(0, fields)
 
 
+def make_audit_engine(
+    databases=("information_schema", "demo"),
+    tables=None,
+    critical_ddl_regex="",
+):
+    engine = IoTDBEngine(instance=make_mock_instance())
+    engine.config = Mock()
+    engine.config.get.return_value = critical_ddl_regex
+    tables = tables or {}
+
+    def fake_query(db_name=None, sql="", **kwargs):
+        if sql == "SHOW DATABASES":
+            return ResultSet(rows=[(database,) for database in databases])
+        if sql == "SHOW TABLES":
+            return ResultSet(rows=[(table,) for table in tables.get(db_name, [])])
+        raise AssertionError(f"unexpected metadata query: {db_name}, {sql}")
+
+    engine.query = Mock(side_effect=fake_query)
+    return engine
+
+
+def make_workflow(sql, db_name="demo"):
+    return SimpleNamespace(
+        db_name=db_name,
+        sqlworkflowcontent=SimpleNamespace(sql_content=sql),
+    )
+
+
 @pytest.fixture
 def engine():
     return IoTDBEngine(instance=make_mock_instance())
@@ -64,9 +93,8 @@ def engine():
 
 def test_engine_base_info(engine):
     assert engine.name == "IoTDB"
-    assert engine.info == "Apache IoTDB engine (Table model, read-only)"
+    assert engine.info == "Apache IoTDB engine (Table model)"
     assert engine.test_query == "SHOW DATABASES"
-    assert engine.read_only is True
 
 
 def test_engine_is_registered(engine):
@@ -74,9 +102,8 @@ def test_engine_is_registered(engine):
     assert engine.auto_backup is False
 
 
-def test_workflow_engine_map_excludes_read_only_engine():
-    assert "iotdb" in engine_map
-    assert "iotdb" not in get_workflow_engine_map()
+def test_workflow_engine_map_includes_iotdb():
+    assert get_workflow_engine_map().get("iotdb") is IoTDBEngine
 
 
 @patch("sql.engines.iotdb.TableSession")
@@ -812,28 +839,667 @@ def test_describe_table_returns_columns(mock_query, engine):
     mock_query.assert_called_once_with(db_name="demo", sql='DESCRIBE "sensor"')
 
 
-def test_execute_check_rejects_workflow(engine):
-    result = engine.execute_check(db_name="demo", sql="CREATE TABLE sensor")
+def test_execute_check_empty_sql():
+    engine = make_audit_engine()
+
+    result = engine.execute_check(db_name="demo", sql="-- comment only\n;")
 
     assert result.error_count == 1
     assert result.rows[0].errlevel == 2
-    assert "只读" in result.rows[0].errormessage
+    assert "SQL内容不能为空" in result.rows[0].errormessage
+    engine.query.assert_not_called()
 
 
-def test_execute_rejects_writes(engine):
-    result = engine.execute(db_name="demo", sql="DROP TABLE sensor")
+def test_execute_check_tracks_new_database_and_table():
+    engine = make_audit_engine(databases=("information_schema",))
 
-    assert "只读" in result.error
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            CREATE DATABASE new_db;
+            CREATE TABLE new_db.sensor (x INT32 FIELD);
+            INSERT INTO new_db.sensor(time, x) VALUES (1, 1);
+        """,
+    )
+
+    assert result.error_count == 0
+    assert result.syntax_type == 1
+    assert [row.errlevel for row in result.rows] == [0, 0, 0]
+    assert engine.query.call_count == 1
 
 
-def test_execute_workflow_rejects_execution(engine):
-    workflow = Mock()
-    workflow.sqlworkflowcontent.sql_content = "DROP TABLE sensor"
+def test_execute_check_respects_existing_objects_and_if_not_exists():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            CREATE DATABASE demo;
+            CREATE DATABASE IF NOT EXISTS demo WITH (TTL = 1000);
+            CREATE TABLE sensor (x INT32 FIELD);
+            CREATE TABLE IF NOT EXISTS demo.sensor (x INT32 FIELD);
+        """,
+    )
+
+    assert [row.errlevel for row in result.rows] == [2, 0, 2, 0]
+    assert result.error_count == 2
+    assert "已存在" in result.rows[0].errormessage
+    assert "已存在" in result.rows[2].errormessage
+    assert result.syntax_type == 1
+
+
+def test_execute_check_accepts_if_exists_for_missing_objects():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            DROP TABLE IF EXISTS demo.missing;
+            DROP DATABASE IF EXISTS missing;
+            ALTER TABLE IF EXISTS demo.missing ADD COLUMN x INT32 FIELD;
+        """,
+    )
+
+    assert [row.errlevel for row in result.rows] == [0, 0, 0]
+    assert result.error_count == 0
+
+
+def test_execute_check_rejects_create_table_in_missing_database():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": []},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="CREATE TABLE missing.sensor (x INT32 FIELD);",
+    )
+
+    assert result.error_count == 1
+    assert result.rows[0].stagestatus == "对象不存在"
+    assert "数据库 missing 不存在" in result.rows[0].errormessage
+
+
+def test_execute_check_rejects_table_if_exists_when_database_missing():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            DROP TABLE IF EXISTS missing.sensor;
+            ALTER TABLE IF EXISTS missing.sensor ADD COLUMN x INT32 FIELD;
+        """,
+    )
+
+    assert result.error_count == 2
+    assert all(row.errlevel == 2 for row in result.rows)
+    assert all("数据库 missing 不存在" in row.errormessage for row in result.rows)
+
+
+def test_execute_check_rejects_missing_table_for_dml():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            INSERT INTO demo.missing(time, x) VALUES (1, 1);
+            UPDATE demo.missing SET attr='x' WHERE tag='new';
+            DELETE FROM demo.missing WHERE time=1;
+            DELETE DEVICES FROM demo.missing WHERE tag='new';
+        """,
+    )
+
+    assert result.error_count == 4
+    assert result.syntax_type == 2
+    assert all(row.errlevel == 2 for row in result.rows)
+    assert all("表 demo.missing 不存在" in row.errormessage for row in result.rows)
+
+
+def test_execute_check_accepts_ddl_dml_and_comments():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            ALTER TABLE sensor ADD COLUMN IF NOT EXISTS attr STRING ATTRIBUTE;
+            ALTER TABLE sensor DROP COLUMN IF EXISTS old_attr;
+            ALTER TABLE sensor SET PROPERTIES TTL = 1000;
+            ALTER DATABASE demo SET PROPERTIES TTL = 1000;
+            ALTER DATABASE IF EXISTS missing SET PROPERTIES TTL = 1000;
+            COMMENT ON TABLE sensor IS 'sensor table';
+            COMMENT ON COLUMN sensor.attr IS null;
+            COMMENT ON COLUMN demo.sensor.x IS 'field x';
+            INSERT INTO sensor(time, x) VALUES (1, 1);
+            INSERT INTO sensor SELECT * FROM sensor;
+            INSERT INTO sensor (time, x) TABLE sensor;
+            INSERT INTO sensor (SELECT * FROM sensor);
+            UPDATE sensor SET attr='a' WHERE tag='new';
+            DELETE FROM sensor WHERE time=1;
+            DELETE DEVICES FROM sensor WHERE tag='new';
+        """,
+    )
+
+    assert result.error_count == 0
+    assert result.syntax_type == 1
+    assert len(result.rows) == 15
+    assert all(row.errlevel == 0 for row in result.rows)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO demo.sensor VALUES",
+        "INSERT INTO demo.sensor (time, x)",
+        "INSERT INTO demo.sensor (time, x) VALUES",
+        "INSERT INTO demo.sensor VALUES (1, 1) garbage",
+        "INSERT INTO demo.sensor SELECT",
+        "INSERT INTO demo.sensor SELECT FROM sensor",
+        "INSERT INTO demo.sensor TABLE",
+        "UPDATE demo.sensor SET x = 1 garbage",
+        "UPDATE demo.sensor SET x =",
+        "UPDATE demo.sensor SET x = 1 WHERE",
+        "UPDATE demo.sensor SET x = 1 WHERE tag =",
+        "UPDATE demo.sensor SET x = 1, y = 2 garbage",
+        "DELETE FROM demo.sensor WHERE",
+        "DELETE DEVICES FROM demo.sensor WHERE",
+        "DELETE FROM demo.sensor WHERE tag =",
+        "DELETE FROM demo.sensor WHERE tag = 1 garbage",
+        "INSERT INTO demo.sensor ()",
+        "INSERT INTO demo.sensor (time x) VALUES (1, 1)",
+        "INSERT INTO demo.sensor (time,) VALUES (1, 1)",
+        "INSERT INTO demo.sensor SELECT * FROM demo.sensor WHERE",
+        "INSERT INTO demo.sensor SELECT * FROM demo.sensor WHERE time =",
+        "INSERT INTO demo.sensor (time, x) VALUES (1, 1),",
+        "INSERT INTO demo.sensor TABLE sensor garbage",
+        "INSERT INTO demo.sensor (time, x) (SELECT * FROM sensor) garbage",
+        "INSERT INTO demo.sensor (time, x) (SELECT)",
+        "INSERT INTO demo.sensor garbage",
+        "INSERT INTO demo.sensor",
+        "INSERT INTO demo.sensor (time, x) VALUES (1, 1",
+        "UPDATE demo.sensor SET x = JOIN",
+        "UPDATE demo.sensor SET x = CASE WHEN x > 1 THEN 1",
+        "UPDATE demo.sensor SET x = ()",
+        "UPDATE demo.sensor SET x = 1 WHERE AND x = 1",
+        "UPDATE demo.sensor SET x = 1 WHERE x = [1]",
+        "UPDATE demo.sensor SET x = 1 WHERE x = NATURAL",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01T00:00",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01 T",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01 T 00:00",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01 00:00",
+        "UPDATE demo.sensor SET x = lower(x",
+        "UPDATE demo.sensor SET",
+        "UPDATE demo.sensor SET x = 1,",
+        "UPDATE demo.sensor SET x 1",
+        "UPDATE demo.sensor SET x = 1 WHERE x = 1 WHERE y = 2",
+        "UPDATE demo.sensor WHERE x = 1",
+        "UPDATE demo.sensor SET x = 'unterminated",
+        "DELETE FROM demo.sensor garbage",
+        "DELETE FROM demo.sensor WHERE x = 1 WHERE y = 2",
+        "DELETE FROM demo.sensor WHERE (x = 1",
+    ],
+)
+def test_execute_check_rejects_malformed_dml(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    engine.query.assert_not_called()
+
+
+def test_execute_check_accepts_valid_dml_variants():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            INSERT INTO sensor(time, x) VALUES (1, 1);
+            INSERT INTO sensor(time, x) VALUES (1, 1), (2, 2);
+            INSERT INTO sensor SELECT * FROM sensor;
+            INSERT INTO sensor (SELECT * FROM sensor);
+            INSERT INTO sensor (time, x) TABLE sensor;
+            UPDATE sensor SET x = x + 1, attr = lower(attr)
+                WHERE time > NOW() - 1h30m;
+            UPDATE sensor SET attr = CASE WHEN x > 1 THEN 'a' ELSE 'b' END
+                WHERE tag IS NOT NULL;
+            DELETE FROM sensor;
+            DELETE FROM sensor WHERE time > 2020-01-01T00:00:00;
+            DELETE DEVICES FROM sensor WHERE tag = 'new';
+        """,
+    )
+
+    assert result.error_count == 0
+    assert [row.errlevel for row in result.rows] == [0] * 10
+
+
+def test_execute_check_accepts_extended_dml_forms():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            INSERT INTO sensor SELECT DISTINCT x FROM sensor;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01 00:00:00;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01 T 00:00:00;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01T00:00:00+08:00;
+            UPDATE sensor SET x = 1 WHERE time > 2020.01.01;
+            UPDATE sensor SET x = 1 WHERE time > NOW() - 1h 30m;
+            UPDATE sensor SET x = CASE WHEN (x > 1) THEN 'a' ELSE 'b' END;
+            UPDATE sensor SET x = 1 WHERE sensor.x > 0;
+            UPDATE sensor SET x = 1 WHERE demo.func(x) > 0;
+            UPDATE sensor SET x = 1 WHERE "tag" = 'new';
+            UPDATE sensor SET x = 1 WHERE "lower"(tag) = 'new';
+        """,
+    )
+
+    assert result.error_count == 0
+    assert all(row.errlevel == 0 for row in result.rows)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DROP DATABASE information_schema",
+        "DROP DATABASE __internal",
+        "DROP DATABASE IF EXISTS information_schema",
+        "CREATE DATABASE information_schema",
+        "CREATE TABLE information_schema.leak (time TIMESTAMP TIME, value TEXT FIELD)",
+        "ALTER DATABASE __internal SET PROPERTIES TTL = 1",
+        "INSERT INTO demo.sensor SELECT * FROM information_schema.queries",
+        "DROP TABLE __internal.sensor",
+    ],
+)
+def test_execute_check_rejects_system_database_references(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "__internal", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    assert "系统库" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_rejects_system_database_context():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="information_schema",
+        sql="DROP TABLE demo.sensor",
+    )
+
+    assert result.error_count == 1
+    assert "系统库" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_allows_system_database_like_names():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": []},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            CREATE DATABASE information_schema_demo;
+            CREATE TABLE demo.information_schema (x INT32 FIELD);
+        """,
+    )
+
+    assert result.error_count == 0
+    assert [row.errlevel for row in result.rows] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD) junk;",
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD) COMMENT 'ok' junk;",
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD) WITH (TTL = 1000) junk;",
+        "CREATE TABLE demo.new_sensor (x INT32 FIELD,);",
+        "CREATE DATABASE new_db WITH (TTL);",
+        "CREATE DATABASE new_db WITH (TTL = 1000) junk;",
+        "CREATE DATABASE new_db WITH (TTL = 1000,);",
+        "ALTER DATABASE demo SET PROPERTIES garbage;",
+        "ALTER DATABASE demo SET PROPERTIES TTL = 1000 junk;",
+        "ALTER TABLE demo.sensor SET PROPERTIES garbage;",
+        "ALTER TABLE demo.sensor SET PROPERTIES TTL = 1000 junk;",
+        "ALTER TABLE demo.sensor ADD COLUMN x INT32 FIELD junk;",
+        "ALTER TABLE demo.sensor ADD COLUMN x TAG junk;",
+        "COMMENT ON TABLE demo.sensor IS 'ok' junk;",
+        "COMMENT ON COLUMN demo.sensor.x IS 'ok' junk;",
+    ],
+)
+def test_execute_check_rejects_malformed_ddl_tails(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    assert "语法不正确" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE TABLE demo.new_sensor (x UNKNOWN_TYPE);",
+        "ALTER TABLE demo.sensor ADD COLUMN x FIELD;",
+    ],
+)
+def test_execute_check_rejects_invalid_column_definitions(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    assert "语法不正确" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_accepts_detailed_ddl_options_and_column_definitions():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            CREATE TABLE demo.new_table (
+                time TIMESTAMP TIME,
+                tag_id STRING TAG COMMENT 'tag, one',
+                attr STRING ATTRIBUTE,
+                flag ATTRIBUTE,
+                value INT32 FIELD,
+                reading DOUBLE FIELD COMMENT 'value'
+            ) DEFAULT CHARSET utf8 COMMENT 'table comment'
+              WITH (TTL = 1000, need_last_cache = false);
+            ALTER TABLE demo.sensor
+                ADD COLUMN IF NOT EXISTS tag2 TAG COMMENT 'tag2';
+            ALTER TABLE demo.sensor
+                ADD COLUMN IF NOT EXISTS attr2 STRING ATTRIBUTE CHARSET utf8;
+            ALTER TABLE demo.sensor
+                SET PROPERTIES TTL = 1000, need_last_cache = false;
+            ALTER DATABASE demo
+                SET PROPERTIES TTL = 1000, need_last_cache = false;
+            CREATE DATABASE IF NOT EXISTS demo
+                WITH (TTL = 1000, need_last_cache = false);
+        """,
+    )
+
+    assert result.error_count == 0
+    assert len(result.rows) == 6
+    assert all(row.errlevel == 0 for row in result.rows)
+
+
+def test_execute_check_accepts_quoted_table_name_with_dot():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["my.sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            ALTER TABLE demo."my.sensor" ADD COLUMN x INT32 FIELD;
+            CREATE TABLE IF NOT EXISTS demo."my.sensor" (x INT32 FIELD);
+        """,
+    )
+
+    assert result.error_count == 0
+    assert [row.errlevel for row in result.rows] == [0, 0]
+
+
+def test_execute_check_tracks_drop_and_recreate():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            DROP TABLE demo.sensor;
+            CREATE TABLE demo.sensor (x INT32 FIELD);
+            INSERT INTO demo.sensor(time, x) VALUES (1, 1);
+            DROP DATABASE demo;
+            CREATE DATABASE demo;
+            CREATE TABLE demo.sensor (x INT32 FIELD);
+        """,
+    )
+
+    assert result.error_count == 0
+    assert all(row.errlevel == 0 for row in result.rows)
+
+
+def test_execute_check_rejects_query_and_unsupported_statements():
+    engine = make_audit_engine()
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            SELECT * FROM sensor;
+            SHOW TABLES;
+            CREATE VIEW v AS SELECT 1;
+            USE demo;
+        """,
+    )
+
+    assert result.error_count == 4
+    assert result.syntax_type == 1
+    assert "查询语句" in result.rows[0].errormessage
+    assert "查询语句" in result.rows[1].errormessage
+    assert "仅支持 IoTDB" in result.rows[2].errormessage
+    assert "仅支持 IoTDB" in result.rows[3].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_rejects_unsupported_alter_table_action():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="ALTER TABLE sensor RENAME TO other;",
+    )
+
+    assert result.error_count == 1
+    assert "不支持的 ALTER TABLE 语法" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+def test_execute_check_honors_critical_ddl_regex():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+        critical_ddl_regex=r"^drop\s+table",
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            DROP TABLE sensor;
+            ALTER TABLE sensor ADD COLUMN x INT32 FIELD;
+        """,
+    )
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    assert result.rows[0].stagestatus == "驳回高危SQL"
+    assert "禁止提交匹配" in result.rows[0].errormessage
+    assert result.rows[1].errlevel == 0
+
+
+def test_execute_check_rejects_invalid_critical_ddl_regex():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        critical_ddl_regex="[",
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="DROP TABLE sensor;",
+    )
+
+    assert result.error_count == 1
+    assert "critical_ddl_regex配置不合法" in result.rows[0].errormessage
+    engine.query.assert_not_called()
+
+
+@patch("sql.engines.iotdb.TableSession")
+def test_execute_runs_statements_through_non_query_api(mock_table_session, engine):
+    session = Mock()
+    mock_table_session.return_value = session
+
+    result = engine.execute(
+        db_name="demo",
+        sql="""
+            -- cleanup
+            DROP TABLE sensor;
+            INSERT INTO sensor(time, x) VALUES (1, 1);
+        """,
+    )
+
+    assert result.error is None
+    assert [
+        statement.args[0]
+        for statement in session.execute_non_query_statement.call_args_list
+    ] == [
+        "DROP TABLE sensor",
+        "INSERT INTO sensor(time, x) VALUES (1, 1)",
+    ]
+    session.close.assert_called_once()
+
+
+@patch("sql.engines.iotdb.TableSession")
+def test_execute_reports_driver_error_and_closes(mock_table_session, engine):
+    session = Mock()
+    session.execute_non_query_statement.side_effect = RuntimeError("boom")
+    mock_table_session.return_value = session
+
+    result = engine.execute(db_name="demo", sql="DROP TABLE sensor;")
+
+    assert result.error == "boom"
+    session.close.assert_called_once()
+
+
+@patch("sql.engines.iotdb.TableSession")
+def test_execute_rejects_system_database_references(mock_table_session, engine):
+    session = Mock()
+    mock_table_session.return_value = session
+
+    result = engine.execute(
+        db_name="demo",
+        sql=(
+            "INSERT INTO demo.sensor(time, x) "
+            "SELECT time, x FROM information_schema.queries"
+        ),
+    )
+
+    assert result.error
+    assert "系统库" in result.error
+    session.execute_non_query_statement.assert_not_called()
+
+
+@patch.object(IoTDBEngine, "execute")
+def test_execute_workflow_runs_all_statements(mock_execute, engine):
+    mock_execute.side_effect = [
+        ResultSet(affected_rows=1),
+        ResultSet(affected_rows=2),
+    ]
+    workflow = make_workflow("""
+            DROP TABLE sensor;
+            INSERT INTO sensor(time, x) VALUES (1, 1);
+        """)
 
     result = engine.execute_workflow(workflow)
 
-    assert result.full_sql == "DROP TABLE sensor"
-    assert "只读" in result.error
+    assert result.error is None
+    assert [row.stagestatus for row in result.rows] == [
+        "Execute Successfully",
+        "Execute Successfully",
+    ]
+    assert [row.affected_rows for row in result.rows] == [1, 2]
+    mock_execute.assert_has_calls(
+        [
+            call(db_name="demo", sql="DROP TABLE sensor"),
+            call(
+                db_name="demo",
+                sql="INSERT INTO sensor(time, x) VALUES (1, 1)",
+            ),
+        ]
+    )
+
+
+@patch.object(IoTDBEngine, "execute")
+def test_execute_workflow_stops_after_failed_statement(mock_execute, engine):
+    succeeded = ResultSet(affected_rows=2)
+    failed = ResultSet()
+    failed.error = "execute failed"
+    mock_execute.side_effect = [succeeded, failed]
+    workflow = make_workflow("""
+            INSERT INTO sensor(time, x) VALUES (1, 1);
+            INSERT INTO missing(time, x) VALUES (1, 1);
+            INSERT INTO sensor(time, x) VALUES (2, 2);
+        """)
+
+    result = engine.execute_workflow(workflow)
+
+    assert result.error == "execute failed"
+    assert mock_execute.call_count == 2
+    assert [row.stagestatus for row in result.rows] == [
+        "Execute Successfully",
+        "Execute Failed",
+        "Not Executed",
+    ]
+    assert result.rows[0].affected_rows == 2
+    assert "execute failed" in result.rows[1].errormessage
+    assert "已执行的语句不会自动回滚" in result.rows[1].errormessage
+    assert result.rows[2].errormessage == "前序语句失败, 未执行"
 
 
 # ---------------------------------------------------------------------------

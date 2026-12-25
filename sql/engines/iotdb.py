@@ -2,14 +2,87 @@
 import logging
 import re
 
+import regex as safe_regex
+import sqlparse
 from iotdb.table_session import TableSession, TableSessionConfig
 from iotdb.utils.IoTDBConstants import TSDataType
 
+from common.config import SysConfig
+from common.utils.timer import FuncTimer
 from . import EngineBase
 from .models import ResultSet, ReviewResult, ReviewSet
 from sql.models import DataMaskingColumns, DataMaskingRules
 
 logger = logging.getLogger("default")
+
+CRITICAL_DDL_REGEX_MAX_LENGTH = 2048
+CRITICAL_DDL_REGEX_TIMEOUT = 0.1
+
+_IDENTIFIER_RE = re.compile(r'\s*(?:"((?:[^"]|"")*)"|([A-Za-z_][A-Za-z0-9_]*))')
+_COLUMN_TYPE_NAMES = {data_type.name.upper() for data_type in TSDataType}
+
+
+def _read_identifier(text):
+    """读取一个 IoTDB 标识符，返回名称和剩余文本。"""
+    match = _IDENTIFIER_RE.match(text)
+    if not match:
+        return None, text
+    if match.group(1) is not None:
+        return match.group(1).replace('""', '"'), text[match.end() :]
+    return match.group(2), text[match.end() :]
+
+
+def _read_name_parts(text, max_parts=2):
+    """读取最多 max_parts 段、以点分隔的名称，返回名称列表和剩余文本。"""
+    parts = []
+    rest = text
+    while len(parts) < max_parts:
+        name, rest = _read_identifier(rest)
+        if name is None:
+            return None, text
+        parts.append(name)
+        if len(parts) >= max_parts:
+            break
+        stripped = rest.lstrip()
+        if not stripped.startswith("."):
+            return parts, rest
+        rest = stripped[1:]
+    if rest.lstrip().startswith("."):
+        return None, text
+    return parts, rest
+
+
+def _consume_parenthesized(text):
+    """消费以左括号开头的片段，返回括号内文本和剩余文本。"""
+    text = text.lstrip()
+    if not text.startswith("("):
+        return None, text
+    depth = 0
+    quote = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return text[1:index], text[index + 1 :]
+        index += 1
+    return None, text
 
 
 # 与 IoTDB RelationalSql.g4 的词法规则一致：字符串只认 '' 转义，双引号是标识符，
@@ -33,6 +106,122 @@ _SYMBOLS = frozenset("()[]{},.;:+-*/%<>=!|&^~?")
 _NUMBER_RE = re.compile(
     r"0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+"
     r"|(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?"
+)
+_DML_EXPRESSION_ATOMS = frozenset(
+    {
+        "NULL",
+        "TRUE",
+        "FALSE",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+        "CURRENT_TIMESTAMP",
+        "CURRENT_USER",
+        "CURRENT_DATABASE",
+        "CURRENT_CATALOG",
+        "CURRENT_SCHEMA",
+        "CURRENT_ROLE",
+        "CURRENT_PATH",
+        "CURRENT_SQL_DIALECT",
+        "LOCALTIME",
+        "LOCALTIMESTAMP",
+        "NOW",
+    }
+)
+_DML_EXPRESSION_OPERATORS = frozenset(
+    {
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "IN",
+        "LIKE",
+        "BETWEEN",
+        "ESCAPE",
+        "DISTINCT",
+        "FROM",
+        "AS",
+    }
+)
+_DML_CLAUSE_KEYWORDS = frozenset(
+    {
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "WITH",
+        "INSERT",
+        "DELETE",
+        "VALUES",
+        "TABLE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "JOIN",
+        "ON",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "END",
+        "AS",
+        "BY",
+        "INTO",
+        "FILL",
+    }
+)
+_DML_QUERY_DANGLING_KEYWORDS = frozenset(
+    {
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "WITH",
+        "INSERT",
+        "DELETE",
+        "VALUES",
+        "TABLE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "JOIN",
+        "ON",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "AS",
+        "BY",
+        "INTO",
+        "FILL",
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "IN",
+        "LIKE",
+        "BETWEEN",
+        "ESCAPE",
+        "DISTINCT",
+    }
+)
+_DML_QUERY_SUFFIX_STARTERS = frozenset({"FILL", "ORDER", "LIMIT", "OFFSET", "TZ"})
+_DML_QUERY_FINAL_SYMBOLS = frozenset({")", "*", "?"})
+_DML_EXPRESSION_OPERATOR_SYMBOLS = frozenset("+-*/%=<>!|&^~.")
+_DURATION_UNIT_PATTERN = (
+    r"(?:millisecond|microsecond|nanosecond|month|minute|second|year|week|day|hour"
+    r"|ms|us|ns|mo|y|w|d|h|m|s)"
+)
+_DML_DURATION_WORD_RE = re.compile(
+    rf"^{_DURATION_UNIT_PATTERN}(?:\d+{_DURATION_UNIT_PATTERN})*$",
+    re.I,
 )
 
 
@@ -164,13 +353,209 @@ def _lex_sql(sql):
     return tokens, "".join(chars)
 
 
+def _consume_string_literal(text, quote="'"):
+    """消费一个带引号的字符串，返回值和剩余文本；格式错误时返回 (None, text)。"""
+    text = text.lstrip()
+    if not text.startswith(quote):
+        return None, text
+    value = []
+    index = 1
+    while index < len(text):
+        char = text[index]
+        if char == quote:
+            if index + 1 < len(text) and text[index + 1] == quote:
+                value.append(quote)
+                index += 2
+                continue
+            return "".join(value), text[index + 1 :]
+        if char == "\\" and index + 1 < len(text):
+            value.append(text[index + 1])
+            index += 2
+            continue
+        value.append(char)
+        index += 1
+    return None, text
+
+
+def _split_top_level(text, separator=","):
+    """按顶层分隔符拆分文本，忽略引号和括号内的分隔符。"""
+    parts = []
+    start = 0
+    depth = 0
+    quote = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == separator and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+        index += 1
+    if quote is not None or depth != 0:
+        return None
+    parts.append(text[start:])
+    return parts
+
+
+def _consume_scalar_value(text):
+    text = text.lstrip()
+    if text and text[0] in ("'", '"'):
+        return _consume_string_literal(text, text[0])
+    match = re.match(r"[A-Za-z0-9_.+\-]+", text)
+    if not match:
+        return None, text
+    return match.group(0), text[match.end() :]
+
+
+def _consume_comment_value(text, allow_null=False):
+    text = text.lstrip()
+    if allow_null:
+        match = re.match(r"^null\b", text, re.I)
+        if match:
+            return text[match.end() :]
+    value, rest = _consume_string_literal(text, "'")
+    if value is None:
+        return None
+    return rest
+
+
+def _consume_charset_clause(text, allow_default=False):
+    rest = text.lstrip()
+    default_seen = False
+    if allow_default:
+        match = re.match(r"^default\b", rest, re.I)
+        if match:
+            default_seen = True
+            rest = rest[match.end() :].lstrip()
+    match = re.match(r"^(?:character\s+set|char\s+set|charset)\b", rest, re.I)
+    if not match:
+        return None if default_seen else rest
+    rest = rest[match.end() :].lstrip()
+    if rest.startswith("="):
+        rest = rest[1:].lstrip()
+    value, rest = _consume_scalar_value(rest)
+    if value is None:
+        return None
+    return rest
+
+
+def _consume_comment_clause(text):
+    rest = text.lstrip()
+    match = re.match(r"^comment\b", rest, re.I)
+    if not match:
+        return rest
+    return _consume_comment_value(rest[match.end() :], allow_null=False)
+
+
+def _consume_column_definition(text):
+    column_name, rest = _read_identifier(text)
+    if column_name is None:
+        return None
+    rest = rest.lstrip()
+    category = re.match(r"^(?:tag|attribute|time)\b", rest, re.I)
+    if category:
+        rest = rest[category.end() :]
+    else:
+        type_name, rest = _read_identifier(rest)
+        if type_name is None or type_name.upper() not in _COLUMN_TYPE_NAMES:
+            return None
+        rest = rest.lstrip()
+        category = re.match(r"^(?:tag|attribute|time|field)\b", rest, re.I)
+        if category:
+            rest = rest[category.end() :]
+    rest = _consume_charset_clause(rest)
+    if rest is None:
+        return None
+    return _consume_comment_clause(rest)
+
+
+def _consume_property_assignment(text):
+    property_name, rest = _read_identifier(text)
+    if property_name is None:
+        return None
+    rest = rest.lstrip()
+    if not rest.startswith("="):
+        return None
+    value, rest = _consume_scalar_value(rest[1:])
+    if value is None:
+        return None
+    return rest
+
+
+def _validate_column_definitions(text):
+    if not text.strip():
+        return True
+    definitions = _split_top_level(text)
+    if definitions is None:
+        return False
+    for definition in definitions:
+        definition = definition.strip()
+        if not definition:
+            return False
+        rest = _consume_column_definition(definition)
+        if rest is None or rest.strip():
+            return False
+    return True
+
+
+def _validate_property_assignments(text):
+    if not text.strip():
+        return False
+    assignments = _split_top_level(text)
+    if assignments is None:
+        return False
+    for assignment in assignments:
+        assignment = assignment.strip()
+        if not assignment:
+            return False
+        rest = _consume_property_assignment(assignment)
+        if rest is None or rest.strip():
+            return False
+    return True
+
+
+def _validate_table_options(text):
+    rest = _consume_charset_clause(text, allow_default=True)
+    if rest is None:
+        return False
+    rest = _consume_comment_clause(rest)
+    if rest is None:
+        return False
+    rest = rest.lstrip()
+    with_match = re.match(r"^with\b", rest, re.I)
+    if with_match:
+        properties, rest = _consume_parenthesized(rest[with_match.end() :])
+        if properties is None or not _validate_property_assignments(properties):
+            return False
+    return not rest.strip()
+
+
 class IoTDBEngine(EngineBase):
-    """Apache IoTDB engine using the Table model in read-only mode."""
+    """Apache IoTDB engine using the Table model."""
 
     test_query = "SHOW DATABASES"
     name = "IoTDB"
-    info = "Apache IoTDB engine (Table model, read-only)"
-    read_only = True
+    info = "Apache IoTDB engine (Table model)"
+    # 工单语句逐条执行、逐条生效；中途失败时，此前已执行的语句不会回滚。
+    commits_each_statement = True
 
     _DEFAULT_FETCH_SIZE = 5000
     _CONNECTION_TIMEOUT_MS = 10000
@@ -204,6 +589,8 @@ class IoTDBEngine(EngineBase):
     }
     # SHOW DEVICES 会返回 TAG/ATTRIBUTE 值，必须与 SELECT 一样进入列脱敏。
     _MASKABLE_SQL_RE = re.compile(r"^(?:select|show\s+devices)\b", re.I)
+    _QUERY_SQL_RE = re.compile(r"^(?:select|show|desc|describe|explain|with)\b", re.I)
+    _DDL_SQL_RE = re.compile(r"^(?:create|alter|drop|comment)\b", re.I)
     _LIMIT_ALL_RE = re.compile(r"\blimit\s+(all)\s*$", re.I)
     _LIMIT_ALL_OFFSET_RE = re.compile(r"\blimit\s+(all)\s+offset\s+(\d+)\s*$", re.I)
     _OFFSET_LIMIT_ALL_RE = re.compile(r"\boffset\s+(\d+)\s+limit\s+(all)\s*$", re.I)
@@ -214,6 +601,7 @@ class IoTDBEngine(EngineBase):
     def __init__(self, instance=None):
         super().__init__(instance=instance)
         self._connected_db_name = None
+        self.config = SysConfig()
 
     def _node_url(self):
         host = self.host or ""
@@ -337,17 +725,470 @@ class IoTDBEngine(EngineBase):
         # SHOW 返回相同的运行信息，普通查询同样不开放。
         if db_name and str(db_name).lower() in self._SYSTEM_DATABASES:
             return True
-        for index in range(len(tokens) - 1):
-            token = tokens[index]
-            next_token = tokens[index + 1]
+        for index, token in enumerate(tokens):
+            if not (
+                self._is_name(token) and self._name(token) in self._SYSTEM_DATABASES
+            ):
+                continue
             if (
-                self._is_name(token)
-                and self._name(token) in self._SYSTEM_DATABASES
-                and next_token.kind == "symbol"
-                and next_token.value == "."
+                index + 1 < len(tokens)
+                and tokens[index + 1].kind == "symbol"
+                and tokens[index + 1].value == "."
             ):
                 return True
+            # DDL 直接指定库名时没有点号，例如 DROP DATABASE information_schema。
+            # 允许 IF EXISTS / IF NOT EXISTS 这几类语法词出现在 DATABASE 与库名之间。
+            for previous in range(index - 1, max(index - 5, -1), -1):
+                previous_token = tokens[previous]
+                if self._is_word(previous_token, "DATABASE"):
+                    return True
+                if not (
+                    self._is_word(previous_token, "IF")
+                    or self._is_word(previous_token, "NOT")
+                    or self._is_word(previous_token, "EXISTS")
+                ):
+                    break
         return False
+
+    def _write_system_database_error(self, statement, db_name):
+        try:
+            tokens, _ = _lex_sql(statement)
+        except ValueError as e:
+            return f"SQL解析失败：{e}"
+        if self._references_system_database(tokens, db_name):
+            return "不支持写入 IoTDB 系统库！"
+        return ""
+
+    def _dml_token_stream(self, text):
+        try:
+            tokens, _ = _lex_sql(text)
+            pairs = self._paren_pairs(tokens)
+        except ValueError as e:
+            return None, None, f"SQL解析失败：{e}"
+        return tokens, pairs, ""
+
+    def _dml_name_chain_end(self, tokens, start, end):
+        if start >= end or not self._is_name(tokens[start]):
+            return start
+        index = start + 1
+        while (
+            index + 1 < end
+            and self._is_symbol(tokens[index], ".")
+            and self._is_name(tokens[index + 1])
+        ):
+            index += 2
+        return index
+
+    def _dml_identifier_list_error(self, tokens, start, end):
+        if start >= end:
+            return "列名列表为空"
+        expect_name = True
+        for index in range(start, end):
+            token = tokens[index]
+            if expect_name:
+                if not self._is_name(token):
+                    return "列名列表语法不正确"
+                expect_name = False
+            else:
+                if not self._is_symbol(token, ","):
+                    return "列名列表语法不正确"
+                expect_name = True
+        if expect_name:
+            return "列名列表语法不正确"
+        return ""
+
+    def _dml_top_level_word_indexes(self, tokens, pairs, keyword):
+        indexes = []
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if self._is_symbol(token, "("):
+                index = pairs[index] + 1
+                continue
+            if self._is_word(token, keyword):
+                indexes.append(index)
+            index += 1
+        return indexes
+
+    def _dml_top_level_csv_segments(self, tokens, pairs, start, end):
+        segments = []
+        segment_start = start
+        index = start
+        while index < end:
+            if self._is_symbol(tokens[index], "("):
+                index = pairs[index] + 1
+                continue
+            if self._is_symbol(tokens[index], ","):
+                segments.append((segment_start, index))
+                segment_start = index + 1
+            index += 1
+        segments.append((segment_start, end))
+        return segments
+
+    @staticmethod
+    def _dml_time_tail_end(tokens, start, end, hour_in_token):
+        index = start
+        if not hour_in_token:
+            if index >= end or tokens[index].kind != "number":
+                return None
+            index += 1
+        for _ in range(2):
+            if (
+                index + 1 >= end
+                or tokens[index].kind != "symbol"
+                or tokens[index].value != ":"
+                or tokens[index + 1].kind != "number"
+            ):
+                return None
+            index += 2
+        return index
+
+    def _dml_datetime_time_end(self, tokens, index, end):
+        i = index
+        if (
+            i < end
+            and tokens[i].kind == "word"
+            and re.fullmatch(r"[Tt]\d{1,2}", tokens[i].value)
+        ):
+            time_end = self._dml_time_tail_end(tokens, i + 1, end, True)
+            if time_end is None:
+                return None
+            i = time_end
+        elif (
+            i + 1 < end
+            and tokens[i].kind == "word"
+            and tokens[i].value.upper() == "T"
+            and tokens[i + 1].kind == "number"
+        ):
+            time_end = self._dml_time_tail_end(tokens, i + 1, end, False)
+            if time_end is None:
+                return None
+            i = time_end
+        elif i < end and tokens[i].kind == "number":
+            time_end = self._dml_time_tail_end(tokens, i, end, False)
+            if time_end is None:
+                return None
+            i = time_end
+        else:
+            return None
+        # datetime 可选时区偏移：+08:00 / -05:00。
+        if (
+            i + 3 < end
+            and tokens[i].kind == "symbol"
+            and tokens[i].value in ("+", "-")
+            and tokens[i + 1].kind == "number"
+            and tokens[i + 2].kind == "symbol"
+            and tokens[i + 2].value == ":"
+            and tokens[i + 3].kind == "number"
+        ):
+            i += 4
+        return i
+
+    def _dml_datetime_end(self, tokens, index, end):
+        if index >= end or tokens[index].kind != "number":
+            return index
+        i = index
+        if (
+            i + 4 < end
+            and tokens[i + 1].kind == "symbol"
+            and tokens[i + 1].value in ("-", "/")
+            and tokens[i + 2].kind == "number"
+            and tokens[i + 3].kind == "symbol"
+            and tokens[i + 3].value == tokens[i + 1].value
+            and tokens[i + 4].kind == "number"
+        ):
+            i += 5
+        elif (
+            i + 1 < end
+            and re.fullmatch(r"\d+\.\d+", tokens[i].value)
+            and tokens[i + 1].kind == "number"
+            and re.fullmatch(r"\.\d+", tokens[i + 1].value)
+        ):
+            i += 2
+        else:
+            return index
+        time_end = self._dml_datetime_time_end(tokens, i, end)
+        return time_end if time_end is not None else i
+
+    def _dml_duration_end(self, tokens, index, end):
+        if index + 1 >= end or tokens[index].kind != "number":
+            return index
+        next_token = tokens[index + 1]
+        if next_token.kind != "word" or not _DML_DURATION_WORD_RE.fullmatch(
+            next_token.value
+        ):
+            return index
+        i = index + 2
+        while (
+            i + 1 < end
+            and tokens[i].kind == "number"
+            and tokens[i + 1].kind == "word"
+            and _DML_DURATION_WORD_RE.fullmatch(tokens[i + 1].value)
+        ):
+            i += 2
+        return i
+
+    def _dml_case_end(self, tokens, pairs, start, end):
+        depth = 0
+        index = start
+        while index < end:
+            token = tokens[index]
+            if self._is_symbol(token, "("):
+                close = pairs[index]
+                if close >= end:
+                    return None
+                index = close + 1
+                continue
+            if self._is_word(token, "CASE"):
+                depth += 1
+            elif self._is_word(token, "END"):
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return None
+
+    def _dml_expression_error(self, tokens, pairs, start, end):
+        """检查 DML 表达式的基本结构，不解析完整表达式语义。
+
+        函数调用、括号、CASE、日期时间和 duration 作为一个操作数处理；
+        重点是识别不完整表达式和尾部多余内容。
+        """
+        if start >= end:
+            return "表达式不完整"
+        index = start
+        operand_count = 0
+        previous_operand = False
+        while index < end:
+            token = tokens[index]
+            kind = None
+            prefix_operator = False
+            next_index = None
+
+            if self._is_word(token, "CASE"):
+                case_end = self._dml_case_end(tokens, pairs, index, end)
+                if case_end is None:
+                    return "CASE 表达式不完整"
+                next_index, kind = case_end, "operand"
+            elif self._is_symbol(token, "("):
+                close = pairs[index]
+                if close >= end or close == index + 1:
+                    return "括号表达式不完整"
+                next_index, kind = close + 1, "operand"
+            elif token.kind == "word":
+                upper = token.value.upper()
+                if previous_operand and upper in ("OVER", "FILTER"):
+                    # OVER/FILTER 不是保留字，只有跟在表达式后才按窗口/聚合
+                    # 修饰符处理；作为列名时仍按普通标识符解析。
+                    kind, next_index = "operator", index + 1
+                elif upper in _DML_EXPRESSION_OPERATORS:
+                    kind, next_index = "operator", index + 1
+                    prefix_operator = upper == "NOT"
+                elif (
+                    index + 1 < end
+                    and self._is_symbol(tokens[index + 1], "(")
+                    and upper not in _DML_CLAUSE_KEYWORDS
+                ):
+                    close = pairs[index + 1]
+                    if close >= end:
+                        return "函数调用括号不完整"
+                    next_index, kind = close + 1, "operand"
+                elif upper in _DML_EXPRESSION_ATOMS:
+                    next_index, kind = index + 1, "operand"
+                elif upper in _DML_CLAUSE_KEYWORDS:
+                    return "表达式不完整"
+                elif self._is_name(token):
+                    next_index = self._dml_name_chain_end(tokens, index, end)
+                    if next_index < end and self._is_symbol(tokens[next_index], "("):
+                        close = pairs[next_index]
+                        if close >= end:
+                            return "函数调用括号不完整"
+                        next_index = close + 1
+                    kind = "operand"
+                else:
+                    kind, next_index = "operator", index + 1
+            elif token.kind == "ident":
+                next_index = self._dml_name_chain_end(tokens, index, end)
+                if next_index < end and self._is_symbol(tokens[next_index], "("):
+                    close = pairs[next_index]
+                    if close >= end:
+                        return "函数调用括号不完整"
+                    next_index = close + 1
+                kind = "operand"
+            elif token.kind == "number":
+                next_index = self._dml_datetime_end(tokens, index, end)
+                if next_index == index:
+                    next_index = self._dml_duration_end(tokens, index, end)
+                if next_index == index:
+                    next_index = index + 1
+                kind = "operand"
+            elif token.kind == "string":
+                next_index, kind = index + 1, "operand"
+            elif self._is_symbol(token, "?"):
+                next_index, kind = index + 1, "operand"
+            elif (
+                token.kind == "symbol"
+                and token.value in _DML_EXPRESSION_OPERATOR_SYMBOLS
+            ):
+                kind, next_index = "operator", index + 1
+                prefix_operator = token.value in ("+", "-", "!", "~")
+            else:
+                return "表达式不完整"
+
+            if kind == "operand":
+                if previous_operand:
+                    return "表达式不完整"
+                previous_operand = True
+                operand_count += 1
+            else:
+                if operand_count == 0 and not prefix_operator:
+                    return "表达式不完整"
+                previous_operand = False
+            index = next_index
+
+        if operand_count == 0 or not previous_operand:
+            return "表达式不完整"
+        return ""
+
+    def _dml_query_end_error(self, tokens, end):
+        if end == 0:
+            return "查询语句不完整"
+        last = tokens[end - 1]
+        if last.kind == "word" and last.value.upper() in _DML_QUERY_DANGLING_KEYWORDS:
+            return "查询语句不完整"
+        if last.kind == "symbol" and last.value not in _DML_QUERY_FINAL_SYMBOLS:
+            return "查询语句不完整"
+        return ""
+
+    def _dml_values_error(self, tokens, pairs, start, end):
+        if start >= end:
+            return "VALUES 后缺少值"
+        for item_start, item_end in self._dml_top_level_csv_segments(
+            tokens, pairs, start, end
+        ):
+            if item_start >= item_end:
+                return "VALUES 后缺少值"
+            if self._dml_expression_error(tokens, pairs, item_start, item_end):
+                return "VALUES 语法不正确"
+        return ""
+
+    def _dml_insert_source_error(self, tokens, pairs, start, end):
+        if start >= end:
+            return "INSERT INTO 语法不正确"
+        first = tokens[start]
+        if self._is_word(first, "SELECT") or self._is_word(first, "WITH"):
+            if start + 1 >= end:
+                return "INSERT INTO 语法不正确"
+            if self._is_word(first, "SELECT"):
+                projection_index = start + 1
+                while projection_index < end and (
+                    self._is_word(tokens[projection_index], "DISTINCT")
+                ):
+                    projection_index += 1
+                if projection_index >= end or (
+                    tokens[projection_index].kind == "word"
+                    and tokens[projection_index].value.upper() in _DML_CLAUSE_KEYWORDS
+                ):
+                    return "INSERT INTO 语法不正确"
+            return self._dml_query_end_error(tokens, end)
+        if self._is_word(first, "VALUES"):
+            return self._dml_values_error(tokens, pairs, start + 1, end)
+        if self._is_word(first, "TABLE"):
+            name_end = self._dml_name_chain_end(tokens, start + 1, end)
+            if name_end == start + 1:
+                return "INSERT INTO 语法不正确"
+            if name_end < end:
+                suffix = tokens[name_end]
+                if not (
+                    suffix.kind == "word"
+                    and suffix.value.upper() in _DML_QUERY_SUFFIX_STARTERS
+                ):
+                    return "INSERT INTO 语法不正确"
+                return self._dml_query_end_error(tokens, end)
+            return ""
+        if self._is_symbol(first, "("):
+            close = pairs[start]
+            if close >= end:
+                return "INSERT INTO 语法不正确"
+            inner_error = self._dml_insert_source_error(tokens, pairs, start + 1, close)
+            if inner_error:
+                return inner_error
+            if close + 1 < end:
+                suffix = tokens[close + 1]
+                if not (
+                    suffix.kind == "word"
+                    and suffix.value.upper() in _DML_QUERY_SUFFIX_STARTERS
+                ):
+                    return "INSERT INTO 语法不正确"
+                return self._dml_query_end_error(tokens, end)
+            return ""
+        return "INSERT INTO 语法不正确"
+
+    def _dml_insert_tail_error(self, rest):
+        """检查 INSERT 的列名列表、数据来源和尾部基本结构。"""
+        tokens, pairs, error = self._dml_token_stream(rest)
+        if error:
+            return error
+        if not tokens:
+            return "INSERT INTO 语法不正确"
+        source_start = 0
+        if self._is_symbol(tokens[0], "("):
+            close = pairs[0]
+            if not self._dml_identifier_list_error(tokens, 1, close):
+                source_start = close + 1
+                if source_start >= len(tokens):
+                    return "INSERT INTO 语法不正确"
+        return self._dml_insert_source_error(tokens, pairs, source_start, len(tokens))
+
+    def _dml_update_tail_error(self, rest):
+        """检查 UPDATE 的 SET 赋值列表、可选 WHERE 和尾部基本结构。"""
+        tokens, pairs, error = self._dml_token_stream(rest)
+        if error:
+            return error
+        if not tokens or not self._is_word(tokens[0], "SET"):
+            return "UPDATE 语法不正确"
+        where_indexes = self._dml_top_level_word_indexes(tokens, pairs, "WHERE")
+        if len(where_indexes) > 1:
+            return "UPDATE 语法不正确"
+        assignment_end = where_indexes[0] if where_indexes else len(tokens)
+        if assignment_end <= 1:
+            return "UPDATE 语法不正确"
+        for start, end in self._dml_top_level_csv_segments(
+            tokens, pairs, 1, assignment_end
+        ):
+            if (
+                start >= end
+                or not self._is_name(tokens[start])
+                or start + 1 >= end
+                or not self._is_symbol(tokens[start + 1], "=")
+            ):
+                return "UPDATE 语法不正确"
+            if self._dml_expression_error(tokens, pairs, start + 2, end):
+                return "UPDATE 语法不正确"
+        if where_indexes:
+            where_start = where_indexes[0] + 1
+            if where_start >= len(tokens):
+                return "UPDATE 语法不正确"
+            if self._dml_expression_error(tokens, pairs, where_start, len(tokens)):
+                return "UPDATE 语法不正确"
+        return ""
+
+    def _dml_delete_tail_error(self, rest):
+        """检查 DELETE 的可选 WHERE 和条件尾部基本结构。"""
+        tokens, pairs, error = self._dml_token_stream(rest)
+        if error:
+            return error
+        if not tokens:
+            return ""
+        if not self._is_word(tokens[0], "WHERE"):
+            return "DELETE 语法不正确"
+        if len(self._dml_top_level_word_indexes(tokens, pairs, "WHERE")) > 1:
+            return "DELETE 语法不正确"
+        if len(tokens) < 2:
+            return "DELETE 语法不正确"
+        if self._dml_expression_error(tokens, pairs, 1, len(tokens)):
+            return "DELETE 语法不正确"
+        return ""
 
     def query_check(self, db_name=None, sql=""):
         result = {"msg": "", "bad_query": False, "filtered_sql": sql, "has_star": False}
@@ -1230,29 +2071,593 @@ class IoTDBEngine(EngineBase):
             sql=f"DESCRIBE {self._quote_identifier(tb_name)}",
         )
 
+    @staticmethod
+    def _compile_critical_regex(pattern):
+        if not pattern:
+            return None
+        if len(pattern) > CRITICAL_DDL_REGEX_MAX_LENGTH:
+            raise ValueError(
+                f"critical_ddl_regex长度超过{CRITICAL_DDL_REGEX_MAX_LENGTH}，已拒绝执行"
+            )
+        try:
+            return safe_regex.compile(pattern)
+        except safe_regex.error as e:
+            raise ValueError(f"critical_ddl_regex配置不合法：{e}") from e
+
+    @staticmethod
+    def _review_result(
+        line,
+        statement,
+        errlevel=0,
+        stagestatus="Audit completed",
+        errormessage="None",
+    ):
+        return ReviewResult(
+            id=line,
+            errlevel=errlevel,
+            stagestatus=stagestatus,
+            errormessage=errormessage,
+            sql=statement,
+            affected_rows=0,
+            execute_time=0,
+        )
+
     def execute_check(self, db_name=None, sql=""):
+        """SQL 上线前的检查，返回 ReviewSet。"""
         result = ReviewSet(full_sql=sql)
         result.syntax_type = 2
-        result.error_count = 1
-        result.rows = [
-            ReviewResult(
-                id=1,
-                errlevel=2,
-                stagestatus="驳回不支持语句",
-                errormessage="IoTDB 引擎当前仅支持只读 SQL 查询，不支持 SQL 上线/执行工单！",
-                sql=sql,
-                affected_rows=0,
-                execute_time=0,
+
+        formatted_sql = sqlparse.format(sql or "", strip_comments=True)
+        statements = []
+        for statement in sqlparse.split(formatted_sql):
+            statement = statement.strip().rstrip(";").strip()
+            if statement:
+                statements.append(statement)
+
+        if not statements:
+            result.rows = [
+                self._review_result(
+                    1,
+                    sql or "",
+                    errlevel=2,
+                    stagestatus="驳回不支持语句",
+                    errormessage="SQL内容不能为空！",
+                )
+            ]
+            result.error_count = 1
+            return result
+
+        if any(self._DDL_SQL_RE.match(statement) for statement in statements):
+            result.syntax_type = 1
+
+        critical_ddl_regex = self.config.get("critical_ddl_regex", "") or ""
+        try:
+            critical_regex = self._compile_critical_regex(critical_ddl_regex)
+        except ValueError as e:
+            for line, statement in enumerate(statements, start=1):
+                result.rows.append(
+                    self._review_result(
+                        line,
+                        statement,
+                        errlevel=2,
+                        stagestatus="驳回高危SQL",
+                        errormessage=str(e),
+                    )
+                )
+            result.error_count = len(result.rows)
+            result.error = str(e)
+            return result
+
+        initial_databases = None
+        initial_tables = {}
+        fresh_databases = set()
+        dropped_databases = set()
+        created_tables = {}
+        dropped_tables = {}
+
+        def _initial_database_names():
+            nonlocal initial_databases
+            if initial_databases is None:
+                query_result = self.query(sql="SHOW DATABASES")
+                if query_result.error:
+                    raise RuntimeError(query_result.error)
+                initial_databases = {
+                    str(row[0]).lower()
+                    for row in query_result.rows
+                    if row and row[0] is not None
+                }
+            return initial_databases
+
+        def _database_exists(name):
+            key = name.lower()
+            if key in dropped_databases:
+                return False
+            return key in fresh_databases or key in _initial_database_names()
+
+        def _initial_table_names(db):
+            key = db.lower()
+            if key in fresh_databases:
+                return set()
+            if key not in initial_tables:
+                query_result = self.query(db_name=db, sql="SHOW TABLES")
+                if query_result.error:
+                    raise RuntimeError(query_result.error)
+                initial_tables[key] = {
+                    str(row[0]).lower()
+                    for row in query_result.rows
+                    if row and row[0] is not None
+                }
+            return initial_tables[key]
+
+        def _table_exists(db, table):
+            if not _database_exists(db):
+                return False
+            db_key = db.lower()
+            table_key = table.lower()
+            if table_key in created_tables.get(db_key, set()):
+                return True
+            if table_key in dropped_tables.get(db_key, set()):
+                return False
+            return table_key in _initial_table_names(db)
+
+        def _mark_database_created(name):
+            key = name.lower()
+            fresh_databases.add(key)
+            dropped_databases.discard(key)
+            initial_tables.pop(key, None)
+            created_tables.pop(key, None)
+            dropped_tables.pop(key, None)
+
+        def _mark_database_dropped(name):
+            key = name.lower()
+            dropped_databases.add(key)
+            fresh_databases.discard(key)
+            initial_tables.pop(key, None)
+            created_tables.pop(key, None)
+            dropped_tables.pop(key, None)
+
+        def _mark_table_created(db, table):
+            db_key = db.lower()
+            table_key = table.lower()
+            created_tables.setdefault(db_key, set()).add(table_key)
+            dropped_tables.setdefault(db_key, set()).discard(table_key)
+
+        def _mark_table_dropped(db, table):
+            db_key = db.lower()
+            table_key = table.lower()
+            created_tables.setdefault(db_key, set()).discard(table_key)
+            dropped_tables.setdefault(db_key, set()).add(table_key)
+
+        def _resolve_table(parts):
+            if len(parts) == 2:
+                return parts[0], parts[1]
+            if len(parts) == 1 and db_name:
+                return db_name, parts[0]
+            return None, None
+
+        def audit_statement(line, statement):
+            def error(status, message):
+                return self._review_result(
+                    line,
+                    statement,
+                    errlevel=2,
+                    stagestatus=status,
+                    errormessage=message,
+                )
+
+            def success():
+                return self._review_result(line, statement)
+
+            def syntax_error(message):
+                return self._review_result(
+                    line,
+                    statement,
+                    errlevel=2,
+                    stagestatus="驳回不支持SQL",
+                    errormessage=message,
+                )
+
+            if self._QUERY_SQL_RE.match(statement):
+                return self._review_result(
+                    line,
+                    statement,
+                    errlevel=2,
+                    stagestatus="驳回不支持语句",
+                    errormessage="仅支持DML和DDL语句，查询语句请使用SQL查询功能！",
+                )
+
+            system_database_error = self._write_system_database_error(
+                statement, db_name
             )
-        ]
+            if system_database_error:
+                return syntax_error(system_database_error)
+
+            if critical_regex:
+                try:
+                    matched = critical_regex.match(
+                        statement.strip().lower(),
+                        timeout=CRITICAL_DDL_REGEX_TIMEOUT,
+                    )
+                except TimeoutError:
+                    return self._review_result(
+                        line,
+                        statement,
+                        errlevel=2,
+                        stagestatus="驳回高危SQL",
+                        errormessage="critical_ddl_regex匹配超时，已拒绝执行以避免ReDoS",
+                    )
+                if matched:
+                    return self._review_result(
+                        line,
+                        statement,
+                        errlevel=2,
+                        stagestatus="驳回高危SQL",
+                        errormessage="禁止提交匹配"
+                        + critical_ddl_regex
+                        + "条件的语句！",
+                    )
+
+            match = re.match(
+                r"^create\s+database\s+(if\s+not\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_not_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 1)
+                if not parts:
+                    return syntax_error("CREATE DATABASE 语法不正确！")
+                tail = rest.strip()
+                if tail:
+                    with_match = re.match(r"^with\s*", tail, re.I)
+                    if not with_match:
+                        return syntax_error("CREATE DATABASE 语法不正确！")
+                    properties, leftover = _consume_parenthesized(
+                        tail[with_match.end() :]
+                    )
+                    if (
+                        properties is None
+                        or leftover.strip()
+                        or not _validate_property_assignments(properties)
+                    ):
+                        return syntax_error("CREATE DATABASE 语法不正确！")
+                database = parts[0]
+                if _database_exists(database):
+                    if not if_not_exists:
+                        return error(
+                            "对象已存在",
+                            f"数据库 {database} 已存在，不允许重复创建！",
+                        )
+                    return success()
+                _mark_database_created(database)
+                return success()
+
+            match = re.match(
+                r"^alter\s+database\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 1)
+                if not parts:
+                    return syntax_error("ALTER DATABASE 语法不正确！")
+                tail = rest.strip()
+                properties_match = re.match(r"^set\s+properties\b", tail, re.I)
+                if not properties_match or not _validate_property_assignments(
+                    tail[properties_match.end() :]
+                ):
+                    return syntax_error("ALTER DATABASE 语法不正确！")
+                database = parts[0]
+                if not _database_exists(database):
+                    if if_exists:
+                        return success()
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                return success()
+
+            match = re.match(
+                r"^drop\s+database\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 1)
+                if not parts or rest.strip():
+                    return syntax_error("DROP DATABASE 语法不正确！")
+                database = parts[0]
+                exists = _database_exists(database)
+                if not exists and not if_exists:
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                if exists:
+                    _mark_database_dropped(database)
+                return success()
+
+            match = re.match(
+                r"^create\s+table\s+(if\s+not\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_not_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("CREATE TABLE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("CREATE TABLE 未指定数据库！")
+                columns, tail = _consume_parenthesized(rest)
+                if (
+                    columns is None
+                    or not _validate_column_definitions(columns)
+                    or not _validate_table_options(tail)
+                ):
+                    return syntax_error("CREATE TABLE 语法不正确！")
+                exists = _table_exists(database, table)
+                if exists:
+                    if not if_not_exists:
+                        return error(
+                            "对象已存在",
+                            f"表 {database}.{table} 已存在，不允许重复创建！",
+                        )
+                    return success()
+                if not _database_exists(database):
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                _mark_table_created(database, table)
+                return success()
+
+            match = re.match(
+                r"^alter\s+table\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("ALTER TABLE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("ALTER TABLE 未指定数据库！")
+                action = rest.strip()
+                add_column = re.match(
+                    r"^add\s+column\s+(if\s+not\s+exists\s+)?",
+                    action,
+                    re.I,
+                )
+                drop_column = re.match(
+                    r"^drop\s+column\s+(if\s+exists\s+)?",
+                    action,
+                    re.I,
+                )
+                set_properties = re.match(r"^set\s+properties\b", action, re.I)
+                if add_column:
+                    column_tail = _consume_column_definition(action[add_column.end() :])
+                    if column_tail is None or column_tail.strip():
+                        return syntax_error("ALTER TABLE ADD COLUMN 语法不正确！")
+                elif drop_column:
+                    column_name, column_tail = _read_identifier(
+                        action[drop_column.end() :]
+                    )
+                    if not column_name or column_tail.strip():
+                        return syntax_error("ALTER TABLE DROP COLUMN 语法不正确！")
+                elif set_properties:
+                    if not _validate_property_assignments(
+                        action[set_properties.end() :]
+                    ):
+                        return syntax_error("ALTER TABLE SET PROPERTIES 语法不正确！")
+                else:
+                    return syntax_error("不支持的 ALTER TABLE 语法！")
+                if not _database_exists(database):
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                if not _table_exists(database, table):
+                    if if_exists:
+                        return success()
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(
+                r"^drop\s+table\s+(if\s+exists\s+)?",
+                statement,
+                re.I,
+            )
+            if match:
+                if_exists = bool(match.group(1))
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts or rest.strip():
+                    return syntax_error("DROP TABLE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("DROP TABLE 未指定数据库！")
+                if not _database_exists(database):
+                    return error("对象不存在", f"数据库 {database} 不存在！")
+                exists = _table_exists(database, table)
+                if not exists and not if_exists:
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                if exists:
+                    _mark_table_dropped(database, table)
+                return success()
+
+            match = re.match(
+                r"^comment\s+on\s+(table|column)\s+",
+                statement,
+                re.I,
+            )
+            if match:
+                target_type = match.group(1).lower()
+                if target_type == "table":
+                    parts, rest = _read_name_parts(statement[match.end() :], 2)
+                    if not parts:
+                        return syntax_error("COMMENT ON TABLE 语法不正确！")
+                    database, table = _resolve_table(parts)
+                    if not database:
+                        return syntax_error("COMMENT ON TABLE 未指定数据库！")
+                else:
+                    parts, rest = _read_name_parts(statement[match.end() :], 3)
+                    if not parts:
+                        return syntax_error("COMMENT ON COLUMN 语法不正确！")
+                    if len(parts) == 3:
+                        database, table, _column = parts
+                    elif len(parts) == 2 and db_name:
+                        database, table = db_name, parts[0]
+                    else:
+                        return syntax_error("COMMENT ON COLUMN 语法不正确！")
+                tail = rest.strip()
+                comment_match = re.match(r"^is\b", tail, re.I)
+                if not comment_match:
+                    return syntax_error("COMMENT ON 语法不正确！")
+                comment_rest = _consume_comment_value(
+                    tail[comment_match.end() :], allow_null=True
+                )
+                if comment_rest is None or comment_rest.strip():
+                    return syntax_error("COMMENT ON 语法不正确！")
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(r"^insert\s+into\s+", statement, re.I)
+            if match:
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("INSERT INTO 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("INSERT INTO 未指定数据库！")
+                tail_error = self._dml_insert_tail_error(rest)
+                if tail_error:
+                    return syntax_error(tail_error)
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(r"^update\s+", statement, re.I)
+            if match:
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("UPDATE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("UPDATE 未指定数据库！")
+                tail_error = self._dml_update_tail_error(rest)
+                if tail_error:
+                    return syntax_error(tail_error)
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            match = re.match(
+                r"^delete\s+(?:devices\s+)?from\s+",
+                statement,
+                re.I,
+            )
+            if match:
+                parts, rest = _read_name_parts(statement[match.end() :], 2)
+                if not parts:
+                    return syntax_error("DELETE 语法不正确！")
+                database, table = _resolve_table(parts)
+                if not database:
+                    return syntax_error("DELETE 未指定数据库！")
+                tail_error = self._dml_delete_tail_error(rest)
+                if tail_error:
+                    return syntax_error(tail_error)
+                if not _table_exists(database, table):
+                    return error("对象不存在", f"表 {database}.{table} 不存在！")
+                return success()
+
+            return syntax_error("仅支持 IoTDB 表模型的数据库、表结构及数据变更语句！")
+
+        for line, statement in enumerate(statements, start=1):
+            result.rows.append(audit_statement(line, statement))
+
+        result.error_count = sum(1 for row in result.rows if row.errlevel == 2)
+        result.warning_count = sum(1 for row in result.rows if row.errlevel == 1)
         return result
 
-    def execute(self, **kwargs):
-        result = ReviewSet(full_sql=kwargs.get("sql", ""))
-        result.error = "IoTDB 引擎当前仅支持只读 SQL 查询，不支持执行语句！"
+    def execute(self, db_name=None, sql="", close_conn=True, parameters=None):
+        """执行 DDL/DML 语句。"""
+        result = ResultSet(full_sql=sql)
+        try:
+            formatted_sql = sqlparse.format(sql or "", strip_comments=True)
+            statements = []
+            for statement in sqlparse.split(formatted_sql):
+                statement = statement.strip().rstrip(";").strip()
+                if statement:
+                    statements.append(statement)
+            for statement in statements:
+                system_database_error = self._write_system_database_error(
+                    statement, db_name
+                )
+                if system_database_error:
+                    result.error = system_database_error
+                    return result
+            conn = self.get_connection(db_name=db_name)
+            for statement in statements:
+                conn.execute_non_query_statement(statement)
+        except Exception as e:
+            logger.warning(f"IoTDB语句执行报错，语句：{sql}，错误信息{e}")
+            result.error = str(e)
+        finally:
+            if close_conn:
+                self.close()
         return result
 
     def execute_workflow(self, workflow):
-        result = ReviewSet(full_sql=workflow.sqlworkflowcontent.sql_content)
-        result.error = "IoTDB 引擎当前仅支持只读 SQL 查询，不支持执行工单！"
-        return result
+        """执行 SQL 上线工单，遇到失败后停止后续语句。"""
+        execute_result = ReviewSet(full_sql=workflow.sqlworkflowcontent.sql_content)
+        formatted_sql = sqlparse.format(
+            workflow.sqlworkflowcontent.sql_content or "", strip_comments=True
+        )
+        sql_list = []
+        for statement in sqlparse.split(formatted_sql):
+            statement = statement.strip().rstrip(";").strip()
+            if statement:
+                sql_list.append(statement)
+
+        for line, statement in enumerate(sql_list, start=1):
+            with FuncTimer() as timer:
+                execute_result_item = self.execute(
+                    db_name=workflow.db_name, sql=statement
+                )
+            if execute_result_item.error:
+                execute_result.error = execute_result_item.error
+                execute_result.rows.append(
+                    ReviewResult(
+                        id=line,
+                        errlevel=2,
+                        stagestatus="Execute Failed",
+                        errormessage=(
+                            f"异常信息：{execute_result_item.error}"
+                            "；已执行的语句不会自动回滚"
+                        ),
+                        sql=statement,
+                        affected_rows=0,
+                        execute_time=timer.cost,
+                    )
+                )
+                for index, remaining_statement in enumerate(
+                    sql_list[line:], start=line + 1
+                ):
+                    execute_result.rows.append(
+                        ReviewResult(
+                            id=index,
+                            errlevel=0,
+                            stagestatus="Not Executed",
+                            errormessage="前序语句失败, 未执行",
+                            sql=remaining_statement,
+                            affected_rows=0,
+                            execute_time=0,
+                        )
+                    )
+                break
+            execute_result.rows.append(
+                ReviewResult(
+                    id=line,
+                    errlevel=0,
+                    stagestatus="Execute Successfully",
+                    errormessage="None",
+                    sql=statement,
+                    affected_rows=execute_result_item.affected_rows,
+                    execute_time=timer.cost,
+                )
+            )
+        return execute_result

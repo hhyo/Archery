@@ -10,7 +10,7 @@ from django.test import Client, TestCase, TransactionTestCase
 from common.config import SysConfig
 from common.utils.const import WorkflowStatus, WorkflowType, WorkflowAction
 from sql.binlog import my2sql_file
-from sql.engines.models import ResultSet
+from sql.engines.models import ResultSet, ReviewResult, ReviewSet
 from sql.utils.execute_sql import execute_callback
 from sql.query import kill_query_conn
 from sql.models import (
@@ -1187,6 +1187,72 @@ class TestAsync(TestCase):
             operator_display=ANY,
         )
         mock_notify.assert_called_once()
+
+    def _partial_failure_result(self):
+        execute_result = ReviewSet(
+            rows=[
+                ReviewResult(
+                    id=1,
+                    errlevel=0,
+                    stagestatus="Execute Successfully",
+                    sql="SELECT 1",
+                ),
+                ReviewResult(
+                    id=2,
+                    errlevel=2,
+                    stagestatus="Execute Failed",
+                    errormessage="execute failed",
+                    sql="SELECT 2",
+                ),
+                ReviewResult(
+                    id=3,
+                    errlevel=0,
+                    stagestatus="Not Executed",
+                    errormessage="前序语句失败, 未执行",
+                    sql="SELECT 3",
+                ),
+            ]
+        )
+        execute_result.error = "execute failed"
+        return execute_result
+
+    @patch("sql.utils.execute_sql.notify_for_execute")
+    @patch("sql.utils.execute_sql.Audit")
+    def test_call_back_logs_partial_failure_rows(self, mock_audit, mock_notify):
+        """逐条生效的引擎（IoTDB）在审计日志中记录逐句执行明细。"""
+        mock_audit.detail_by_workflow_id.return_value.audit_id = 123
+        mock_audit.add_log.return_value = "any thing"
+        self.master1.db_type = "iotdb"
+        self.master1.save()
+        self.task_result.result = self._partial_failure_result()
+
+        execute_callback(self.task_result)
+
+        self.wf1.refresh_from_db()
+        self.assertEqual(self.wf1.status, "workflow_exception")
+        operation_info = mock_audit.add_log.call_args.kwargs["operation_info"]
+        self.assertIn("执行结果：执行有异常", operation_info)
+        self.assertIn("已执行 1 条（第1条）", operation_info)
+        self.assertIn("失败 1 条（第2条）", operation_info)
+        self.assertIn("未执行 1 条（第3条）", operation_info)
+        self.assertIn("已执行的语句不会自动回滚", operation_info)
+
+    @patch("sql.utils.execute_sql.notify_for_execute")
+    @patch("sql.utils.execute_sql.Audit")
+    def test_call_back_skips_detail_for_transactional_engine(
+        self, mock_audit, mock_notify
+    ):
+        """整体回滚的引擎（如 PostgreSQL）不追加“不会自动回滚”的执行明细。"""
+        mock_audit.detail_by_workflow_id.return_value.audit_id = 123
+        mock_audit.add_log.return_value = "any thing"
+        self.master1.db_type = "pgsql"
+        self.master1.save()
+        self.task_result.result = self._partial_failure_result()
+
+        execute_callback(self.task_result)
+
+        operation_info = mock_audit.add_log.call_args.kwargs["operation_info"]
+        self.assertEqual(operation_info, "执行结果：执行有异常")
 
 
 class TestSQLAnalyze(TestCase):

@@ -559,9 +559,11 @@ def test_auto_review_with_default_regex(
     assert audit.is_auto_review() == expected_result
 
 
-def _mq_workflow(instance, sql_content, review_content):
+def _make_workflow(
+    instance, sql_content, review_content, *, db_name="/", syntax_type=1
+):
     workflow = SqlWorkflow.objects.create(
-        workflow_name="mq_write",
+        workflow_name="write",
         group_id=1,
         group_name="g1",
         engineer="submitter",
@@ -570,8 +572,8 @@ def _mq_workflow(instance, sql_content, review_content):
         status="workflow_manreviewing",
         is_backup=False,
         instance=instance,
-        db_name="/",
-        syntax_type=1,
+        db_name=db_name,
+        syntax_type=syntax_type,
     )
     SqlWorkflowContent.objects.create(
         workflow=workflow,
@@ -627,7 +629,7 @@ def test_mq_write_stays_pending_while_sql_can_auto_approve(
         sql='rabbitmqadmin -H 127.0.0.1 publish routing_key=orders payload="hi"'
     )
     connect.assert_not_called()
-    rabbit_workflow = _mq_workflow(rabbit, reviewed.full_sql, reviewed.json())
+    rabbit_workflow = _make_workflow(rabbit, reviewed.full_sql, reviewed.json())
     rabbit_audit = AuditV2(workflow=rabbit_workflow, sys_config=setup_sys_config)
     rabbit_audit.create_audit()
     assert rabbit_audit.audit.current_status == WorkflowStatus.WAITING
@@ -642,7 +644,7 @@ def test_mq_write_stays_pending_while_sql_can_auto_approve(
         password="guest",
     )
     mqtt.instance_tag.add(instance_tag)
-    mqtt_workflow = _mq_workflow(
+    mqtt_workflow = _make_workflow(
         mqtt,
         "pub -t demo -m hi",
         json.dumps([{"sql": "pub -t demo -m hi", "affected_rows": 0, "errlevel": 0}]),
@@ -650,6 +652,132 @@ def test_mq_write_stays_pending_while_sql_can_auto_approve(
     mqtt_audit = AuditV2(workflow=mqtt_workflow, sys_config=setup_sys_config)
     mqtt_audit.create_audit()
     assert mqtt_audit.audit.current_status == WorkflowStatus.WAITING
+
+
+def test_iotdb_write_stays_pending_when_auto_review_is_enabled(
+    db_instance, sql_workflow, instance_tag, setup_sys_config
+):
+    """auto_review must not auto-approve IoTDB writes, while normal SQL still does."""
+    setup_sys_config.set("auto_review", True)
+    setup_sys_config.set("auto_review_db_type", "mysql,iotdb")
+    setup_sys_config.set("auto_review_tag", instance_tag.tag_code)
+    setup_sys_config.set("auto_review_regex", "^select")
+    setup_sys_config.set("auto_review_max_update_rows", 1000)
+    db_instance.instance_tag.add(instance_tag)
+    auth_group = Group.objects.create(name="iotdb_auto_review_group")
+    WorkflowAuditSetting.objects.create(
+        group_id=1,
+        group_name="g1",
+        workflow_type=WorkflowType.SQL_REVIEW,
+        audit_auth_groups=str(auth_group.id),
+    )
+
+    sql_workflow, sql_content = sql_workflow
+    sql_content.review_content = json.dumps(
+        [
+            {
+                "sql": "insert into my_table values (1)",
+                "affected_rows": 1,
+                "errlevel": 0,
+            }
+        ]
+    )
+    sql_content.save()
+    sql_audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+    sql_audit.create_audit()
+    assert sql_audit.audit.current_status == WorkflowStatus.PASSED
+
+    iotdb = Instance.objects.create(
+        instance_name="iotdb_write_ins",
+        type="master",
+        db_type="iotdb",
+        host="127.0.0.1",
+        port=6667,
+        user="root",
+        password="root",
+    )
+    iotdb.instance_tag.add(instance_tag)
+    iotdb_workflow = _make_workflow(
+        iotdb,
+        "INSERT INTO demo.sensor(time, x) VALUES (1, 1)",
+        json.dumps(
+            [
+                {
+                    "sql": "INSERT INTO demo.sensor(time, x) VALUES (1, 1)",
+                    "affected_rows": 0,
+                    "errlevel": 0,
+                }
+            ]
+        ),
+        db_name="demo",
+        syntax_type=2,
+    )
+    iotdb_audit = AuditV2(workflow=iotdb_workflow, sys_config=setup_sys_config)
+    iotdb_audit.create_audit()
+    assert iotdb_audit.audit.current_status == WorkflowStatus.WAITING
+    assert iotdb_audit.audit.audit_auth_groups == str(auth_group.id)
+
+
+def test_iotdb_auto_dml_level_does_not_skip_human_review(
+    db_instance, sql_workflow, setup_sys_config
+):
+    """IoTDB's placeholder affected_rows must not reduce audit levels."""
+    setup_sys_config.set("auto_review", False)
+    setup_sys_config.set("auto_dml_level", 1)
+    setup_sys_config.set("auto_dml_max_affected_rows", 10000)
+    auth_group = Group.objects.create(name="iotdb_auto_dml_group")
+    WorkflowAuditSetting.objects.create(
+        group_id=1,
+        group_name="g1",
+        workflow_type=WorkflowType.SQL_REVIEW,
+        audit_auth_groups=str(auth_group.id),
+    )
+
+    sql_workflow, sql_content = sql_workflow
+    sql_workflow.syntax_type = 2
+    sql_workflow.save()
+    sql_content.review_content = json.dumps(
+        [
+            {
+                "sql": "delete from my_table where id = 1",
+                "affected_rows": 0,
+                "errlevel": 0,
+            }
+        ]
+    )
+    sql_content.save()
+    sql_audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+    sql_audit.create_audit()
+    assert sql_audit.audit.current_status == WorkflowStatus.PASSED
+
+    iotdb = Instance.objects.create(
+        instance_name="iotdb_dml_ins",
+        type="master",
+        db_type="iotdb",
+        host="127.0.0.1",
+        port=6667,
+        user="root",
+        password="root",
+    )
+    iotdb_workflow = _make_workflow(
+        iotdb,
+        "DELETE FROM demo.sensor WHERE time = 1",
+        json.dumps(
+            [
+                {
+                    "sql": "DELETE FROM demo.sensor WHERE time = 1",
+                    "affected_rows": 0,
+                    "errlevel": 0,
+                }
+            ]
+        ),
+        db_name="demo",
+        syntax_type=2,
+    )
+    iotdb_audit = AuditV2(workflow=iotdb_workflow, sys_config=setup_sys_config)
+    iotdb_audit.create_audit()
+    assert iotdb_audit.audit.current_status == WorkflowStatus.WAITING
+    assert iotdb_audit.audit.audit_auth_groups == str(auth_group.id)
 
 
 def test_get_review_info(
