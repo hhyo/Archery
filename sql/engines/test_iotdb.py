@@ -1019,6 +1019,38 @@ def test_execute_check_accepts_ddl_dml_and_comments():
         "DELETE DEVICES FROM demo.sensor WHERE",
         "DELETE FROM demo.sensor WHERE tag =",
         "DELETE FROM demo.sensor WHERE tag = 1 garbage",
+        "INSERT INTO demo.sensor ()",
+        "INSERT INTO demo.sensor (time x) VALUES (1, 1)",
+        "INSERT INTO demo.sensor (time,) VALUES (1, 1)",
+        "INSERT INTO demo.sensor SELECT * FROM demo.sensor WHERE",
+        "INSERT INTO demo.sensor SELECT * FROM demo.sensor WHERE time =",
+        "INSERT INTO demo.sensor (time, x) VALUES (1, 1),",
+        "INSERT INTO demo.sensor TABLE sensor garbage",
+        "INSERT INTO demo.sensor (time, x) (SELECT * FROM sensor) garbage",
+        "INSERT INTO demo.sensor (time, x) (SELECT)",
+        "INSERT INTO demo.sensor garbage",
+        "INSERT INTO demo.sensor",
+        "INSERT INTO demo.sensor (time, x) VALUES (1, 1",
+        "UPDATE demo.sensor SET x = JOIN",
+        "UPDATE demo.sensor SET x = CASE WHEN x > 1 THEN 1",
+        "UPDATE demo.sensor SET x = ()",
+        "UPDATE demo.sensor SET x = 1 WHERE AND x = 1",
+        "UPDATE demo.sensor SET x = 1 WHERE x = [1]",
+        "UPDATE demo.sensor SET x = 1 WHERE x = NATURAL",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01T00:00",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01 T",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01 T 00:00",
+        "UPDATE demo.sensor SET x = 1 WHERE time > 2020-01-01 00:00",
+        "UPDATE demo.sensor SET x = lower(x",
+        "UPDATE demo.sensor SET",
+        "UPDATE demo.sensor SET x = 1,",
+        "UPDATE demo.sensor SET x 1",
+        "UPDATE demo.sensor SET x = 1 WHERE x = 1 WHERE y = 2",
+        "UPDATE demo.sensor WHERE x = 1",
+        "UPDATE demo.sensor SET x = 'unterminated",
+        "DELETE FROM demo.sensor garbage",
+        "DELETE FROM demo.sensor WHERE x = 1 WHERE y = 2",
+        "DELETE FROM demo.sensor WHERE (x = 1",
     ],
 )
 def test_execute_check_rejects_malformed_dml(sql):
@@ -1060,6 +1092,34 @@ def test_execute_check_accepts_valid_dml_variants():
 
     assert result.error_count == 0
     assert [row.errlevel for row in result.rows] == [0] * 10
+
+
+def test_execute_check_accepts_extended_dml_forms():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            INSERT INTO sensor SELECT DISTINCT x FROM sensor;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01 00:00:00;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01 T 00:00:00;
+            UPDATE sensor SET x = 1 WHERE time > 2020-01-01T00:00:00+08:00;
+            UPDATE sensor SET x = 1 WHERE time > 2020.01.01;
+            UPDATE sensor SET x = 1 WHERE time > NOW() - 1h 30m;
+            UPDATE sensor SET x = CASE WHEN (x > 1) THEN 'a' ELSE 'b' END;
+            UPDATE sensor SET x = 1 WHERE sensor.x > 0;
+            UPDATE sensor SET x = 1 WHERE demo.func(x) > 0;
+            UPDATE sensor SET x = 1 WHERE "tag" = 'new';
+            UPDATE sensor SET x = 1 WHERE "lower"(tag) = 'new';
+        """,
+    )
+
+    assert result.error_count == 0
+    assert all(row.errlevel == 0 for row in result.rows)
 
 
 @pytest.mark.parametrize(
