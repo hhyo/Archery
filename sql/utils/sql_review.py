@@ -5,6 +5,7 @@ import re
 from sql.engines.models import ReviewResult
 from sql.models import SqlWorkflow
 from common.config import SysConfig
+from common.utils.const import WorkflowAction
 from sql.utils.resource_group import user_groups
 from sql.utils.sql_utils import remove_comments
 from sql.utils.workflow_audit import AuditV2
@@ -57,31 +58,23 @@ def can_timingtask(user, workflow_id):
 def can_cancel(user, workflow_id):
     """
     判断用户当前是否是可终止，
-    审核中、审核通过的的工单，审核人和提交人可终止
+    审核中、审核通过但未执行的工单，提交人和已经过的、当前的审批节点可终止
     :param user:
     :param workflow_id:
     :return:
     """
     workflow_detail = SqlWorkflow.objects.get(id=workflow_id)
-    result = False
-    # 审核中的工单，审核人和提交人可终止
-    if workflow_detail.status == "workflow_manreviewing":
-        from sql.utils.workflow_audit import Audit
-
-        return any(
-            [
-                Audit.can_review(user, workflow_id, 2),
-                user.username == workflow_detail.engineer,
-            ]
-        )
-    elif workflow_detail.status in ["workflow_review_pass", "workflow_timingtask"]:
-        return any(
-            [
-                AuditV2(workflow=workflow_detail).can_execute(user),
-                user.username == workflow_detail.engineer,
-            ]
-        )
-    return result
+    if workflow_detail.status not in [
+        "workflow_manreviewing",
+        "workflow_review_pass",
+        "workflow_timingtask",
+    ]:
+        return False
+    if user.username == workflow_detail.engineer:
+        return True
+    return AuditV2(workflow=workflow_detail).can_operate(
+        WorkflowAction.REJECT, user, raise_exception=False
+    )
 
 
 def can_view(user, workflow_id):
