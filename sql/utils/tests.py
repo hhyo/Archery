@@ -242,8 +242,7 @@ class TestSQLReview(TestCase):
         r = can_timingtask(user=self.user, workflow_id=self.wfc1.workflow_id)
         self.assertFalse(r)
 
-    @patch("sql.utils.workflow_audit.Audit.can_review")
-    def test_can_cancel_true_for_apply_user(self, _can_review):
+    def test_can_cancel_true_for_apply_user(self):
         """
         测试是否能取消，审核中的工单，提交人可终止
         :return:
@@ -252,49 +251,49 @@ class TestSQLReview(TestCase):
         self.wf1.status = "workflow_manreviewing"
         self.wf1.engineer = self.user.username
         self.wf1.save(update_fields=("status", "engineer"))
-        _can_review.return_value = False
         r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
         self.assertTrue(r)
 
-    @patch("sql.utils.workflow_audit.Audit.can_review")
-    def test_can_cancel_true_for_audit_user(self, _can_review):
+    def test_can_cancel_follows_reject_permission(self):
         """
-        测试是否能取消，审核中的工单，审核人可终止
+        测试是否能取消，非提交人是否可终止与实际终止时的校验一致
         :return:
         """
-        # 修改工单为workflow_review_pass，当前登录用户为提交人
-        self.wf1.status = "workflow_manreviewing"
         self.wf1.engineer = self.superuser.username
-        self.wf1.save(update_fields=("status", "engineer"))
-        _can_review.return_value = True
-        r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
-        self.assertTrue(r)
+        for status in (
+            "workflow_manreviewing",
+            "workflow_review_pass",
+            "workflow_timingtask",
+        ):
+            self.wf1.status = status
+            self.wf1.save(update_fields=("status", "engineer"))
+            for allowed in (True, False):
+                with self.subTest(status=status, allowed=allowed), patch.object(
+                    AuditV2, "can_operate", return_value=allowed
+                ):
+                    self.assertIs(can_cancel(self.user, self.wf1.id), allowed)
 
-    @patch.object(AuditV2, "can_execute")
-    def test_can_cancel_true_for_execute_user(self, _can_execute):
+    def test_can_cancel_false_after_execution(self):
         """
-        测试是否能取消，审核通过但未执行的工单，有执行权限的用户终止
+        测试是否能取消，已开始执行的工单，任何人都不可终止
         :return:
         """
-        # 修改工单为workflow_review_pass，当前登录用户为提交人
-        self.wf1.status = "workflow_review_pass"
         self.wf1.engineer = self.user.username
-        self.wf1.save(update_fields=("status", "engineer"))
-        _can_execute.return_value = True
-        r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
-        self.assertTrue(r)
+        for status in ("workflow_executing", "workflow_finish", "workflow_exception"):
+            self.wf1.status = status
+            self.wf1.save(update_fields=("status", "engineer"))
+            with self.subTest(status=status):
+                self.assertFalse(can_cancel(self.user, self.wf1.id))
+                self.assertFalse(can_cancel(self.superuser, self.wf1.id))
 
-    @patch.object(AuditV2, "can_execute")
-    def test_can_cancel_true_for_submit_user(self, _can_execute):
+    def test_can_cancel_true_for_submit_user(self):
         """
         测试是否能取消，审核通过但未执行的工单，提交人可终止
         :return:
         """
-        # 修改工单为workflow_review_pass，当前登录用户为提交人
         self.wf1.status = "workflow_review_pass"
         self.wf1.engineer = self.user.username
         self.wf1.save(update_fields=("status", "engineer"))
-        _can_execute.return_value = True
         r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
         self.assertTrue(r)
 
