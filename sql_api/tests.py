@@ -23,6 +23,7 @@ from sql.models import (
     InstanceTag,
     WorkflowAuditSetting,
     TwoFactorAuthConfig,
+    QueryPrivilegesApply,
 )
 import json
 
@@ -535,6 +536,32 @@ class TestWorkflow(APITestCase):
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)
 
+    def test_audit_workflow_from_audit_list(self):
+        """待审核清单返回的 workflow_id 可以直接用于审核, 它和 audit_id 不一定相同"""
+        WorkflowAudit.objects.filter(audit_id=self.audit1.audit_id).update(
+            audit_id=self.wf1.id + 100
+        )
+        r = self.client.post(
+            "/api/v1/workflow/auditlist/", {"engineer": "test_user"}, format="json"
+        )
+        item = r.json()["results"][0]
+        self.assertEqual(item["audit_id"], self.wf1.id + 100)
+        self.assertEqual(item["workflow_id"], self.wf1.id)
+        r = self.client.post(
+            "/api/v1/workflow/audit/",
+            {
+                "engineer": "test_user",
+                "workflow_id": item["workflow_id"],
+                "workflow_type": item["workflow_type"],
+                "audit_remark": "通过",
+                "audit_type": "pass",
+            },
+            format="json",
+        )
+        self.assertEqual(r.json(), {"msg": "passed"})
+        self.wf1.refresh_from_db()
+        self.assertEqual(self.wf1.status, "workflow_review_pass")
+
     def test_get_workflow_log_list(self):
         """测试获工单日志"""
         json_data = {
@@ -838,6 +865,43 @@ class TestWorkflow(APITestCase):
         r = self.client.post("/api/v1/workflow/audit/", json_data, format="json")
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json(), {"msg": "canceled"})
+
+    def test_cancel_query_privileges_apply(self):
+        """查询权限申请人撤销自己的申请"""
+        apply = QueryPrivilegesApply.objects.create(
+            group_id=self.res_group.group_id,
+            group_name="g1",
+            title="some_title",
+            user_name=self.user.username,
+            instance=self.ins,
+            db_list="some_db",
+            valid_date=self.now.date(),
+            status=0,
+            audit_auth_groups=str(self.group.id),
+        )
+        audit = WorkflowAudit.objects.create(
+            group_id=self.res_group.group_id,
+            group_name="g1",
+            workflow_id=apply.apply_id,
+            workflow_type=1,
+            workflow_title=apply.title,
+            audit_auth_groups=str(self.group.id),
+            current_audit=str(self.group.id),
+            next_audit="-1",
+            current_status=0,
+            create_user=self.user.username,
+        )
+        json_data = {
+            "engineer": self.user.username,
+            "workflow_id": apply.apply_id,
+            "audit_remark": "取消",
+            "workflow_type": audit.workflow_type,
+            "audit_type": "cancel",
+        }
+        r = self.client.post("/api/v1/workflow/audit/", json_data, format="json")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        apply.refresh_from_db()
+        self.assertEqual(apply.status, 3)
 
     def test_execute_workflow(self):
         """测试执行工单"""
