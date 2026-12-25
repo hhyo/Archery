@@ -967,9 +967,11 @@
             var number = Number(text);
             // 去掉小数末尾的 0 再比较，1.50 也算数值
             var canonical = /^-?\d+\.\d+$/.test(text) ? text.replace(/\.?0+$/, '') : text;
-            // 转成数值后不能还原的内容（前导零、千分位、百分比、超出精度的小数等）写成文本；
-            // Excel 只保留 15 位有效数字，更长的整数也写成文本
-            if (!isFinite(number) || String(number) !== canonical || /^-?\d{16,}$/.test(text)) {
+            // 有效数字：去掉指数、符号、小数点和前导零
+            var digits = canonical.replace(/e.*$/, '').replace(/[-.]/g, '').replace(/^0+/, '');
+            // 转成数值后不能还原的内容（前导零、千分位、百分比等）写成文本；
+            // Excel 只保留 15 位有效数字，超过的整数和小数也写成文本
+            if (!isFinite(number) || String(number) !== canonical || digits.length > 15) {
                 return '@';
             }
             if (/e/.test(text)) {
