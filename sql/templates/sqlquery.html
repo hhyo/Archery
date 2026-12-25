@@ -961,6 +961,27 @@
             }
         }
 
+        // 决定导出 Excel 时单元格写成数值还是文本，避免导出后值被改变
+        function query_result_xlsx_format(cell) {
+            var text = cell.text().trim();
+            var number = Number(text);
+            // 去掉小数末尾的 0 再比较，1.50 也算数值
+            var canonical = /^-?\d+\.\d+$/.test(text) ? text.replace(/\.?0+$/, '') : text;
+            // 有效数字：去掉指数、符号、小数点和前导零
+            var digits = canonical.replace(/e.*$/, '').replace(/[-.]/g, '').replace(/^0+/, '');
+            // 转成数值后不能还原的内容（前导零、千分位、百分比等）写成文本；
+            // Excel 只保留 15 位有效数字，超过的整数和小数也写成文本
+            if (!isFinite(number) || String(number) !== canonical || digits.length > 15) {
+                return '@';
+            }
+            if (/e/.test(text)) {
+                return 'General';
+            }
+            // Excel 最多支持 30 位小数
+            var decimals = Math.min((text.split('.')[1] || '').length, 30);
+            return decimals ? '0.' + '0'.repeat(decimals) : '0';
+        }
+
         function query_result_build_buttons(showExport, query_result_id) {
             if (!showExport) {
                 return {};
@@ -1353,6 +1374,7 @@
                             exportTypes: ['json', 'sql', 'csv', 'txt', 'xml', 'xlsx'],
                             buttons: query_result_build_buttons(showExport, query_result_id),
                             exportOptions: {
+                                mso: {xlsx: {formatId: {numbers: query_result_xlsx_format}}},
                                 //ignoreColumn: [0],  //忽略某些列的索引数组
                                 fileName: function () {
                                 var userInput = prompt('{% translate "请输入文件名："|escapejs %}');  // 弹出对话框让用户输入文件名
