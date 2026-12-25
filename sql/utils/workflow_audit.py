@@ -475,6 +475,16 @@ class AuditV2:
             if not actor.has_perm(need_user_permission):
                 raise AuditException("用户无相关审批权限, 请合理配置权限")
 
+            if (
+                action == WorkflowAction.REJECT
+                and self.workflow_type == WorkflowType.SQL_REVIEW
+            ):
+                if not self._is_terminable_by_reviewer(actor):
+                    raise AuditException(
+                        "工单执行前, 仅已经过的和当前的审批节点可以终止工单, 且需在工单所属资源组内"
+                    )
+                return
+
             # 确认权限, 是否在当前权限组内
             try:
                 audit_auth_group = Group.objects.get(id=self.audit.current_audit)
@@ -513,6 +523,27 @@ class AuditV2:
             return
 
         raise AuditException(f"不支持的操作, 无法判断权限")
+
+    def _is_terminable_by_reviewer(self, actor: Users) -> bool:
+        """SQL 上线工单执行前, 已经过的和当前的审批节点均可终止工单"""
+        nodes = self.audit.audit_auth_groups.split(",")
+        if self.audit.current_status == WorkflowStatus.WAITING:
+            current = str(self.audit.current_audit)
+            if current not in nodes:
+                return False
+            nodes = nodes[: nodes.index(current) + 1]
+        elif self.workflow.status not in (
+            "workflow_review_pass",
+            "workflow_timingtask",
+        ):
+            return False
+        group_ids = [int(node) for node in nodes if node.isdecimal()]
+        return (
+            actor.groups.filter(id__in=group_ids).exists()
+            and actor.resource_group.filter(
+                group_id=self.resource_group_id, is_deleted=0
+            ).exists()
+        )
 
     def operate(
         self, action: WorkflowAction, actor: Users, remark: str
