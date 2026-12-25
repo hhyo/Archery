@@ -223,8 +223,12 @@ connect timeout=10;""".format(
                 tb_name,
                 tb_name,
                 tb_name,
+                tb_name,
             ),
         )
+        # 查询失败时抛出数据库的报错, 避免被 rows[0] 的 IndexError 掩盖
+        if _meta_data.error:
+            raise RuntimeError(_meta_data.error)
         return {"column_list": _meta_data.column_list, "rows": _meta_data.rows[0]}
 
     def get_table_desc_data(self, db_name, tb_name, **kwargs):
