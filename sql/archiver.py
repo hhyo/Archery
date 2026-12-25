@@ -436,6 +436,7 @@ def archive(archive_id):
     statistics = stdout
     # 获取异常信息
     stderr = p.stderr.read()
+    exit_code = p.wait()
     if stderr:
         statistics = stdout + stderr
 
@@ -463,6 +464,11 @@ def archive(archive_id):
         if select_cnt != delete_cnt:
             error_info = f"查询和删除数量不一致:{select_cnt}!={delete_cnt}"
             success = False
+
+    if exit_code:
+        exit_error = f"归档命令退出码：{exit_code}"
+        error_info = f"{exit_error}；{error_info}" if error_info else exit_error
+        success = False
 
     # 执行信息保存到数据库
     if connection.connection and not connection.is_usable():
