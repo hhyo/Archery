@@ -99,7 +99,7 @@ pytest -q sql common sql_api
 - Redis Connector [redis-py](https://github.com/andymccurdy/redis-py)
 - PostgreSQL Connector [psycopg2](https://github.com/psycopg/psycopg2)
 - Oracle Connector [cx_Oracle](https://github.com/oracle/python-cx_Oracle)
-- MongoDB Connector [pymongo](https://github.com/mongodb/mongo-python-driver)
+- MongoDB Connector [pymongo](https://github.com/mongodb/mongo-python-driver)（需要 MongoDB 4.4 或更高版本）
 - Phoenix Connector [phoenixdb](https://github.com/lalinsky/python-phoenixdb)
 - ODPS Connector [pyodps](https://github.com/aliyun/aliyun-odps-python-sdk)
 - ClickHouse Connector [clickhouse-driver](https://github.com/mymarilyn/clickhouse-driver)

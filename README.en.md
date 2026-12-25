@@ -100,7 +100,7 @@ Dependencies
 - Redis connector: [redis-py](https://github.com/andymccurdy/redis-py)
 - PostgreSQL connector: [psycopg2](https://github.com/psycopg/psycopg2)
 - Oracle connector: [cx_Oracle](https://github.com/oracle/python-cx_Oracle)
-- MongoDB connector: [pymongo](https://github.com/mongodb/mongo-python-driver)
+- MongoDB connector: [pymongo](https://github.com/mongodb/mongo-python-driver) (requires MongoDB 4.4 or newer)
 - Phoenix connector: [phoenixdb](https://github.com/lalinsky/python-phoenixdb)
 - ODPS connector: [pyodps](https://github.com/aliyun/aliyun-odps-python-sdk)
 - ClickHouse connector: [clickhouse-driver](https://github.com/mymarilyn/clickhouse-driver)
