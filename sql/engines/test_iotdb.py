@@ -1003,6 +1003,68 @@ def test_execute_check_accepts_ddl_dml_and_comments():
 @pytest.mark.parametrize(
     "sql",
     [
+        "INSERT INTO demo.sensor VALUES",
+        "INSERT INTO demo.sensor (time, x)",
+        "INSERT INTO demo.sensor (time, x) VALUES",
+        "INSERT INTO demo.sensor VALUES (1, 1) garbage",
+        "INSERT INTO demo.sensor SELECT",
+        "INSERT INTO demo.sensor SELECT FROM sensor",
+        "INSERT INTO demo.sensor TABLE",
+        "UPDATE demo.sensor SET x = 1 garbage",
+        "UPDATE demo.sensor SET x =",
+        "UPDATE demo.sensor SET x = 1 WHERE",
+        "UPDATE demo.sensor SET x = 1 WHERE tag =",
+        "UPDATE demo.sensor SET x = 1, y = 2 garbage",
+        "DELETE FROM demo.sensor WHERE",
+        "DELETE DEVICES FROM demo.sensor WHERE",
+        "DELETE FROM demo.sensor WHERE tag =",
+        "DELETE FROM demo.sensor WHERE tag = 1 garbage",
+    ],
+)
+def test_execute_check_rejects_malformed_dml(sql):
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(db_name="demo", sql=sql)
+
+    assert result.error_count == 1
+    assert result.rows[0].errlevel == 2
+    engine.query.assert_not_called()
+
+
+def test_execute_check_accepts_valid_dml_variants():
+    engine = make_audit_engine(
+        databases=("information_schema", "demo"),
+        tables={"demo": ["sensor"]},
+    )
+
+    result = engine.execute_check(
+        db_name="demo",
+        sql="""
+            INSERT INTO sensor(time, x) VALUES (1, 1);
+            INSERT INTO sensor(time, x) VALUES (1, 1), (2, 2);
+            INSERT INTO sensor SELECT * FROM sensor;
+            INSERT INTO sensor (SELECT * FROM sensor);
+            INSERT INTO sensor (time, x) TABLE sensor;
+            UPDATE sensor SET x = x + 1, attr = lower(attr)
+                WHERE time > NOW() - 1h30m;
+            UPDATE sensor SET attr = CASE WHEN x > 1 THEN 'a' ELSE 'b' END
+                WHERE tag IS NOT NULL;
+            DELETE FROM sensor;
+            DELETE FROM sensor WHERE time > 2020-01-01T00:00:00;
+            DELETE DEVICES FROM sensor WHERE tag = 'new';
+        """,
+    )
+
+    assert result.error_count == 0
+    assert [row.errlevel for row in result.rows] == [0] * 10
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         "DROP DATABASE information_schema",
         "DROP DATABASE __internal",
         "DROP DATABASE IF EXISTS information_schema",

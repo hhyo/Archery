@@ -107,6 +107,122 @@ _NUMBER_RE = re.compile(
     r"0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+"
     r"|(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?"
 )
+_DML_EXPRESSION_ATOMS = frozenset(
+    {
+        "NULL",
+        "TRUE",
+        "FALSE",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+        "CURRENT_TIMESTAMP",
+        "CURRENT_USER",
+        "CURRENT_DATABASE",
+        "CURRENT_CATALOG",
+        "CURRENT_SCHEMA",
+        "CURRENT_ROLE",
+        "CURRENT_PATH",
+        "CURRENT_SQL_DIALECT",
+        "LOCALTIME",
+        "LOCALTIMESTAMP",
+        "NOW",
+    }
+)
+_DML_EXPRESSION_OPERATORS = frozenset(
+    {
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "IN",
+        "LIKE",
+        "BETWEEN",
+        "ESCAPE",
+        "DISTINCT",
+        "FROM",
+        "AS",
+    }
+)
+_DML_CLAUSE_KEYWORDS = frozenset(
+    {
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "WITH",
+        "INSERT",
+        "DELETE",
+        "VALUES",
+        "TABLE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "JOIN",
+        "ON",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "END",
+        "AS",
+        "BY",
+        "INTO",
+        "FILL",
+    }
+)
+_DML_QUERY_DANGLING_KEYWORDS = frozenset(
+    {
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "WITH",
+        "INSERT",
+        "DELETE",
+        "VALUES",
+        "TABLE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "JOIN",
+        "ON",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "AS",
+        "BY",
+        "INTO",
+        "FILL",
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "IN",
+        "LIKE",
+        "BETWEEN",
+        "ESCAPE",
+        "DISTINCT",
+    }
+)
+_DML_QUERY_SUFFIX_STARTERS = frozenset({"FILL", "ORDER", "LIMIT", "OFFSET", "TZ"})
+_DML_QUERY_FINAL_SYMBOLS = frozenset({")", "*", "?"})
+_DML_EXPRESSION_OPERATOR_SYMBOLS = frozenset("+-*/%=<>!|&^~.")
+_DURATION_UNIT_PATTERN = (
+    r"(?:millisecond|microsecond|nanosecond|month|minute|second|year|week|day|hour"
+    r"|ms|us|ns|mo|y|w|d|h|m|s)"
+)
+_DML_DURATION_WORD_RE = re.compile(
+    rf"^{_DURATION_UNIT_PATTERN}(?:\d+{_DURATION_UNIT_PATTERN})*$",
+    re.I,
+)
 
 
 class _Token:
@@ -641,6 +757,437 @@ class IoTDBEngine(EngineBase):
             return f"SQL解析失败：{e}"
         if self._references_system_database(tokens, db_name):
             return "不支持写入 IoTDB 系统库！"
+        return ""
+
+    def _dml_token_stream(self, text):
+        try:
+            tokens, _ = _lex_sql(text)
+            pairs = self._paren_pairs(tokens)
+        except ValueError as e:
+            return None, None, f"SQL解析失败：{e}"
+        return tokens, pairs, ""
+
+    def _dml_name_chain_end(self, tokens, start, end):
+        if start >= end or not self._is_name(tokens[start]):
+            return start
+        index = start + 1
+        while (
+            index + 1 < end
+            and self._is_symbol(tokens[index], ".")
+            and self._is_name(tokens[index + 1])
+        ):
+            index += 2
+        return index
+
+    def _dml_identifier_list_error(self, tokens, start, end):
+        if start >= end:
+            return "列名列表为空"
+        expect_name = True
+        for index in range(start, end):
+            token = tokens[index]
+            if expect_name:
+                if not self._is_name(token):
+                    return "列名列表语法不正确"
+                expect_name = False
+            else:
+                if not self._is_symbol(token, ","):
+                    return "列名列表语法不正确"
+                expect_name = True
+        if expect_name:
+            return "列名列表语法不正确"
+        return ""
+
+    def _dml_top_level_word_indexes(self, tokens, pairs, keyword):
+        indexes = []
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if self._is_symbol(token, "("):
+                index = pairs[index] + 1
+                continue
+            if self._is_word(token, keyword):
+                indexes.append(index)
+            index += 1
+        return indexes
+
+    def _dml_top_level_csv_segments(self, tokens, pairs, start, end):
+        segments = []
+        segment_start = start
+        index = start
+        while index < end:
+            if self._is_symbol(tokens[index], "("):
+                index = pairs[index] + 1
+                continue
+            if self._is_symbol(tokens[index], ","):
+                segments.append((segment_start, index))
+                segment_start = index + 1
+            index += 1
+        segments.append((segment_start, end))
+        return segments
+
+    @staticmethod
+    def _dml_time_tail_end(tokens, start, end, hour_in_token):
+        index = start
+        if not hour_in_token:
+            if index >= end or tokens[index].kind != "number":
+                return None
+            index += 1
+        for _ in range(2):
+            if (
+                index + 1 >= end
+                or tokens[index].kind != "symbol"
+                or tokens[index].value != ":"
+                or tokens[index + 1].kind != "number"
+            ):
+                return None
+            index += 2
+        return index
+
+    def _dml_datetime_time_end(self, tokens, index, end):
+        i = index
+        if (
+            i < end
+            and tokens[i].kind == "word"
+            and re.fullmatch(r"[Tt]\d{1,2}", tokens[i].value)
+        ):
+            time_end = self._dml_time_tail_end(tokens, i + 1, end, True)
+            if time_end is None:
+                return None
+            i = time_end
+        elif (
+            i + 1 < end
+            and tokens[i].kind == "word"
+            and tokens[i].value.upper() == "T"
+            and tokens[i + 1].kind == "number"
+        ):
+            time_end = self._dml_time_tail_end(tokens, i + 1, end, False)
+            if time_end is None:
+                return None
+            i = time_end
+        elif i < end and tokens[i].kind == "number":
+            time_end = self._dml_time_tail_end(tokens, i, end, False)
+            if time_end is None:
+                return None
+            i = time_end
+        else:
+            return None
+        # datetime 可选时区偏移：+08:00 / -05:00。
+        if (
+            i + 3 < end
+            and tokens[i].kind == "symbol"
+            and tokens[i].value in ("+", "-")
+            and tokens[i + 1].kind == "number"
+            and tokens[i + 2].kind == "symbol"
+            and tokens[i + 2].value == ":"
+            and tokens[i + 3].kind == "number"
+        ):
+            i += 4
+        return i
+
+    def _dml_datetime_end(self, tokens, index, end):
+        if index >= end or tokens[index].kind != "number":
+            return index
+        i = index
+        if (
+            i + 4 < end
+            and tokens[i + 1].kind == "symbol"
+            and tokens[i + 1].value in ("-", "/")
+            and tokens[i + 2].kind == "number"
+            and tokens[i + 3].kind == "symbol"
+            and tokens[i + 3].value == tokens[i + 1].value
+            and tokens[i + 4].kind == "number"
+        ):
+            i += 5
+        elif (
+            i + 1 < end
+            and re.fullmatch(r"\d+\.\d+", tokens[i].value)
+            and tokens[i + 1].kind == "number"
+            and re.fullmatch(r"\.\d+", tokens[i + 1].value)
+        ):
+            i += 2
+        else:
+            return index
+        time_end = self._dml_datetime_time_end(tokens, i, end)
+        return time_end if time_end is not None else i
+
+    def _dml_duration_end(self, tokens, index, end):
+        if index + 1 >= end or tokens[index].kind != "number":
+            return index
+        next_token = tokens[index + 1]
+        if next_token.kind != "word" or not _DML_DURATION_WORD_RE.fullmatch(
+            next_token.value
+        ):
+            return index
+        i = index + 2
+        while (
+            i + 1 < end
+            and tokens[i].kind == "number"
+            and tokens[i + 1].kind == "word"
+            and _DML_DURATION_WORD_RE.fullmatch(tokens[i + 1].value)
+        ):
+            i += 2
+        return i
+
+    def _dml_case_end(self, tokens, pairs, start, end):
+        depth = 0
+        index = start
+        while index < end:
+            token = tokens[index]
+            if self._is_symbol(token, "("):
+                close = pairs[index]
+                if close >= end:
+                    return None
+                index = close + 1
+                continue
+            if self._is_word(token, "CASE"):
+                depth += 1
+            elif self._is_word(token, "END"):
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return None
+
+    def _dml_expression_error(self, tokens, pairs, start, end):
+        """检查 DML 表达式的基本结构，不解析完整表达式语义。
+
+        函数调用、括号、CASE、日期时间和 duration 作为一个操作数处理；
+        重点是识别不完整表达式和尾部多余内容。
+        """
+        if start >= end:
+            return "表达式不完整"
+        index = start
+        operand_count = 0
+        previous_operand = False
+        while index < end:
+            token = tokens[index]
+            kind = None
+            prefix_operator = False
+            next_index = None
+
+            if self._is_word(token, "CASE"):
+                case_end = self._dml_case_end(tokens, pairs, index, end)
+                if case_end is None:
+                    return "CASE 表达式不完整"
+                next_index, kind = case_end, "operand"
+            elif self._is_symbol(token, "("):
+                close = pairs[index]
+                if close >= end or close == index + 1:
+                    return "括号表达式不完整"
+                next_index, kind = close + 1, "operand"
+            elif token.kind == "word":
+                upper = token.value.upper()
+                if previous_operand and upper in ("OVER", "FILTER"):
+                    # OVER/FILTER 不是保留字，只有跟在表达式后才按窗口/聚合
+                    # 修饰符处理；作为列名时仍按普通标识符解析。
+                    kind, next_index = "operator", index + 1
+                elif upper in _DML_EXPRESSION_OPERATORS:
+                    kind, next_index = "operator", index + 1
+                    prefix_operator = upper == "NOT"
+                elif (
+                    index + 1 < end
+                    and self._is_symbol(tokens[index + 1], "(")
+                    and upper not in _DML_CLAUSE_KEYWORDS
+                ):
+                    close = pairs[index + 1]
+                    if close >= end:
+                        return "函数调用括号不完整"
+                    next_index, kind = close + 1, "operand"
+                elif upper in _DML_EXPRESSION_ATOMS:
+                    next_index, kind = index + 1, "operand"
+                elif upper in _DML_CLAUSE_KEYWORDS:
+                    return "表达式不完整"
+                elif self._is_name(token):
+                    next_index = self._dml_name_chain_end(tokens, index, end)
+                    if next_index < end and self._is_symbol(tokens[next_index], "("):
+                        close = pairs[next_index]
+                        if close >= end:
+                            return "函数调用括号不完整"
+                        next_index = close + 1
+                    kind = "operand"
+                else:
+                    kind, next_index = "operator", index + 1
+            elif token.kind == "ident":
+                next_index = self._dml_name_chain_end(tokens, index, end)
+                if next_index < end and self._is_symbol(tokens[next_index], "("):
+                    close = pairs[next_index]
+                    if close >= end:
+                        return "函数调用括号不完整"
+                    next_index = close + 1
+                kind = "operand"
+            elif token.kind == "number":
+                next_index = self._dml_datetime_end(tokens, index, end)
+                if next_index == index:
+                    next_index = self._dml_duration_end(tokens, index, end)
+                if next_index == index:
+                    next_index = index + 1
+                kind = "operand"
+            elif token.kind == "string":
+                next_index, kind = index + 1, "operand"
+            elif self._is_symbol(token, "?"):
+                next_index, kind = index + 1, "operand"
+            elif (
+                token.kind == "symbol"
+                and token.value in _DML_EXPRESSION_OPERATOR_SYMBOLS
+            ):
+                kind, next_index = "operator", index + 1
+                prefix_operator = token.value in ("+", "-", "!", "~")
+            else:
+                return "表达式不完整"
+
+            if kind == "operand":
+                if previous_operand:
+                    return "表达式不完整"
+                previous_operand = True
+                operand_count += 1
+            else:
+                if operand_count == 0 and not prefix_operator:
+                    return "表达式不完整"
+                previous_operand = False
+            index = next_index
+
+        if operand_count == 0 or not previous_operand:
+            return "表达式不完整"
+        return ""
+
+    def _dml_query_end_error(self, tokens, end):
+        if end == 0:
+            return "查询语句不完整"
+        last = tokens[end - 1]
+        if last.kind == "word" and last.value.upper() in _DML_QUERY_DANGLING_KEYWORDS:
+            return "查询语句不完整"
+        if last.kind == "symbol" and last.value not in _DML_QUERY_FINAL_SYMBOLS:
+            return "查询语句不完整"
+        return ""
+
+    def _dml_values_error(self, tokens, pairs, start, end):
+        if start >= end:
+            return "VALUES 后缺少值"
+        for item_start, item_end in self._dml_top_level_csv_segments(
+            tokens, pairs, start, end
+        ):
+            if item_start >= item_end:
+                return "VALUES 后缺少值"
+            if self._dml_expression_error(tokens, pairs, item_start, item_end):
+                return "VALUES 语法不正确"
+        return ""
+
+    def _dml_insert_source_error(self, tokens, pairs, start, end):
+        if start >= end:
+            return "INSERT INTO 语法不正确"
+        first = tokens[start]
+        if self._is_word(first, "SELECT") or self._is_word(first, "WITH"):
+            if start + 1 >= end:
+                return "INSERT INTO 语法不正确"
+            if self._is_word(first, "SELECT"):
+                projection_index = start + 1
+                while projection_index < end and (
+                    self._is_word(tokens[projection_index], "DISTINCT")
+                ):
+                    projection_index += 1
+                if projection_index >= end or (
+                    tokens[projection_index].kind == "word"
+                    and tokens[projection_index].value.upper() in _DML_CLAUSE_KEYWORDS
+                ):
+                    return "INSERT INTO 语法不正确"
+            return self._dml_query_end_error(tokens, end)
+        if self._is_word(first, "VALUES"):
+            return self._dml_values_error(tokens, pairs, start + 1, end)
+        if self._is_word(first, "TABLE"):
+            name_end = self._dml_name_chain_end(tokens, start + 1, end)
+            if name_end == start + 1:
+                return "INSERT INTO 语法不正确"
+            if name_end < end:
+                suffix = tokens[name_end]
+                if not (
+                    suffix.kind == "word"
+                    and suffix.value.upper() in _DML_QUERY_SUFFIX_STARTERS
+                ):
+                    return "INSERT INTO 语法不正确"
+                return self._dml_query_end_error(tokens, end)
+            return ""
+        if self._is_symbol(first, "("):
+            close = pairs[start]
+            if close >= end:
+                return "INSERT INTO 语法不正确"
+            inner_error = self._dml_insert_source_error(tokens, pairs, start + 1, close)
+            if inner_error:
+                return inner_error
+            if close + 1 < end:
+                suffix = tokens[close + 1]
+                if not (
+                    suffix.kind == "word"
+                    and suffix.value.upper() in _DML_QUERY_SUFFIX_STARTERS
+                ):
+                    return "INSERT INTO 语法不正确"
+                return self._dml_query_end_error(tokens, end)
+            return ""
+        return "INSERT INTO 语法不正确"
+
+    def _dml_insert_tail_error(self, rest):
+        """检查 INSERT 的列名列表、数据来源和尾部基本结构。"""
+        tokens, pairs, error = self._dml_token_stream(rest)
+        if error:
+            return error
+        if not tokens:
+            return "INSERT INTO 语法不正确"
+        source_start = 0
+        if self._is_symbol(tokens[0], "("):
+            close = pairs[0]
+            if not self._dml_identifier_list_error(tokens, 1, close):
+                source_start = close + 1
+                if source_start >= len(tokens):
+                    return "INSERT INTO 语法不正确"
+        return self._dml_insert_source_error(tokens, pairs, source_start, len(tokens))
+
+    def _dml_update_tail_error(self, rest):
+        """检查 UPDATE 的 SET 赋值列表、可选 WHERE 和尾部基本结构。"""
+        tokens, pairs, error = self._dml_token_stream(rest)
+        if error:
+            return error
+        if not tokens or not self._is_word(tokens[0], "SET"):
+            return "UPDATE 语法不正确"
+        where_indexes = self._dml_top_level_word_indexes(tokens, pairs, "WHERE")
+        if len(where_indexes) > 1:
+            return "UPDATE 语法不正确"
+        assignment_end = where_indexes[0] if where_indexes else len(tokens)
+        if assignment_end <= 1:
+            return "UPDATE 语法不正确"
+        for start, end in self._dml_top_level_csv_segments(
+            tokens, pairs, 1, assignment_end
+        ):
+            if (
+                start >= end
+                or not self._is_name(tokens[start])
+                or start + 1 >= end
+                or not self._is_symbol(tokens[start + 1], "=")
+            ):
+                return "UPDATE 语法不正确"
+            if self._dml_expression_error(tokens, pairs, start + 2, end):
+                return "UPDATE 语法不正确"
+        if where_indexes:
+            where_start = where_indexes[0] + 1
+            if where_start >= len(tokens):
+                return "UPDATE 语法不正确"
+            if self._dml_expression_error(tokens, pairs, where_start, len(tokens)):
+                return "UPDATE 语法不正确"
+        return ""
+
+    def _dml_delete_tail_error(self, rest):
+        """检查 DELETE 的可选 WHERE 和条件尾部基本结构。"""
+        tokens, pairs, error = self._dml_token_stream(rest)
+        if error:
+            return error
+        if not tokens:
+            return ""
+        if not self._is_word(tokens[0], "WHERE"):
+            return "DELETE 语法不正确"
+        if len(self._dml_top_level_word_indexes(tokens, pairs, "WHERE")) > 1:
+            return "DELETE 语法不正确"
+        if len(tokens) < 2:
+            return "DELETE 语法不正确"
+        if self._dml_expression_error(tokens, pairs, 1, len(tokens)):
+            return "DELETE 语法不正确"
         return ""
 
     def query_check(self, db_name=None, sql=""):
@@ -1976,12 +2523,9 @@ class IoTDBEngine(EngineBase):
                 database, table = _resolve_table(parts)
                 if not database:
                     return syntax_error("INSERT INTO 未指定数据库！")
-                tail = rest.lstrip()
-                if not tail or not (
-                    tail.startswith("(")
-                    or re.match(r"^(?:values|select|table|with)\b", tail, re.I)
-                ):
-                    return syntax_error("INSERT INTO 语法不正确！")
+                tail_error = self._dml_insert_tail_error(rest)
+                if tail_error:
+                    return syntax_error(tail_error)
                 if not _table_exists(database, table):
                     return error("对象不存在", f"表 {database}.{table} 不存在！")
                 return success()
@@ -1994,10 +2538,9 @@ class IoTDBEngine(EngineBase):
                 database, table = _resolve_table(parts)
                 if not database:
                     return syntax_error("UPDATE 未指定数据库！")
-                tail = rest.strip()
-                set_match = re.match(r"^set\b", tail, re.I)
-                if not set_match or not tail[set_match.end() :].strip():
-                    return syntax_error("UPDATE 语法不正确！")
+                tail_error = self._dml_update_tail_error(rest)
+                if tail_error:
+                    return syntax_error(tail_error)
                 if not _table_exists(database, table):
                     return error("对象不存在", f"表 {database}.{table} 不存在！")
                 return success()
@@ -2014,9 +2557,9 @@ class IoTDBEngine(EngineBase):
                 database, table = _resolve_table(parts)
                 if not database:
                     return syntax_error("DELETE 未指定数据库！")
-                tail = rest.strip()
-                if tail and not re.match(r"^where\b", tail, re.I):
-                    return syntax_error("DELETE 语法不正确！")
+                tail_error = self._dml_delete_tail_error(rest)
+                if tail_error:
+                    return syntax_error(tail_error)
                 if not _table_exists(database, table):
                     return error("对象不存在", f"表 {database}.{table} 不存在！")
                 return success()
