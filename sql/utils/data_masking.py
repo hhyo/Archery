@@ -233,6 +233,11 @@ def brute_mask(instance, sql_result):
     return sql_result
 
 
+def _column_positions(column_list, column_name):
+    """返回所有同名列的位置, 查询结果里可能有重复的列名"""
+    return [i for i, name in enumerate(column_list) if name == column_name]
+
+
 def simple_column_mask(instance, sql_result):
     """输入的是一个resultset
     sql_result.full_sql
@@ -250,11 +255,9 @@ def simple_column_mask(instance, sql_result):
                 # 脱敏规则字段名
                 column_name = mc.column_name.lower()
                 # 脱敏规则字段索引信息
-                _masking_column_index = []
-                if column_name in sql_result_column_list:
-                    _masking_column_index.append(
-                        sql_result_column_list.index(column_name)
-                    )
+                _masking_column_index = _column_positions(
+                    sql_result_column_list, column_name
+                )
                 # 别名字段脱敏处理
                 try:
                     for _c in sql_result_column_list:
@@ -266,20 +269,29 @@ def simple_column_mask(instance, sql_result):
                         alias_column_r = re.compile(alias_column_regex, re.I)
                         # 解析原SQL查询别名字段
                         search_data = re.search(alias_column_r, sql_result.full_sql)
-                        # 字段名
-                        _column_name = search_data.group(1).lower()
-                        s_column_name = re.sub(r'^"?\w+"?\."?|\.|"$', "", _column_name)
-                        # 别名
-                        alias_name = search_data.group(3).lower()
-                        # 如果字段名匹配脱敏配置字段,对此字段进行脱敏处理
-                        if s_column_name == column_name:
-                            _masking_column_index.append(
-                                sql_result_column_list.index(alias_name)
+                        alias_matches = [search_data]
+                        # 多列同名时, 同一个别名可能对应不同字段, 需要检查每一处
+                        if sql_result_column_list.count(_c) > 1:
+                            alias_matches = alias_column_r.finditer(sql_result.full_sql)
+                        for search_data in alias_matches:
+                            # 字段名
+                            _column_name = search_data.group(1).lower()
+                            s_column_name = re.sub(
+                                r'^"?\w+"?\."?|\.|"$', "", _column_name
                             )
+                            # 别名
+                            alias_name = search_data.group(3).lower()
+                            # 如果字段名匹配脱敏配置字段,对此字段进行脱敏处理
+                            if s_column_name == column_name:
+                                _masking_column_index.extend(
+                                    _column_positions(
+                                        sql_result_column_list, alias_name
+                                    )
+                                )
                 except:
                     pass
 
-                for masking_column_index in _masking_column_index:
+                for masking_column_index in sorted(set(_masking_column_index)):
                     # 脱敏规则
                     masking_rule = DataMaskingRules.objects.get(rule_type=mc.rule_type)
                     # 脱敏后替换字符串

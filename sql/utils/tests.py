@@ -1109,6 +1109,37 @@ class TestDataMasking(TestCase):
         mask_result_rows = [("188****8888",), ("188****8889",), ("188****8810",)]
         self.assertEqual(r.rows, mask_result_rows)
 
+    def test_simple_column_mask_duplicate_columns(self):
+        """结果里有同名列时, 每一列都要脱敏"""
+        phone, masked = "18888888888", "188****8888"
+        cases = [
+            (
+                "select id, phone, phone from users",
+                ["id", "phone", "phone"],
+                (1, phone, phone),
+                (1, masked, masked),
+            ),
+            (
+                "select phone as a, phone as a from users",
+                ["A", "A"],
+                (phone, phone),
+                (masked, masked),
+            ),
+            # 同一个别名对应不同字段, 敏感字段不在第一个; 无法区分时同名列都脱敏
+            (
+                "select name as a, phone as a from users",
+                ["a", "a"],
+                ("synthetic", phone),
+                ("syn****etic", masked),
+            ),
+        ]
+        for sql, columns, row, expected in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(r.rows, [expected])
+
 
 class TestResourceGroup(TestCase):
     def setUp(self):

@@ -896,6 +896,19 @@ class TestOfflineDownload(TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(json.loads(content), [{"PHONE": "138****8000"}])
 
+    def test_duplicate_columns_are_all_masked_in_export(self):
+        """同名列都要脱敏；JSON 里同名的键以最后一列为准，不能是明文。"""
+        result, content = self._export_with_phone_rule(
+            OracleEngine,
+            "oracle",
+            "SELECT phone, phone FROM customer",
+            ["PHONE", "PHONE"],
+            [("13800138000", "13800138000")],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(json.loads(content), [{"PHONE": "138****8000"}])
+
     @patch("sql.offlinedownload.get_engine")
     @patch("sql.offlinedownload.DynamicStorage")
     @patch("sql.offlinedownload.save_to_format_file")
