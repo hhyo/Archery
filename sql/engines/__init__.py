@@ -15,6 +15,7 @@ class EngineBase:
 
     name = "Base"
     info = "base engine"
+    support_data_masking = False
     read_only = False
 
     def __init__(self, instance: Instance = None):

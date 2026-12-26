@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 import logging
 import os
+import re
 import tempfile
 import csv
 import hashlib
@@ -66,6 +67,30 @@ def get_single_export_statement(raw_sql, db_type):
     return [sql] if sql else [], sql
 
 
+def restore_unmasked_types(original_rows, masked_rows):
+    """还原未命中脱敏规则时被转成字符串的原始值。
+
+    MSSQL 的 brute_mask 会把所有单元格 str() 一遍，导致未命中的数字、NULL
+    在导出（SQL/JSON 等）里变成字符串。未命中时脱敏结果等于 str(原始值)，
+    此时恢复原始值及其类型；命中规则的值仍保留掩码字符串。
+    """
+    if len(original_rows) != len(masked_rows):
+        return masked_rows
+    restored = []
+    for original_row, masked_row in zip(original_rows, masked_rows):
+        if len(original_row) != len(masked_row):
+            restored.append(masked_row)
+            continue
+        row = []
+        for original, masked in zip(original_row, masked_row):
+            if isinstance(masked, str) and masked == str(original):
+                row.append(original)
+            else:
+                row.append(masked)
+        restored.append(tuple(row))
+    return restored
+
+
 class OffLineDownLoad(EngineBase):
     """
     离线下载类，用于执行离线下载操作。
@@ -123,6 +148,34 @@ class OffLineDownLoad(EngineBase):
                 )
                 if results.error:
                     raise Exception(results.error)
+
+                # 开启数据脱敏时，对导出结果集执行与在线查询一致的脱敏。
+                # 导出会落地为可下载的文件，因此脱敏失败时必须阻断导出
+                # （fail-closed），避免生成包含明文敏感数据的文件。
+                if config.get("data_masking"):
+                    if getattr(check_engine, "support_data_masking", False) is not True:
+                        raise Exception("当前数据库引擎不支持数据脱敏，已阻止本次导出")
+                    # 各引擎只对 SELECT 开头的语句脱敏，WITH 查询会原样返回明文
+                    if re.match(r"with\b", sql, re.I):
+                        raise Exception("数据脱敏不支持 WITH 查询，已阻止本次导出")
+                    original_rows = results.rows
+                    masking_sql = sql.rstrip().rstrip(";") + ";"
+                    try:
+                        results = check_engine.query_masking(
+                            db_name=workflow.db_name,
+                            sql=masking_sql,
+                            resultset=results,
+                        )
+                    except Exception as e:
+                        raise Exception(f"数据脱敏失败，已阻止本次导出：{e}") from e
+                    if results is None:
+                        raise Exception("数据脱敏失败，已阻止本次导出：未返回结果集")
+                    if results.error:
+                        raise Exception(
+                            f"数据脱敏失败，已阻止本次导出：{results.error}"
+                        )
+                    results.rows = restore_unmasked_types(original_rows, results.rows)
+
                 if results:
                     columns = results.column_list
                     result = results.rows

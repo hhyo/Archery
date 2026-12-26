@@ -19,11 +19,16 @@ import xml.etree.ElementTree as ET
 from sql.models import (
     AuditEntry,
     Config,
+    DataMaskingColumns,
+    DataMaskingRules,
     Instance,
     ResourceGroup,
     SqlWorkflow,
     SqlWorkflowContent,
 )
+from sql.engines.mongo import MongoEngine
+from sql.engines.mssql import MssqlEngine
+from sql.engines.oracle import OracleEngine
 from sql.offlinedownload import (
     OffLineDownLoad,
     StorageFileResponse,
@@ -557,6 +562,367 @@ class TestOfflineDownload(TestCase):
         self.assertIsNotNone(result.error)
         self.assertEqual(result.rows[0].stagestatus, "异常终止")
         self.assertEqual(result.rows[0].errormessage, "Database error")
+
+    @patch("sql.offlinedownload.get_engine")
+    @patch("sql.offlinedownload.DynamicStorage")
+    @patch("sql.offlinedownload.save_to_format_file")
+    @patch("builtins.open", new_callable=mock_open)
+    def test_execute_offline_download_applies_data_masking(
+        self, mock_open_file, mock_save_format, mock_storage, mock_get_engine
+    ):
+        """
+        测试execute_offline_download方法 - 开启数据脱敏时对导出结果集脱敏
+        """
+        Config.objects.create(item="data_masking", value="true")
+
+        mock_engine = MagicMock()
+        mock_engine.support_data_masking = True
+        mock_result_set = MagicMock()
+        mock_result_set.error = None
+        mock_result_set.column_list = ["id", "phone"]
+        mock_result_set.rows = [(1, "138****0000"), (2, "139****1111")]
+        mock_result_set.affected_rows = 2
+        mock_engine.query.return_value = mock_result_set
+        # query_masking 返回脱敏后的同一结果集
+        mock_engine.query_masking.return_value = mock_result_set
+        mock_get_engine.return_value = mock_engine
+
+        mock_save_format.return_value = "masked_file.csv"
+        mock_storage.return_value = MagicMock()
+        mock_open_file.return_value = MagicMock()
+
+        result = OffLineDownLoad().execute_offline_download(self.workflow)
+
+        self.assertEqual(result.error, None)
+        # 脱敏入口必须被调用，且交给语法解析的SQL带分号
+        mock_engine.query_masking.assert_called_once_with(
+            db_name="test_db",
+            sql="SELECT * FROM test_table;",
+            resultset=mock_result_set,
+        )
+        # 落盘保存的是脱敏后的结果集
+        saved_rows = mock_save_format.call_args[0][1]
+        self.assertEqual(saved_rows, [(1, "138****0000"), (2, "139****1111")])
+
+    @patch("sql.offlinedownload.get_engine")
+    @patch("sql.offlinedownload.DynamicStorage")
+    @patch("sql.offlinedownload.save_to_format_file")
+    def test_execute_offline_download_blocks_export_when_masking_error(
+        self, mock_save_format, mock_storage, mock_get_engine
+    ):
+        """
+        测试execute_offline_download方法 - 脱敏失败时阻断导出（fail-closed）
+        """
+        Config.objects.create(item="data_masking", value="true")
+
+        mock_engine = MagicMock()
+        mock_engine.support_data_masking = True
+        mock_result_set = MagicMock()
+        mock_result_set.error = None
+        mock_engine.query.return_value = mock_result_set
+        # 模拟脱敏链路报错（如 goInception 语法解析失败）
+        mock_masked_set = MagicMock()
+        mock_masked_set.error = "Inception Error: syntax error"
+        mock_engine.query_masking.return_value = mock_masked_set
+        mock_get_engine.return_value = mock_engine
+
+        storage = MagicMock()
+        mock_storage.return_value = storage
+
+        result = OffLineDownLoad().execute_offline_download(self.workflow)
+
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.rows[0].stagestatus, "异常终止")
+        self.assertIn("数据脱敏失败", result.rows[0].errormessage)
+        # 脱敏失败时不得生成/保存任何文件
+        mock_save_format.assert_not_called()
+        storage.save.assert_not_called()
+        updated_workflow = SqlWorkflow.objects.get(id=self.workflow.id)
+        self.assertIsNone(updated_workflow.file_name)
+
+    @patch("sql.offlinedownload.get_engine")
+    @patch("sql.offlinedownload.DynamicStorage")
+    @patch("sql.offlinedownload.save_to_format_file")
+    def test_masking_engine_exception_blocks_export_without_writing_file(
+        self, mock_save_format, mock_storage, mock_get_engine
+    ):
+        """数据脱敏执行抛异常时，不生成也不保存任何下载文件（合成数据）。"""
+        Config.objects.create(item="data_masking", value="true")
+
+        mock_engine = MagicMock()
+        mock_engine.support_data_masking = True
+        synthetic_result = ResultSet(
+            full_sql="SELECT id, phone FROM customer",
+            rows=[(1, "13800138000"), (2, "13900139000")],
+            column_list=["id", "phone"],
+            affected_rows=2,
+        )
+        mock_engine.query.return_value = synthetic_result
+        mock_engine.query_masking.side_effect = RuntimeError("mask engine unavailable")
+        mock_get_engine.return_value = mock_engine
+        storage = MagicMock()
+        mock_storage.return_value = storage
+
+        result = OffLineDownLoad().execute_offline_download(self.workflow)
+
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.rows[0].stagestatus, "异常终止")
+        self.assertIn("数据脱敏失败", result.rows[0].errormessage)
+        mock_save_format.assert_not_called()
+        storage.save.assert_not_called()
+        self.assertIsNone(SqlWorkflow.objects.get(id=self.workflow.id).file_name)
+
+    @patch("sql.offlinedownload.get_engine")
+    @patch("sql.offlinedownload.DynamicStorage")
+    @patch("sql.offlinedownload.save_to_format_file")
+    def test_engine_without_masking_support_blocks_export(
+        self, mock_save_format, mock_storage, mock_get_engine
+    ):
+        """开启脱敏但当前引擎不支持脱敏时，阻止导出、不写文件。"""
+        Config.objects.create(item="data_masking", value="true")
+
+        mock_engine = MagicMock()
+        mock_engine.support_data_masking = False
+        synthetic_result = ResultSet(
+            full_sql="SELECT id, phone FROM customer",
+            rows=[(1, "13800138000")],
+            column_list=["id", "phone"],
+            affected_rows=1,
+        )
+        mock_engine.query.return_value = synthetic_result
+        mock_get_engine.return_value = mock_engine
+        storage = MagicMock()
+        mock_storage.return_value = storage
+
+        result = OffLineDownLoad().execute_offline_download(self.workflow)
+
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.rows[0].stagestatus, "异常终止")
+        self.assertIn("不支持数据脱敏", result.rows[0].errormessage)
+        mock_engine.query_masking.assert_not_called()
+        mock_save_format.assert_not_called()
+        storage.save.assert_not_called()
+        self.assertIsNone(SqlWorkflow.objects.get(id=self.workflow.id).file_name)
+
+    def _make_mssql_masking_engine(self, rows, columns):
+        """构造真实 MssqlEngine 脱敏链路（brute_mask），查询结果用合成数据。"""
+        mssql_instance = Instance.objects.create(
+            instance_name="test_mssql_masking",
+            type="master",
+            db_type="mssql",
+            host="127.0.0.1",
+            port=1433,
+            user="sa",
+            password="p",
+        )
+        DataMaskingRules.objects.create(
+            rule_type=1,
+            rule_regex="^(.{3})(.*)(.{4})$",
+            hide_group=2,
+        )
+        DataMaskingColumns.objects.create(
+            rule_type=1,
+            active=True,
+            instance=mssql_instance,
+            table_schema="dbo",
+            table_name="customer",
+            column_name="phone",
+        )
+        engine = MssqlEngine(instance=mssql_instance)
+        engine.query = MagicMock(
+            return_value=ResultSet(
+                full_sql="SELECT id, phone, quota FROM customer",
+                rows=rows,
+                column_list=columns,
+                affected_rows=len(rows),
+            )
+        )
+        return engine
+
+    @staticmethod
+    def _capture_zip_save(storage):
+        captured = {}
+
+        def fake_save(name, fileobj):
+            with zipfile.ZipFile(fileobj) as zf:
+                inner = zf.namelist()[0]
+                captured["name"] = inner
+                captured["content"] = zf.read(inner).decode("utf-8")
+
+        storage.save.side_effect = fake_save
+        return captured
+
+    def _set_workflow_sql_and_format(self, export_format):
+        self.sql_content.sql_content = "SELECT id, phone, quota FROM customer"
+        self.sql_content.save()
+        self.workflow.export_format = export_format
+        self.workflow.save()
+
+    @patch("sql.offlinedownload.get_engine")
+    @patch("sql.offlinedownload.DynamicStorage")
+    def test_mssql_masking_preserves_number_and_null_types_in_sql_export(
+        self, mock_storage, mock_get_engine
+    ):
+        """MSSQL 脱敏后，未命中的数字和 NULL 在 SQL 导出中保持原类型。"""
+        Config.objects.create(item="data_masking", value="true")
+        self._set_workflow_sql_and_format("sql")
+        rows = [(1, "13800138000", None), (2, "13900139000", 42)]
+        engine = self._make_mssql_masking_engine(rows, ["id", "phone", "quota"])
+        mock_get_engine.return_value = engine
+        storage = MagicMock()
+        mock_storage.return_value = storage
+        captured = self._capture_zip_save(storage)
+
+        result = OffLineDownLoad().execute_offline_download(self.workflow)
+
+        self.assertIsNone(result.error)
+        content = captured["content"]
+        self.assertIn(
+            "INSERT INTO your_table_name (id, phone, quota) "
+            "VALUES (1, '138****8000', NULL);",
+            content,
+        )
+        self.assertIn(
+            "INSERT INTO your_table_name (id, phone, quota) "
+            "VALUES (2, '139****9000', 42);",
+            content,
+        )
+        self.assertNotIn("'None'", content)
+        self.assertNotIn("'42'", content)
+
+    @patch("sql.offlinedownload.get_engine")
+    @patch("sql.offlinedownload.DynamicStorage")
+    def test_mssql_masking_preserves_number_and_null_types_in_json_export(
+        self, mock_storage, mock_get_engine
+    ):
+        """MSSQL 脱敏后，未命中的数字和 NULL 在 JSON 导出中保持原类型。"""
+        Config.objects.create(item="data_masking", value="true")
+        self._set_workflow_sql_and_format("json")
+        rows = [(1, "13800138000", None), (2, "13900139000", 42)]
+        engine = self._make_mssql_masking_engine(rows, ["id", "phone", "quota"])
+        mock_get_engine.return_value = engine
+        storage = MagicMock()
+        mock_storage.return_value = storage
+        captured = self._capture_zip_save(storage)
+
+        result = OffLineDownLoad().execute_offline_download(self.workflow)
+
+        self.assertIsNone(result.error)
+        data = json.loads(captured["content"])
+        self.assertEqual(data[0]["phone"], "138****8000")
+        self.assertIsInstance(data[0]["id"], int)
+        self.assertEqual(data[0]["id"], 1)
+        self.assertIsNone(data[0]["quota"])
+        self.assertEqual(data[1]["phone"], "139****9000")
+        self.assertIsInstance(data[1]["quota"], int)
+        self.assertEqual(data[1]["quota"], 42)
+
+    def _export_with_phone_rule(self, engine_class, db_type, sql, columns, rows):
+        """用真实引擎的脱敏逻辑导出合成数据，phone 列配置了脱敏规则。"""
+        Config.objects.create(item="data_masking", value="true")
+        instance = Instance.objects.create(
+            instance_name=f"test_{db_type}_masking",
+            type="master",
+            db_type=db_type,
+            host="127.0.0.1",
+            port=1,
+            user="u",
+            password="p",
+        )
+        DataMaskingRules.objects.create(
+            rule_type=1, rule_regex="^(.{3})(.*)(.{4})$", hide_group=2
+        )
+        DataMaskingColumns.objects.create(
+            rule_type=1,
+            active=True,
+            instance=instance,
+            table_schema="*",
+            table_name="*",
+            column_name="phone",
+        )
+        self.sql_content.sql_content = sql
+        self.sql_content.save()
+        self.workflow.export_format = "json"
+        self.workflow.save()
+        engine = engine_class(instance=instance)
+        engine.query = MagicMock(
+            return_value=ResultSet(
+                full_sql=sql, rows=rows, column_list=columns, affected_rows=len(rows)
+            )
+        )
+        storage = MagicMock()
+        captured = self._capture_zip_save(storage)
+        with patch("sql.offlinedownload.get_engine", return_value=engine), patch(
+            "sql.offlinedownload.DynamicStorage", return_value=storage
+        ):
+            result = OffLineDownLoad().execute_offline_download(self.workflow)
+        return result, captured.get("content")
+
+    def test_mongo_export_is_blocked_when_masking_is_enabled(self):
+        """MongoDB 结果带有完整的原始文档，脱敏不完整，所以不生成文件。"""
+        result, content = self._export_with_phone_rule(
+            MongoEngine,
+            "mongo",
+            "db.customer.find({})",
+            ["mongodballdata", "phone"],
+            [('{"phone":"13800138000"}', "13800138000")],
+        )
+
+        self.assertIsNone(content)
+        self.assertIn("不支持数据脱敏", result.rows[0].errormessage)
+
+    def test_with_query_export_is_blocked_when_masking_is_enabled(self):
+        """Oracle 允许 WITH 查询，但脱敏只处理 SELECT，所以不生成文件。"""
+        result, content = self._export_with_phone_rule(
+            OracleEngine,
+            "oracle",
+            "WITH c AS (SELECT phone FROM customer) SELECT phone FROM c",
+            ["PHONE"],
+            [("13800138000",)],
+        )
+
+        self.assertIsNone(content)
+        self.assertIn("WITH", result.rows[0].errormessage)
+
+    def test_oracle_select_export_is_masked(self):
+        result, content = self._export_with_phone_rule(
+            OracleEngine,
+            "oracle",
+            "SELECT phone FROM customer",
+            ["PHONE"],
+            [("13800138000",)],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(json.loads(content), [{"PHONE": "138****8000"}])
+
+    @patch("sql.offlinedownload.get_engine")
+    @patch("sql.offlinedownload.DynamicStorage")
+    @patch("sql.offlinedownload.save_to_format_file")
+    @patch("builtins.open", new_callable=mock_open)
+    def test_execute_offline_download_skips_masking_when_disabled(
+        self, mock_open_file, mock_save_format, mock_storage, mock_get_engine
+    ):
+        """
+        测试execute_offline_download方法 - 未开启脱敏时不调用脱敏链路
+        """
+        mock_engine = MagicMock()
+        mock_result_set = MagicMock()
+        mock_result_set.error = None
+        mock_result_set.column_list = ["id", "name"]
+        mock_result_set.rows = [(1, "test1")]
+        mock_result_set.affected_rows = 1
+        mock_engine.query.return_value = mock_result_set
+        mock_get_engine.return_value = mock_engine
+
+        mock_save_format.return_value = "plain_file.csv"
+        mock_storage.return_value = MagicMock()
+        mock_open_file.return_value = MagicMock()
+
+        result = OffLineDownLoad().execute_offline_download(self.workflow)
+
+        self.assertEqual(result.error, None)
+        mock_engine.query_masking.assert_not_called()
 
     def test_save_csv(self):
         """
