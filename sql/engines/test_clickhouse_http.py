@@ -2,10 +2,15 @@
 """Unit tests for the clickhouse-connect based ClickHouse engine."""
 
 from unittest.mock import Mock, patch
+import time
 
 import pytest
 
-from sql.engines.clickhouse import ClickHouseEngine, _parse_insert_table
+from sql.engines.clickhouse import (
+    ClickHouseEngine,
+    _is_explain_insert,
+    _parse_insert_table,
+)
 from sql.engines.models import ResultSet, ReviewSet
 
 
@@ -612,3 +617,40 @@ def test_execute_check_truncate_quoted_table(engine):
 
     assert result.rows[0].errlevel == 0
     mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "EXPLAIN AST INSERT INTO db.t VALUES (1)",
+        "  explain  ast  insert\n into t values (1)",
+        "/* c */ EXPLAIN ASYNC INSERT INTO `db`.`t` VALUES (1)",
+        "-- c\nEXPLAIN INSERT INTO t VALUES(1)",
+        "EXPLAIN SYNTAX INSERT INTO TABLE t SELECT 1",
+    ],
+)
+def test_is_explain_insert_matches(sql):
+    assert _is_explain_insert(sql) is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "EXPLAIN SELECT 1",
+        "SELECT 1",
+        "INSERT INTO t VALUES(1)",
+        "EXPLAIN SELECT 'INSERT INTO'",
+        "EXPLAIN SELECT insert_col, into_col FROM t",
+        "EXPLAIN SELECT 1 /* INSERT INTO t */",
+    ],
+)
+def test_is_explain_insert_rejects(sql):
+    assert _is_explain_insert(sql) is False
+
+
+def test_is_explain_insert_handles_comment_bomb_quickly():
+    """Regression test for the CodeQL ReDoS alert on the old regex."""
+    payload = "/*" + "*//*" * 3000 + "*/ EXPLAIN INSERT INTO t VALUES (1)"
+    started = time.monotonic()
+    assert _is_explain_insert(payload) is True
+    assert time.monotonic() - started < 2.0

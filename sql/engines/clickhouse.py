@@ -61,11 +61,7 @@ _INSERT_TARGET_RE = re.compile(
 # EXPLAIN statements that mention INSERT INTO are misclassified as INSERT by
 # clickhouse-connect's query path (the client skips FORMAT Native and then
 # tries to decode the textual AST as Native). Those statements are sent through
-# raw_query() instead.
-_EXPLAIN_INSERT_RE = re.compile(
-    r"^\s*(?:(?:/\*.*?\*/|--[^\n]*\n)\s*)*explain\b.*\binsert\s+into\b",
-    re.IGNORECASE | re.DOTALL,
-)
+# raw_query() instead; see ``_is_explain_insert``.
 
 # Output formats accepted in a trailing ``FORMAT <name>`` clause. Requiring a
 # known format name prevents identifier/keyword pairs such as the trailing
@@ -242,6 +238,36 @@ def _meaningful_indices(tokens):
             continue
         indices.append(index)
     return indices
+
+
+def _is_explain_insert(sql):
+    """Return True for EXPLAIN statements whose body contains ``INSERT INTO``.
+
+    Detection works on parsed tokens rather than a regular expression so that
+    crafted input such as many ``/*...*/`` style comments cannot cause
+    catastrophic backtracking, and commented/string literals are ignored.
+    """
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        return False
+    meaningful = _meaningful_indices(tokens)
+    if len(meaningful) < 2:
+        return False
+    first_token = tokens[meaningful[0]][0]
+    if first_token.ttype in String or first_token.value.upper() != "EXPLAIN":
+        return False
+    keywords = []
+    for index in meaningful[1:]:
+        token = tokens[index][0]
+        keywords.append(
+            None
+            if token.ttype in String or token.ttype in Comment
+            else token.value.upper()
+        )
+    return any(
+        keywords[position] == "INSERT" and keywords[position + 1] == "INTO"
+        for position in range(len(keywords) - 1)
+    )
 
 
 def _strip_trailing_semicolons(sql):
@@ -683,7 +709,7 @@ class ClickHouseEngine(EngineBase):
             settings = self._build_settings(kwargs)
             self._apply_http_timeout(conn, settings)
             statement = self._normalize_query_sql(sql, query_limit)
-            if _EXPLAIN_INSERT_RE.match(statement):
+            if _is_explain_insert(statement):
                 # clickhouse-connect's query path treats INSERT statements
                 # specially (skipping FORMAT Native), and some versions
                 # misclassify any statement containing INSERT INTO as INSERT,
