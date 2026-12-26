@@ -14,6 +14,11 @@ from bson.decimal128 import Decimal128
 from bson.regex import Regex
 
 
+def plain_decimal(value):
+    """Decimal 转为不含科学计数法的文本，保留全部小数位；其他类型原样返回"""
+    return format(value, "f") if isinstance(value, Decimal) else value
+
+
 @singledispatch
 def convert(o):
     raise TypeError("can not convert type")
@@ -41,7 +46,7 @@ def _(o):
 
 @convert.register(Decimal)
 def _(o):
-    return str(o)
+    return plain_decimal(o)
 
 
 @convert.register(memoryview)
