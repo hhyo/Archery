@@ -324,7 +324,6 @@ class MongoEngine(EngineBase):
     error = None
     warning = None
     methodStr = None
-    support_data_masking = True
 
     def test_connection(self):
         return self.get_all_databases()

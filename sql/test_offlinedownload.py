@@ -25,7 +25,9 @@ from sql.models import (
     SqlWorkflow,
     SqlWorkflowContent,
 )
+from sql.engines.mongo import MongoEngine
 from sql.engines.mssql import MssqlEngine
+from sql.engines.oracle import OracleEngine
 from sql.offlinedownload import (
     OffLineDownLoad,
     StorageFileResponse,
@@ -813,6 +815,85 @@ class TestOfflineDownload(TestCase):
         self.assertEqual(data[1]["phone"], "139****9000")
         self.assertIsInstance(data[1]["quota"], int)
         self.assertEqual(data[1]["quota"], 42)
+
+    def _export_with_phone_rule(self, engine_class, db_type, sql, columns, rows):
+        """用真实引擎的脱敏逻辑导出合成数据，phone 列配置了脱敏规则。"""
+        Config.objects.create(item="data_masking", value="true")
+        instance = Instance.objects.create(
+            instance_name=f"test_{db_type}_masking",
+            type="master",
+            db_type=db_type,
+            host="127.0.0.1",
+            port=1,
+            user="u",
+            password="p",
+        )
+        DataMaskingRules.objects.create(
+            rule_type=1, rule_regex="^(.{3})(.*)(.{4})$", hide_group=2
+        )
+        DataMaskingColumns.objects.create(
+            rule_type=1,
+            active=True,
+            instance=instance,
+            table_schema="*",
+            table_name="*",
+            column_name="phone",
+        )
+        self.sql_content.sql_content = sql
+        self.sql_content.save()
+        self.workflow.export_format = "json"
+        self.workflow.save()
+        engine = engine_class(instance=instance)
+        engine.query = MagicMock(
+            return_value=ResultSet(
+                full_sql=sql, rows=rows, column_list=columns, affected_rows=len(rows)
+            )
+        )
+        storage = MagicMock()
+        captured = self._capture_zip_save(storage)
+        with patch("sql.offlinedownload.get_engine", return_value=engine), patch(
+            "sql.offlinedownload.DynamicStorage", return_value=storage
+        ):
+            result = OffLineDownLoad().execute_offline_download(self.workflow)
+        return result, captured.get("content")
+
+    def test_mongo_export_is_blocked_when_masking_is_enabled(self):
+        """MongoDB 结果带有完整的原始文档，脱敏不完整，所以不生成文件。"""
+        result, content = self._export_with_phone_rule(
+            MongoEngine,
+            "mongo",
+            "db.customer.find({})",
+            ["mongodballdata", "phone"],
+            [('{"phone":"13800138000"}', "13800138000")],
+        )
+
+        self.assertIsNone(content)
+        self.assertIn("不支持数据脱敏", result.rows[0].errormessage)
+
+    def test_with_query_export_is_blocked_when_masking_is_enabled(self):
+        """Oracle 允许 WITH 查询，但脱敏只处理 SELECT，所以不生成文件。"""
+        result, content = self._export_with_phone_rule(
+            OracleEngine,
+            "oracle",
+            "WITH c AS (SELECT phone FROM customer) SELECT phone FROM c",
+            ["PHONE"],
+            [("13800138000",)],
+        )
+
+        self.assertIsNone(content)
+        self.assertIn("WITH", result.rows[0].errormessage)
+
+    def test_oracle_select_export_is_masked(self):
+        result, content = self._export_with_phone_rule(
+            OracleEngine,
+            "oracle",
+            "SELECT phone FROM customer",
+            ["PHONE"],
+            [("13800138000",)],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(json.loads(content), [{"PHONE": "138****8000"}])
 
     @patch("sql.offlinedownload.get_engine")
     @patch("sql.offlinedownload.DynamicStorage")

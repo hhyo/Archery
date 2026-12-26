@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 import logging
 import os
+import re
 import tempfile
 import csv
 import hashlib
@@ -153,6 +154,9 @@ class OffLineDownLoad(EngineBase):
                 if config.get("data_masking"):
                     if getattr(check_engine, "support_data_masking", False) is not True:
                         raise Exception("当前数据库引擎不支持数据脱敏，已阻止本次导出")
+                    # 各引擎只对 SELECT 开头的语句脱敏，WITH 查询会原样返回明文
+                    if re.match(r"with\b", sql, re.I):
+                        raise Exception("数据脱敏不支持 WITH 查询，已阻止本次导出")
                     original_rows = results.rows
                     masking_sql = sql.rstrip().rstrip(";") + ";"
                     try:
