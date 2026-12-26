@@ -51,34 +51,37 @@ def test_escape_string(mock_instance):
 
 
 # ----------------- 连接管理 -----------------
-@patch("sql.engines.clickhouse.connect")
-def test_get_connection_without_db(mock_connect, mock_instance):
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_without_db(mock_get_client, mock_instance):
     engine = ClickHouseEngine(instance=mock_instance)
     engine.get_connection()
-    mock_connect.assert_called_once()
-    kwargs = mock_connect.call_args.kwargs
+    mock_get_client.assert_called_once()
+    kwargs = mock_get_client.call_args.kwargs
     assert "database" not in kwargs
     assert kwargs["host"] == "some_host"
-    assert kwargs["port"] == 9000
+    # 连接使用 ClickHouse HTTP 端口，而不是实例里配置的原生 TCP 端口(9000)
+    assert kwargs["port"] == 8123
+    assert kwargs["username"] == "ins_user"
+    assert kwargs["password"] == "some_str"
 
 
-@patch("sql.engines.clickhouse.connect")
-def test_get_connection_with_db(mock_connect, mock_instance):
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_with_db(mock_get_client, mock_instance):
     engine = ClickHouseEngine(instance=mock_instance)
     engine.get_connection(db_name="my_db")
-    mock_connect.assert_called_once()
-    kwargs = mock_connect.call_args.kwargs
+    mock_get_client.assert_called_once()
+    kwargs = mock_get_client.call_args.kwargs
     assert kwargs.get("database") == "my_db"
 
 
-@patch("sql.engines.clickhouse.connect")
-def test_get_connection_reuse(mock_connect, mock_instance):
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_reuse(mock_get_client, mock_instance):
     """已存在的连接应被复用"""
     engine = ClickHouseEngine(instance=mock_instance)
     engine.conn = Mock()
     conn = engine.get_connection()
     assert conn is engine.conn
-    mock_connect.assert_not_called()
+    mock_get_client.assert_not_called()
 
 
 def test_close(mock_instance):
@@ -98,41 +101,46 @@ def test_close_when_no_conn(mock_instance):
 
 
 # ----------------- query -----------------
-@patch("sql.engines.clickhouse.connect")
-def test_query_success(mock_connect, mock_instance):
-    mock_cursor = Mock()
-    mock_cursor.fetchmany.return_value = [("v1", "v2")]
-    mock_cursor.description = (("k1", "x"), ("k2", "x"))
-    mock_connect.return_value.cursor.return_value = mock_cursor
+def _mock_query_result(rows, columns):
+    query_result = Mock()
+    query_result.column_names = tuple(columns)
+    query_result.result_set = list(rows)
+    return query_result
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_success(mock_get_client, mock_instance):
+    mock_client = mock_get_client.return_value
+    mock_client.query.return_value = _mock_query_result([("v1", "v2")], ["k1", "k2"])
 
     engine = ClickHouseEngine(instance=mock_instance)
     rs = engine.query(sql="select 1", limit_num=10)
-    mock_cursor.execute.assert_called_once()
-    mock_cursor.fetchmany.assert_called_once_with(size=10)
+    mock_client.query.assert_called_once()
+    assert mock_client.query.call_args.args[0] == "select 1 limit 10"
+    assert mock_client.query_limit == 10
     assert isinstance(rs, ResultSet)
     assert rs.column_list == ["k1", "k2"]
     assert rs.rows == [("v1", "v2")]
     assert rs.affected_rows == 1
+    mock_client.close.assert_called_once()
 
 
-@patch("sql.engines.clickhouse.connect")
-def test_query_fetchall(mock_connect, mock_instance):
-    mock_cursor = Mock()
-    mock_cursor.fetchall.return_value = [("a",), ("b",)]
-    mock_cursor.description = (("col", "x"),)
-    mock_connect.return_value.cursor.return_value = mock_cursor
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_fetchall(mock_get_client, mock_instance):
+    mock_client = mock_get_client.return_value
+    mock_client.query.return_value = _mock_query_result([("a",), ("b",)], ["col"])
 
     engine = ClickHouseEngine(instance=mock_instance)
     rs = engine.query(sql="select 1", limit_num=0)
-    mock_cursor.fetchall.assert_called_once()
+    assert mock_client.query.call_args.args[0] == "select 1"
+    assert mock_client.query_limit == 0
+    assert rs.column_list == ["col"]
     assert rs.affected_rows == 2
 
 
-@patch("sql.engines.clickhouse.connect")
-def test_query_error(mock_connect, mock_instance):
-    mock_cursor = Mock()
-    mock_cursor.execute.side_effect = Exception("boom\nStack trace:xxx")
-    mock_connect.return_value.cursor.return_value = mock_cursor
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_error(mock_get_client, mock_instance):
+    mock_get_client.return_value.query.side_effect = Exception("boom\nStack trace:xxx")
 
     engine = ClickHouseEngine(instance=mock_instance)
     rs = engine.query(sql="bad sql")
@@ -213,12 +221,13 @@ def test_describe_table(mock_query, mock_instance):
 
 # ----------------- query_check -----------------
 @patch.object(ClickHouseEngine, "server_version", new=(21, 8, 3))
-@patch.object(ClickHouseEngine, "query")
-def test_query_check_valid_select(mock_query, mock_instance):
-    mock_query.return_value = ResultSet(rows=[("plan",)])
+@patch.object(ClickHouseEngine, "_execute_single_command")
+def test_query_check_valid_select(mock_command, mock_instance):
+    mock_command.return_value = ResultSet()
     engine = ClickHouseEngine(instance=mock_instance)
     result = engine.query_check(db_name="my_db", sql="select id from t1")
     assert result["bad_query"] is False
+    mock_command.assert_called_once_with("my_db", "explain select id from t1")
 
 
 @patch.object(ClickHouseEngine, "server_version", new=(21, 8, 3))
@@ -247,11 +256,11 @@ def test_query_check_explain_low_version(mock_instance):
 
 
 @patch.object(ClickHouseEngine, "server_version", new=(21, 8, 3))
-@patch.object(ClickHouseEngine, "query")
-def test_query_check_explain_error(mock_query, mock_instance):
+@patch.object(ClickHouseEngine, "_execute_single_command")
+def test_query_check_explain_error(mock_command, mock_instance):
     rs = ResultSet()
     rs.error = "syntax error"
-    mock_query.return_value = rs
+    mock_command.return_value = rs
     engine = ClickHouseEngine(instance=mock_instance)
     result = engine.query_check(db_name="my_db", sql="select id from t1")
     assert result["bad_query"] is True
@@ -297,9 +306,9 @@ def test_filter_sql_not_select(mock_instance):
 
 # ----------------- explain_check -----------------
 @patch.object(ClickHouseEngine, "server_version", new=(21, 1, 2))
-@patch.object(ClickHouseEngine, "query")
-def test_explain_check_ok(mock_query, mock_instance):
-    mock_query.return_value = ResultSet(rows=[("ast",)])
+@patch.object(ClickHouseEngine, "_execute_single_command")
+def test_explain_check_ok(mock_command, mock_instance):
+    mock_command.return_value = ResultSet(rows=[("ast",)])
     engine = ClickHouseEngine(instance=mock_instance)
     ret = engine.explain_check(
         check_result=ReviewSet(),
@@ -308,14 +317,17 @@ def test_explain_check_ok(mock_query, mock_instance):
         statement="alter table t1 add column c1 Int32",
     )
     assert ret.errlevel == 0
+    mock_command.assert_called_once_with(
+        "db", "explain ast alter table t1 add column c1 Int32"
+    )
 
 
 @patch.object(ClickHouseEngine, "server_version", new=(21, 1, 2))
-@patch.object(ClickHouseEngine, "query")
-def test_explain_check_error(mock_query, mock_instance):
+@patch.object(ClickHouseEngine, "_execute_single_command")
+def test_explain_check_error(mock_command, mock_instance):
     rs = ResultSet()
     rs.error = "bad ast"
-    mock_query.return_value = rs
+    mock_command.return_value = rs
     engine = ClickHouseEngine(instance=mock_instance)
     ret = engine.explain_check(
         check_result=ReviewSet(), db_name="db", line=1, statement="alter table t1"
@@ -549,22 +561,22 @@ def test_execute_check_other_statement_uses_explain(mock_explain, mock_instance)
 
 
 # ----------------- execute -----------------
-@patch("sql.engines.clickhouse.connect")
-def test_execute_success(mock_connect, mock_instance):
-    mock_cursor = Mock()
-    mock_connect.return_value.cursor.return_value = mock_cursor
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_success(mock_get_client, mock_instance):
+    mock_client = mock_get_client.return_value
     engine = ClickHouseEngine(instance=mock_instance)
     result = engine.execute(db_name="db", sql="insert into t1 values(1);")
     assert isinstance(result, ResultSet)
     assert result.error is None
-    mock_cursor.execute.assert_called()
+    mock_client.command.assert_called_once()
+    assert mock_client.command.call_args.args[0] == "insert into t1 values(1)"
 
 
-@patch("sql.engines.clickhouse.connect")
-def test_execute_error(mock_connect, mock_instance):
-    mock_cursor = Mock()
-    mock_cursor.execute.side_effect = Exception("failed\nStack trace:...")
-    mock_connect.return_value.cursor.return_value = mock_cursor
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_error(mock_get_client, mock_instance):
+    mock_get_client.return_value.command.side_effect = Exception(
+        "failed\nStack trace:..."
+    )
     engine = ClickHouseEngine(instance=mock_instance)
     result = engine.execute(db_name="db", sql="bad sql")
     assert "failed" in result.error

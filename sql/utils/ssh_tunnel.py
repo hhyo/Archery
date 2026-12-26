@@ -7,8 +7,50 @@
 """
 
 from sshtunnel import SSHTunnelForwarder
-from paramiko import RSAKey
+from paramiko import RSAKey, ECDSAKey, Ed25519Key, PasswordRequiredException
 import io
+
+
+def _load_private_key(pkey, pkey_password):
+    """Load an RSA/ECDSA/Ed25519 private key from its PEM/OpenSSH content.
+
+    Modern ``ssh-keygen`` defaults to Ed25519, while paramiko's
+    ``RSAKey.from_private_key`` only handles RSA and raises
+    ``SSHException: unpack requires a buffer of 4 bytes`` for other OpenSSH
+    key types. Try all supported key classes first, then fall back to
+    ``cryptography`` so PKCS#8 keys (``BEGIN PRIVATE KEY``) also work.
+    """
+    key_classes = (RSAKey, ECDSAKey, Ed25519Key)
+    last_error = None
+    for key_class in key_classes:
+        try:
+            return key_class.from_private_key(io.StringIO(pkey), password=pkey_password)
+        except PasswordRequiredException:
+            raise
+        except Exception as e:
+            last_error = e
+
+    try:
+        from cryptography.hazmat.primitives import serialization
+
+        loaded_key = serialization.load_pem_private_key(
+            pkey.encode(),
+            password=pkey_password.encode() if pkey_password else None,
+        )
+        openssh_key = loaded_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption(),
+        ).decode()
+        for key_class in key_classes:
+            try:
+                return key_class.from_private_key(io.StringIO(openssh_key))
+            except Exception as e:
+                last_error = e
+    except Exception as e:
+        if "password" in str(e).lower():
+            raise PasswordRequiredException(str(e))
+    raise last_error
 
 
 class SSHConnection(object):
@@ -36,12 +78,7 @@ class SSHConnection(object):
         self.tun_password = tun_password
 
         if pkey:
-            private_key_file_obj = io.StringIO()
-            private_key_file_obj.write(pkey)
-            private_key_file_obj.seek(0)
-            self.private_key = RSAKey.from_private_key(
-                private_key_file_obj, password=pkey_password
-            )
+            self.private_key = _load_private_key(pkey, pkey_password)
             self.server = SSHTunnelForwarder(
                 ssh_address_or_host=(self.tun_host, self.tun_port),
                 ssh_username=self.tun_user,
