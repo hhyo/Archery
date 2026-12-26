@@ -281,6 +281,42 @@ def test_execute_workflow_fail_stop(mock_get_client, engine):
     assert result.rows[2].stagestatus == "Audit completed"
 
 
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_explain_insert_uses_raw_query(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.raw_query.return_value = (
+        b"Expression ((Projection + Before ORDER BY))\nReadFromTable\n"
+    )
+
+    rs = engine.query(sql="EXPLAIN AST INSERT INTO db.t VALUES (1)")
+
+    mock_client.query.assert_not_called()
+    mock_client.raw_query.assert_called_once()
+    assert (
+        mock_client.raw_query.call_args.args[0]
+        == "EXPLAIN AST INSERT INTO db.t VALUES (1)"
+    )
+    assert rs.error is None
+    assert rs.column_list == ["explain"]
+    assert rs.rows == [
+        ("Expression ((Projection + Before ORDER BY))",),
+        ("ReadFromTable",),
+    ]
+    mock_client.close.assert_called_once()
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_explain_select_still_uses_query(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.return_value = _query_result([("plan",)], columns=("explain",))
+
+    rs = engine.query(sql="EXPLAIN SELECT 1")
+
+    mock_client.query.assert_called_once()
+    mock_client.raw_query.assert_not_called()
+    assert rs.rows == [("plan",)]
+
+
 @patch.object(ClickHouseEngine, "query")
 def test_server_version(mock_query, engine):
     mock_query.return_value = ResultSet(rows=[("ClickHouse 21.8.3.44",)])
@@ -365,6 +401,24 @@ def test_get_table_engine(mock_query, engine):
         ("select ';' as x;", 100, "select ';' as x limit 100;"),
         ("select 1;;", 100, "select 1 limit 100;"),
         ("select 'limit 10' as x", 100, "select 'limit 10' as x limit 100;"),
+        # LIMIT must be placed before trailing SETTINGS / FORMAT clauses.
+        (
+            "with 1 as x select x settings max_threads = 1",
+            100,
+            "with 1 as x select x limit 100 settings max_threads = 1;",
+        ),
+        (
+            "select 1 settings max_threads = 1, wait_for_async_insert = 1",
+            100,
+            "select 1 limit 100 settings max_threads = 1, wait_for_async_insert = 1;",
+        ),
+        (
+            "with 1 as x select x limit 5 settings max_threads = 1",
+            100,
+            "with 1 as x select x limit 5 settings max_threads = 1;",
+        ),
+        ("select settings from t", 100, "select settings from t limit 100;"),
+        ("select 1 format JSON", 100, "select 1 limit 100 format JSON;"),
     ],
 )
 def test_filter_sql(engine, sql, limit_num, expected):
@@ -395,6 +449,16 @@ def test_data_dictionary_helpers(mock_query, engine):
         ("insert into t (a, b) with x as (select 1) select * from x", "t"),
         ('insert into "db"."t" values(1)', "db.t"),
         ("insert into t values(1)", "t"),
+        (
+            "insert into db.t settings async_insert = 1, wait_for_async_insert = 1 "
+            "values (1)",
+            "db.t",
+        ),
+        (
+            "INSERT INTO `aibet`.`t` (`id`) SETTINGS max_threads = 2 VALUES (1)",
+            "aibet.t",
+        ),
+        ("insert into t settings a = 1", None),
         ("insert into t foo", None),
         ("insert into t", None),
         ("select 1", None),
@@ -402,6 +466,23 @@ def test_data_dictionary_helpers(mock_query, engine):
 )
 def test_parse_insert_table(sql, expected):
     assert _parse_insert_table(sql) == expected
+
+
+def test_execute_check_insert_with_settings_clause(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = (
+        "INSERT INTO db.t SETTINGS async_insert = 1, wait_for_async_insert = 1 "
+        "VALUES (1);"
+    )
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ) as mock_get_table_engine:
+        result = engine.execute_check(db_name="db", sql=sql)
+
+    assert result.rows[0].errlevel == 0
+    mock_get_table_engine.assert_called_once_with("db.t")
 
 
 def test_execute_check_insert_with_quoted_identifiers(engine):

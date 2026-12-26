@@ -47,12 +47,23 @@ _TRUNCATE_TABLE_RE = re.compile(
     rf"^truncate\s+table\s+(?:if\s+exists\s+)?({_TABLE_REF})(?:\s|$)", re.IGNORECASE
 )
 
-# INSERT INTO [TABLE] db.t [(col, ...)] VALUES|FORMAT|SELECT|WITH ...
+# INSERT INTO [TABLE] db.t [(col, ...)] [SETTINGS k = v, ...] VALUES|FORMAT|SELECT|WITH ...
 # ClickHouse accepts backtick/double-quoted identifiers for the database and
 # table name, e.g. INSERT INTO `aibet`.`track_event`.`event` (`id`, ...).
 _INSERT_TARGET_RE = re.compile(
     rf"^insert\s+into\s+(?:table\s+)?({_TABLE_REF})"
-    r"(?:\s*\([^)]*\))?\s*(?:values|format|select|with)\b",
+    r"(?:\s*\([^)]*\))?"
+    r"(?:\s+settings\s+[^;]*?)?"
+    r"\s*(?:values|format|select|with)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# EXPLAIN statements that mention INSERT INTO are misclassified as INSERT by
+# clickhouse-connect's query path (the client skips FORMAT Native and then
+# tries to decode the textual AST as Native). Those statements are sent through
+# raw_query() instead.
+_EXPLAIN_INSERT_RE = re.compile(
+    r"^\s*(?:(?:/\*.*?\*/|--[^\n]*\n)\s*)*explain\b.*\binsert\s+into\b",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -260,22 +271,20 @@ def _strip_trailing_semicolons(sql):
     ).strip()
 
 
-def _strip_trailing_format_clause(sql):
-    """Remove a genuine top-level ``FORMAT <format>`` suffix from a query.
+def _split_trailing_format_clause(sql):
+    """Split a genuine top-level ``FORMAT <format>`` suffix from a query.
 
-    clickhouse-connect always requests and parses ClickHouse's native format
-    itself. A user supplied FORMAT clause would make the server return another
-    wire format and break the client parser. Detection works on parsed tokens
-    and only accepts a known ClickHouse output format name, so FORMAT inside
-    string literals, comments, identifiers or ``ORDER BY format DESC`` stays
-    untouched.
+    Returns ``(body, clause)`` where *clause* is ``""`` when no FORMAT clause
+    is recognized. Detection works on parsed tokens and only accepts a known
+    ClickHouse output format name, so FORMAT inside string literals, comments,
+    identifiers or ``ORDER BY format DESC`` stays untouched.
     """
     tokens = _flatten_tokens(sql)
     if not tokens:
-        return sql
+        return sql, ""
     meaningful = _meaningful_indices(tokens)
     if len(meaningful) < 2:
-        return sql
+        return sql, ""
 
     format_index = meaningful[-2]
     name_index = meaningful[-1]
@@ -283,17 +292,64 @@ def _strip_trailing_format_clause(sql):
     name_token = tokens[name_index][0]
 
     if format_token.ttype in String:
-        return sql
+        return sql, ""
     if format_token.value.upper() != "FORMAT":
-        return sql
+        return sql, ""
     if name_token.ttype in String or name_token.ttype in Comment:
-        return sql
+        return sql, ""
     if name_token.value.lower() not in _CLICKHOUSE_FORMATS:
-        return sql
+        return sql, ""
 
     start = tokens[format_index][1]
     end = tokens[name_index][2]
-    return (sql[:start] + sql[end:]).strip()
+    return (sql[:start] + sql[end:]).strip(), sql[start:end].strip()
+
+
+def _strip_trailing_format_clause(sql):
+    """Remove a genuine top-level ``FORMAT <format>`` suffix from a query.
+
+    clickhouse-connect always requests and parses ClickHouse's native format
+    itself. A user supplied FORMAT clause would make the server return another
+    wire format and break the client parser. See
+    ``_split_trailing_format_clause`` for the matching rules.
+    """
+    return _split_trailing_format_clause(sql)[0]
+
+
+_SETTINGS_KEY_RE = re.compile(r"\s*[A-Za-z_][0-9A-Za-z_]*\s*=")
+
+
+def _split_trailing_settings_clause(sql):
+    """Split a trailing top-level ``SETTINGS k = v, ...`` clause from a query.
+
+    Returns ``(body, clause)`` where *clause* is ``""`` when no SETTINGS
+    clause is found. ``settings`` is not a reserved word, so a token only
+    counts as the clause when it is at parenthesis depth 0 and is followed by
+    ``key =``; column/alias usage such as ``SELECT settings FROM t`` is left
+    alone.
+    """
+    tokens = _flatten_tokens(sql)
+    if not tokens:
+        return (sql or "").strip(), ""
+    depth = 0
+    candidates = []
+    for index, (token, start, _) in enumerate(tokens):
+        value = token.value
+        if value == "(":
+            depth += 1
+        elif value == ")":
+            depth = max(depth - 1, 0)
+        elif (
+            depth == 0
+            and token.ttype not in String
+            and token.ttype not in Comment
+            and value.upper() == "SETTINGS"
+        ):
+            candidates.append((index, start))
+    for index, start in reversed(candidates):
+        if _SETTINGS_KEY_RE.match(sql, tokens[index][2]):
+            return sql[:start].strip(), sql[start:].strip()
+    return (sql or "").strip(), ""
 
 
 def _split_statements(sql):
@@ -563,6 +619,20 @@ class ClickHouseEngine(EngineBase):
             rows = fallback if isinstance(fallback, (list, tuple)) else []
         return list(column_names), [tuple(row) for row in rows]
 
+    @staticmethod
+    def _extract_raw_explain_result(raw):
+        """Build a ResultSet-like pair from a raw textual EXPLAIN response."""
+        if isinstance(raw, bytes):
+            text = raw.decode("utf-8", errors="replace")
+        elif isinstance(raw, str):
+            text = raw
+        else:
+            text = "" if raw is None else str(raw)
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return ["explain"], [(line,) for line in lines]
+
     def _execute_single_command(self, db_name, sql, **kwargs):
         """Execute one statement with ``command`` and return a ResultSet.
 
@@ -613,12 +683,26 @@ class ClickHouseEngine(EngineBase):
             settings = self._build_settings(kwargs)
             self._apply_http_timeout(conn, settings)
             statement = self._normalize_query_sql(sql, query_limit)
-            query_result = conn.query(
-                statement,
-                parameters=parameters,
-                settings=settings or None,
-            )
-            column_list, rows = self._extract_result(query_result)
+            if _EXPLAIN_INSERT_RE.match(statement):
+                # clickhouse-connect's query path treats INSERT statements
+                # specially (skipping FORMAT Native), and some versions
+                # misclassify any statement containing INSERT INTO as INSERT,
+                # including user-issued EXPLAIN AST INSERT. The server then
+                # returns plain text which fails Native decoding. raw_query()
+                # returns the response untouched, which is all EXPLAIN needs.
+                raw = conn.raw_query(
+                    statement,
+                    parameters=parameters,
+                    settings=settings or None,
+                )
+                column_list, rows = self._extract_raw_explain_result(raw)
+            else:
+                query_result = conn.query(
+                    statement,
+                    parameters=parameters,
+                    settings=settings or None,
+                )
+                column_list, rows = self._extract_result(query_result)
             if query_limit > 0 and len(rows) > query_limit:
                 rows = rows[:query_limit]
             result_set.column_list = column_list
@@ -664,8 +748,12 @@ class ClickHouseEngine(EngineBase):
 
     def filter_sql(self, sql="", limit_num=0):
         # 对查询sql增加limit限制,limit n 或 limit n,n 或 limit n offset n统一改写成limit n
+        # ClickHouse requires LIMIT before trailing SETTINGS/FORMAT clauses, so
+        # they are split off and re-attached after the LIMIT is applied.
         body, tail = _split_body_and_tail(sql or "")
         if _first_keyword(body) in ("SELECT", "WITH"):
+            body, format_clause = _split_trailing_format_clause(body)
+            body, settings_clause = _split_trailing_settings_clause(body)
             # LIMIT N
             limit_n = re.compile(r"\blimit\s+(\d+)\s*$", re.I)
             # LIMIT M OFFSET N
@@ -699,6 +787,11 @@ class ClickHouseEngine(EngineBase):
                 )
             else:
                 body = f"{body} limit {target_limit}"
+            trailing_clauses = " ".join(
+                clause for clause in (settings_clause, format_clause) if clause
+            )
+            if trailing_clauses:
+                body = f"{body} {trailing_clauses}"
 
         trailing = tail.lstrip(";").strip()
         return f"{body};" + (f" {trailing}" if trailing else "")
