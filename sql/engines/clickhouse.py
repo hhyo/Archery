@@ -50,13 +50,9 @@ _TRUNCATE_TABLE_RE = re.compile(
 # INSERT INTO [TABLE] db.t [(col, ...)] [SETTINGS k = v, ...] VALUES|FORMAT|SELECT|WITH ...
 # ClickHouse accepts backtick/double-quoted identifiers for the database and
 # table name, e.g. INSERT INTO `aibet`.`track_event`.`event` (`id`, ...).
-_INSERT_TARGET_RE = re.compile(
-    rf"^insert\s+into\s+(?:table\s+)?({_TABLE_REF})"
-    r"(?:\s*\([^)]*\))?"
-    r"(?:\s+settings\s+[^;]*?)?"
-    r"\s*(?:values|format|select|with)\b",
-    re.IGNORECASE | re.DOTALL,
-)
+_INSERT_PREFIX_RE = re.compile(r"^\s*insert\s+into\s+(?:table\s+)?", re.IGNORECASE)
+_TABLE_REF_RE = re.compile(_TABLE_REF)
+_INSERT_DATA_CLAUSE_KEYWORDS = frozenset({"VALUES", "FORMAT", "SELECT", "WITH"})
 
 # EXPLAIN statements that mention INSERT INTO are misclassified as INSERT by
 # clickhouse-connect's query path (the client skips FORMAT Native and then
@@ -181,19 +177,116 @@ def _normalize_table_name(raw_name, db_name=None):
     return table_name
 
 
+def _skip_quoted(sql, index):
+    """Return the index just past the quoted string/identifier at *index*."""
+    quote = sql[index]
+    index += 1
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "\\" and quote != "`":
+            index += 2
+            continue
+        if char == quote:
+            if index + 1 < length and sql[index + 1] == quote:
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    return length
+
+
+def _find_closing_paren(sql, open_index):
+    """Return the index just past the ``)`` matching ``sql[open_index]``.
+
+    Quoted strings and identifiers are skipped, so column names containing a
+    literal parenthesis such as ``("price (USD)")`` stay balanced.
+    """
+    depth = 0
+    index = open_index
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char in ("'", '"', "`"):
+            index = _skip_quoted(sql, index)
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return None
+
+
+def _has_insert_data_clause(rest):
+    """Return True when *rest* holds ``[SETTINGS ...] VALUES|FORMAT|SELECT|WITH``.
+
+    Only top-level tokens count, and strings/comments are ignored, so a
+    SETTINGS value containing a keyword-like word is not mistaken for the
+    data clause.
+    """
+    tokens = _flatten_tokens(rest)
+    if not tokens:
+        return False
+    depth = 0
+    seen_first = False
+    for token, _, _ in tokens:
+        if token.is_whitespace or token.ttype in Comment:
+            continue
+        if token.ttype in String:
+            if not seen_first:
+                return False
+            continue
+        value = token.value
+        if value == "(":
+            depth += 1
+            continue
+        if value == ")":
+            depth = max(depth - 1, 0)
+            continue
+        if depth:
+            continue
+        keyword = value.upper()
+        if not seen_first:
+            seen_first = True
+            if keyword == "SETTINGS":
+                continue
+            return keyword in _INSERT_DATA_CLAUSE_KEYWORDS
+        if keyword in _INSERT_DATA_CLAUSE_KEYWORDS:
+            return True
+    return False
+
+
 def _parse_insert_table(statement, db_name=None):
     """Return the normalized ``db.table`` (or ``table``) of an INSERT.
 
     Returns ``None`` when *statement* is not a recognized INSERT statement.
     Quoting is removed so the result can be passed to ``get_table_engine`` and
-    compared with the instance database name.
+    compared with the instance database name. The optional column list is
+    scanned with quote-aware parenthesis matching instead of a regular
+    expression, so identifiers such as ``"price (USD)"`` are handled.
     """
-    match = _INSERT_TARGET_RE.match(statement.strip())
-    if not match:
+    text = statement or ""
+    prefix = _INSERT_PREFIX_RE.match(text)
+    if not prefix:
         return None
-    if not re.findall(_CK_IDENT, match.group(1)):
+    table_match = _TABLE_REF_RE.match(text, prefix.end())
+    if not table_match:
         return None
-    return _normalize_table_name(match.group(1), db_name)
+    raw_table = table_match.group(0)
+    index = table_match.end()
+    while index < len(text) and text[index].isspace():
+        index += 1
+    if index < len(text) and text[index] == "(":
+        closing = _find_closing_paren(text, index)
+        if closing is None:
+            return None
+        index = closing
+    if not _has_insert_data_clause(text[index:]):
+        return None
+    return _normalize_table_name(raw_table, db_name)
 
 
 def get_client(**kwargs):
@@ -336,10 +429,16 @@ def _strip_trailing_format_clause(sql):
 
     clickhouse-connect always requests and parses ClickHouse's native format
     itself. A user supplied FORMAT clause would make the server return another
-    wire format and break the client parser. See
-    ``_split_trailing_format_clause`` for the matching rules.
+    wire format and break the client parser. A ``SETTINGS`` clause may follow
+    the FORMAT clause and is kept. See ``_split_trailing_clauses`` for the
+    matching rules.
     """
-    return _split_trailing_format_clause(sql)[0]
+    body, clauses = _split_trailing_clauses(sql)
+    if not any(kind == "format" for kind, _ in clauses):
+        return sql
+    parts = [body]
+    parts.extend(clause for kind, clause in clauses if kind != "format")
+    return " ".join(part for part in parts if part)
 
 
 _SETTINGS_KEY_RE = re.compile(r"\s*[A-Za-z_][0-9A-Za-z_]*\s*=")
@@ -376,6 +475,32 @@ def _split_trailing_settings_clause(sql):
         if _SETTINGS_KEY_RE.match(sql, tokens[index][2]):
             return sql[:start].strip(), sql[start:].strip()
     return (sql or "").strip(), ""
+
+
+def _split_trailing_clauses(sql):
+    """Peel trailing ``FORMAT``/``SETTINGS`` clauses off a query.
+
+    ClickHouse accepts both orders (``... FORMAT CSV SETTINGS k = 1`` and
+    ``... SETTINGS k = 1 FORMAT CSV``), so clauses are stripped repeatedly
+    from the end until none is left. Returns ``(body, clauses)`` where
+    *clauses* is a list of ``(kind, clause_text)`` pairs in original order and
+    *kind* is ``"format"`` or ``"settings"``.
+    """
+    body = (sql or "").strip()
+    clauses = []
+    for _ in range(4):
+        stripped, settings_clause = _split_trailing_settings_clause(body)
+        if settings_clause:
+            body = stripped
+            clauses.insert(0, ("settings", settings_clause))
+            continue
+        stripped, format_clause = _split_trailing_format_clause(body)
+        if format_clause:
+            body = stripped
+            clauses.insert(0, ("format", format_clause))
+            continue
+        break
+    return body, clauses
 
 
 def _split_statements(sql):
@@ -635,6 +760,35 @@ class ClickHouseEngine(EngineBase):
             pass
 
     @staticmethod
+    def _call_client(method, sql, settings, parameters=None):
+        """Call a clickhouse-connect query/command method with *settings*.
+
+        ``max_execution_time`` is sent as a server setting, but accounts with
+        ``readonly=1`` or a settings profile that makes the setting immutable
+        reject any statement carrying a modified value. In that case the call
+        is retried once without the setting; the client-side HTTP read timeout
+        configured by ``_apply_http_timeout`` still bounds the request.
+        """
+        call_kwargs = {"settings": settings or None}
+        if parameters is not None:
+            call_kwargs["parameters"] = parameters
+        try:
+            return method(sql, **call_kwargs)
+        except Exception as error:
+            if not settings or "max_execution_time" not in str(error):
+                raise
+            logger.info(
+                "ClickHouse当前账号不允许修改max_execution_time，改用客户端超时: %s",
+                error,
+            )
+            call_kwargs["settings"] = {
+                key: value
+                for key, value in settings.items()
+                if key != "max_execution_time"
+            } or None
+            return method(sql, **call_kwargs)
+
+    @staticmethod
     def _extract_result(query_result):
         column_names = getattr(query_result, "column_names", None)
         if not isinstance(column_names, (list, tuple)):
@@ -675,7 +829,7 @@ class ClickHouseEngine(EngineBase):
             conn = self.get_connection(db_name=db_name)
             settings = self._build_settings(kwargs)
             self._apply_http_timeout(conn, settings)
-            conn.command(sql, settings=settings or None)
+            self._call_client(conn.command, sql, settings)
         except Exception as e:
             logger.warning(f"ClickHouse语句执行报错，语句：{sql}，错误信息{e}")
             result.error = _format_error(e)
@@ -716,17 +870,11 @@ class ClickHouseEngine(EngineBase):
                 # including user-issued EXPLAIN AST INSERT. The server then
                 # returns plain text which fails Native decoding. raw_query()
                 # returns the response untouched, which is all EXPLAIN needs.
-                raw = conn.raw_query(
-                    statement,
-                    parameters=parameters,
-                    settings=settings or None,
-                )
+                raw = self._call_client(conn.raw_query, statement, settings, parameters)
                 column_list, rows = self._extract_raw_explain_result(raw)
             else:
-                query_result = conn.query(
-                    statement,
-                    parameters=parameters,
-                    settings=settings or None,
+                query_result = self._call_client(
+                    conn.query, statement, settings, parameters
                 )
                 column_list, rows = self._extract_result(query_result)
             if query_limit > 0 and len(rows) > query_limit:
@@ -778,8 +926,7 @@ class ClickHouseEngine(EngineBase):
         # they are split off and re-attached after the LIMIT is applied.
         body, tail = _split_body_and_tail(sql or "")
         if _first_keyword(body) in ("SELECT", "WITH"):
-            body, format_clause = _split_trailing_format_clause(body)
-            body, settings_clause = _split_trailing_settings_clause(body)
+            body, clauses = _split_trailing_clauses(body)
             # LIMIT N
             limit_n = re.compile(r"\blimit\s+(\d+)\s*$", re.I)
             # LIMIT M OFFSET N
@@ -813,9 +960,7 @@ class ClickHouseEngine(EngineBase):
                 )
             else:
                 body = f"{body} limit {target_limit}"
-            trailing_clauses = " ".join(
-                clause for clause in (settings_clause, format_clause) if clause
-            )
+            trailing_clauses = " ".join(clause for _, clause in clauses)
             if trailing_clauses:
                 body = f"{body} {trailing_clauses}"
 
@@ -1089,11 +1234,7 @@ class ClickHouseEngine(EngineBase):
             settings = self._build_settings(kwargs)
             self._apply_http_timeout(conn, settings)
             for statement in _split_statements(sql):
-                conn.command(
-                    statement,
-                    parameters=parameters,
-                    settings=settings or None,
-                )
+                self._call_client(conn.command, statement, settings, parameters)
         except Exception as e:
             logger.warning(f"ClickHouse语句执行报错，语句：{sql}，错误信息{e}")
             result.error = _format_error(e)

@@ -170,6 +170,11 @@ def test_query_error(mock_get_client, engine):
             "select 1 AS format ORDER BY format DESC",
         ),
         ("select format from t", "select format from t"),
+        # FORMAT ... SETTINGS ... : only FORMAT is dropped, SETTINGS is kept.
+        (
+            "select 1 format CSV settings output_format_csv_crlf_end_of_line = 1",
+            "select 1 settings output_format_csv_crlf_end_of_line = 1",
+        ),
     ],
 )
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
@@ -424,6 +429,26 @@ def test_get_table_engine(mock_query, engine):
         ),
         ("select settings from t", 100, "select settings from t limit 100;"),
         ("select 1 format JSON", 100, "select 1 limit 100 format JSON;"),
+        # FORMAT ... SETTINGS ... ordering: LIMIT still precedes both clauses.
+        (
+            "with 1 as x select x format CSV settings "
+            "output_format_csv_crlf_end_of_line = 1",
+            100,
+            "with 1 as x select x limit 100 format CSV settings "
+            "output_format_csv_crlf_end_of_line = 1;",
+        ),
+        (
+            "with 1 as x select x limit 5 format CSV settings "
+            "output_format_csv_crlf_end_of_line = 1",
+            2,
+            "with 1 as x select x limit 2 format CSV settings "
+            "output_format_csv_crlf_end_of_line = 1;",
+        ),
+        (
+            "select 1 settings max_threads = 1 format JSON",
+            100,
+            "select 1 limit 100 settings max_threads = 1 format JSON;",
+        ),
     ],
 )
 def test_filter_sql(engine, sql, limit_num, expected):
@@ -467,6 +492,16 @@ def test_data_dictionary_helpers(mock_query, engine):
         ("insert into t foo", None),
         ("insert into t", None),
         ("select 1", None),
+        # Column lists are scanned quote-aware, so a ')' inside a quoted
+        # identifier does not truncate the list.
+        ('INSERT INTO db.t ("price (USD)") VALUES (1)', "db.t"),
+        ("INSERT INTO t (`weird ) col`, b) VALUES (1)", "t"),
+        (
+            'INSERT INTO `db`.`t` ("price (USD)", b) SETTINGS async_insert = 1 '
+            "VALUES (1, 2)",
+            "db.t",
+        ),
+        ('INSERT INTO db.t ("price (USD)" VALUES (1)', None),
     ],
 )
 def test_parse_insert_table(sql, expected):
@@ -654,3 +689,68 @@ def test_is_explain_insert_handles_comment_bomb_quickly():
     started = time.monotonic()
     assert _is_explain_insert(payload) is True
     assert time.monotonic() - started < 2.0
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_retries_without_timeout_setting_for_readonly_profile(
+    mock_get_client, engine
+):
+    from urllib3.util import Timeout
+
+    mock_client = mock_get_client.return_value
+    mock_client.timeout = Timeout(connect=10, read=None)
+    mock_client.query.side_effect = [
+        Exception(
+            "Code: 164. DB::Exception: Cannot modify 'max_execution_time' "
+            "setting in readonly mode. (READONLY)"
+        ),
+        _query_result([("v1",)], columns=("k1",)),
+    ]
+
+    rs = engine.query(sql="select 1", max_execution_time=60000)
+
+    assert rs.error is None
+    assert rs.rows == [("v1",)]
+    assert mock_client.query.call_count == 2
+    assert mock_client.query.call_args_list[0].kwargs["settings"] == {
+        "max_execution_time": 60
+    }
+    assert mock_client.query.call_args_list[1].kwargs["settings"] is None
+    # client-side read timeout must still bound the retried query
+    assert mock_client.timeout.read_timeout == 70
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_retries_without_timeout_setting_for_readonly_profile(
+    mock_get_client, engine
+):
+    mock_client = mock_get_client.return_value
+    mock_client.command.side_effect = [
+        Exception(
+            "Code: 164. DB::Exception: Cannot modify 'max_execution_time' "
+            "setting in readonly mode. (READONLY)"
+        ),
+        None,
+    ]
+
+    result = engine.execute(
+        db_name="db", sql="insert into t values(1)", max_execution_time=5000
+    )
+
+    assert result.error is None
+    assert mock_client.command.call_count == 2
+    assert mock_client.command.call_args_list[0].kwargs["settings"] == {
+        "max_execution_time": 5
+    }
+    assert mock_client.command.call_args_list[1].kwargs["settings"] is None
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_does_not_retry_unrelated_errors(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = Exception("Code: 62. Syntax error")
+
+    rs = engine.query(sql="select 1", max_execution_time=60000)
+
+    assert "Syntax error" in rs.error
+    assert mock_client.query.call_count == 1
