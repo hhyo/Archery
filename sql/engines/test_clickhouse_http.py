@@ -200,6 +200,60 @@ def test_execute_workflow_reuses_client(mock_get_client, engine):
     assert mock_get_client.return_value.command.call_count == 2
 
 
+@patch.object(ClickHouseEngine, "get_connection")
+def test_explain_check_uses_command_not_query(mock_get_connection, engine):
+    engine._server_version = (23, 8, 1)
+    conn = mock_get_connection.return_value
+
+    result = engine.explain_check(
+        None, db_name="db", line=1, statement="insert into t values(1)"
+    )
+
+    assert result.errlevel == 0
+    assert result.stagestatus == "Audit completed"
+    # Must not go through query(): clickhouse-connect misclassifies EXPLAIN AST
+    # INSERT ... as an INSERT and skips FORMAT Native, corrupting the parse.
+    conn.query.assert_not_called()
+    conn.command.assert_called_once_with(
+        "explain ast insert into t values(1)", settings=None
+    )
+    assert engine.conn is None
+
+
+@patch.object(ClickHouseEngine, "get_connection")
+def test_explain_check_reports_command_error(mock_get_connection, engine):
+    engine._server_version = (23, 8, 1)
+    mock_get_connection.return_value.command.side_effect = Exception(
+        "Code: 62. Syntax error\nStack trace: ..."
+    )
+
+    result = engine.explain_check(
+        None, db_name="db", line=1, statement="alter table t add column x"
+    )
+
+    assert result.errlevel == 2
+    assert result.stagestatus == "驳回未通过检查SQL"
+    assert result.errormessage == "explain语法检查错误：Code: 62. Syntax error"
+
+
+@patch.object(ClickHouseEngine, "get_connection")
+def test_query_check_explain_uses_command(mock_get_connection, engine):
+    engine._server_version = (23, 8, 1)
+    conn = mock_get_connection.return_value
+
+    result = engine.query_check(db_name="db", sql="select id from t")
+
+    assert result["bad_query"] is False
+    conn.query.assert_not_called()
+    conn.command.assert_called_once_with("explain select id from t", settings=None)
+
+    conn.command.reset_mock()
+    conn.command.side_effect = Exception("Code: 47. Missing columns\nStack trace")
+    result = engine.query_check(db_name="db", sql="select id from t")
+    assert result["bad_query"] is True
+    assert result["msg"] == "Code: 47. Missing columns"
+
+
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
 def test_execute_workflow_fail_stop(mock_get_client, engine):
     mock_client = mock_get_client.return_value

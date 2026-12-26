@@ -404,6 +404,30 @@ class ClickHouseEngine(EngineBase):
             rows = fallback if isinstance(fallback, (list, tuple)) else []
         return list(column_names), [tuple(row) for row in rows]
 
+    def _execute_single_command(self, db_name, sql, **kwargs):
+        """Execute one statement with ``command`` and return a ResultSet.
+
+        ``clickhouse-connect``'s ``query`` parses responses as Native format and
+        decides whether to append ``FORMAT Native`` with a naive ``is_insert``
+        heuristic (it matches ``INSERT INTO`` anywhere in the statement). A
+        syntax check like ``EXPLAIN AST INSERT INTO ...`` is therefore mistaken
+        for an INSERT, sent without ``FORMAT Native`` and the plain text AST
+        response fails to decode as Native data. ``command`` never negotiates a
+        format and returns the raw response, which is all these checks need.
+        """
+        result = ResultSet(full_sql=sql)
+        try:
+            conn = self.get_connection(db_name=db_name)
+            settings = self._build_settings(kwargs)
+            self._apply_http_timeout(conn, settings)
+            conn.command(sql, settings=settings or None)
+        except Exception as e:
+            logger.warning(f"ClickHouse语句执行报错，语句：{sql}，错误信息{e}")
+            result.error = _format_error(e)
+        finally:
+            self.close()
+        return result
+
     def query(
         self,
         db_name=None,
@@ -472,7 +496,7 @@ class ClickHouseEngine(EngineBase):
             result["msg"] = _("当前ClickHouse实例版本低于20.6.3，不支持explain!")
         # select语句先使用Explain判断语法是否正确
         if re.match(r"^select", sql, re.I) and self.server_version >= (20, 6, 3):
-            explain_result = self.query(db_name=db_name, sql=f"explain {sql}")
+            explain_result = self._execute_single_command(db_name, f"explain {sql}")
             if explain_result.error:
                 result["bad_query"] = True
                 result["msg"] = explain_result.error
@@ -533,7 +557,9 @@ class ClickHouseEngine(EngineBase):
         )
         # clickhouse版本>=21.1.2 explain ast才支持非select语句检查
         if self.server_version >= (21, 1, 2):
-            explain_result = self.query(db_name=db_name, sql=f"explain ast {statement}")
+            explain_result = self._execute_single_command(
+                db_name, f"explain ast {statement}"
+            )
             if explain_result.error:
                 result = ReviewResult(
                     id=line,
