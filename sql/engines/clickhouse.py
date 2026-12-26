@@ -37,11 +37,21 @@ DEFAULT_HTTP_PORT = 8123
 # A ClickHouse identifier segment: backtick-, double-quote- or bare-quoted.
 _CK_IDENT = r"(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[A-Za-z_][0-9A-Za-z_]*)"
 
+# Optional database-qualified table reference.
+_TABLE_REF = rf"{_CK_IDENT}(?:\s*\.\s*{_CK_IDENT})?"
+
+_ALTER_TABLE_RE = re.compile(
+    rf"^alter\s+table\s+(?:if\s+exists\s+)?({_TABLE_REF})\s+", re.IGNORECASE
+)
+_TRUNCATE_TABLE_RE = re.compile(
+    rf"^truncate\s+table\s+(?:if\s+exists\s+)?({_TABLE_REF})(?:\s|$)", re.IGNORECASE
+)
+
 # INSERT INTO [TABLE] db.t [(col, ...)] VALUES|FORMAT|SELECT|WITH ...
 # ClickHouse accepts backtick/double-quoted identifiers for the database and
 # table name, e.g. INSERT INTO `aibet`.`track_event`.`event` (`id`, ...).
 _INSERT_TARGET_RE = re.compile(
-    rf"^insert\s+into\s+(?:table\s+)?({_CK_IDENT}(?:\s*\.\s*{_CK_IDENT})?)"
+    rf"^insert\s+into\s+(?:table\s+)?({_TABLE_REF})"
     r"(?:\s*\([^)]*\))?\s*(?:values|format|select|with)\b",
     re.IGNORECASE | re.DOTALL,
 )
@@ -56,7 +66,22 @@ def _unquote_identifier(segment):
     return segment
 
 
-def _parse_insert_table(statement):
+def _normalize_table_name(raw_name, db_name=None):
+    """Convert a (possibly quoted) table reference into ``db.table``.
+
+    ``'`aibet`.`track_event_detail`'`` becomes ``'aibet.track_event_detail'``;
+    an unqualified name is prefixed with *db_name*.
+    """
+    segments = re.findall(_CK_IDENT, raw_name or "")
+    if not segments:
+        return raw_name
+    table_name = ".".join(_unquote_identifier(segment) for segment in segments)
+    if db_name and "." not in table_name:
+        table_name = f"{db_name}.{table_name}"
+    return table_name
+
+
+def _parse_insert_table(statement, db_name=None):
     """Return the normalized ``db.table`` (or ``table``) of an INSERT.
 
     Returns ``None`` when *statement* is not a recognized INSERT statement.
@@ -66,11 +91,9 @@ def _parse_insert_table(statement):
     match = _INSERT_TARGET_RE.match(statement.strip())
     if not match:
         return None
-    raw_name = match.group(1)
-    segments = re.findall(_CK_IDENT, raw_name)
-    if not segments:
+    if not re.findall(_CK_IDENT, match.group(1)):
         return None
-    return ".".join(_unquote_identifier(segment) for segment in segments)
+    return _normalize_table_name(match.group(1), db_name)
 
 
 def get_client(**kwargs):
@@ -643,16 +666,14 @@ class ClickHouseEngine(EngineBase):
             # alter语句
             elif re.match(r"^alter", statement, re.M | re.IGNORECASE):
                 # alter table语句
-                if re.match(
-                    r"^alter\s+table\s+(.+?)\s+", statement, re.M | re.IGNORECASE
-                ):
-                    table_name = re.match(
-                        r"^alter\s+table\s+(.+?)\s+", statement, re.M | re.IGNORECASE
-                    ).group(1)
-                    if "." not in table_name:
-                        table_name = f"{db_name}.{table_name}"
-                    table_engine = self.get_table_engine(table_name)["engine"]
-                    table_exist = self.get_table_engine(table_name)["status"]
+                alter_match = _ALTER_TABLE_RE.match(statement)
+                if alter_match:
+                    table_name = _normalize_table_name(
+                        alter_match.group(1), db_name=db_name
+                    )
+                    table_info = self.get_table_engine(table_name)
+                    table_engine = table_info["engine"]
+                    table_exist = table_info["status"]
                     if table_exist == 1:
                         if not table_engine.endswith(
                             "MergeTree"
@@ -666,11 +687,12 @@ class ClickHouseEngine(EngineBase):
                             )
                         else:
                             # delete与update语句，实际是alter语句的变种
-                            if re.match(
-                                r"^alter\s+table\s+(.+?)\s+(delete|update)\s+",
-                                statement,
-                                re.M | re.IGNORECASE,
-                            ):
+                            alter_action = re.match(
+                                r"(delete|update)\s+",
+                                statement[alter_match.end() :],
+                                re.IGNORECASE,
+                            )
+                            if alter_action:
                                 if not table_engine.endswith("MergeTree"):
                                     result = ReviewResult(
                                         id=line,
@@ -699,16 +721,13 @@ class ClickHouseEngine(EngineBase):
                 else:
                     result = self.explain_check(check_result, db_name, line, statement)
             # truncate语句
-            elif re.match(
-                r"^truncate\s+table\s+(.+?)(\s|$)", statement, re.M | re.IGNORECASE
-            ):
-                table_name = re.match(
-                    r"^truncate\s+table\s+(.+?)(\s|$)", statement, re.M | re.IGNORECASE
-                ).group(1)
-                if "." not in table_name:
-                    table_name = f"{db_name}.{table_name}"
-                table_engine = self.get_table_engine(table_name)["engine"]
-                table_exist = self.get_table_engine(table_name)["status"]
+            elif _TRUNCATE_TABLE_RE.match(statement):
+                table_name = _normalize_table_name(
+                    _TRUNCATE_TABLE_RE.match(statement).group(1), db_name=db_name
+                )
+                table_info = self.get_table_engine(table_name)
+                table_engine = table_info["engine"]
+                table_exist = table_info["status"]
                 if table_exist == 1:
                     if table_engine in ("View", "File", "URL", "Buffer", "Null"):
                         result = ReviewResult(
@@ -732,10 +751,8 @@ class ClickHouseEngine(EngineBase):
                     )
             # insert语句，explain无法正确判断，暂时只做表存在性检查与简单关键字匹配
             elif re.match(r"^insert", statement, re.M | re.IGNORECASE):
-                table_name = _parse_insert_table(statement)
+                table_name = _parse_insert_table(statement, db_name=db_name)
                 if table_name:
-                    if "." not in table_name:
-                        table_name = f"{db_name}.{table_name}"
                     table_exist = self.get_table_engine(table_name)["status"]
                     if table_exist == 1:
                         result = ReviewResult(

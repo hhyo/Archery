@@ -420,3 +420,71 @@ def test_execute_check_insert_invalid_syntax(engine):
     assert result.rows[0].errlevel == 2
     assert result.rows[0].errormessage == "INSERT语法不正确！"
     mock_get_table_engine.assert_not_called()
+
+
+def test_execute_check_alter_quoted_table(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = (
+        "ALTER TABLE `track_event_detail` UPDATE `event_name` = 'login_failed' "
+        "WHERE `event_id` = 'abc'"
+    )
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ) as mock_get_table_engine, patch.object(
+        engine, "_execute_single_command", return_value=ResultSet()
+    ) as mock_command:
+        result = engine.execute_check(db_name="aibet", sql=sql)
+
+    assert result.rows[0].errlevel == 0
+    mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
+    mock_command.assert_called_once()
+
+
+def test_execute_check_alter_qualified_quoted_table_delete(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = "ALTER TABLE `aibet`.`track_event_detail` DELETE WHERE `id` = 1"
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ) as mock_get_table_engine, patch.object(
+        engine, "_execute_single_command", return_value=ResultSet()
+    ):
+        result = engine.execute_check(db_name="other_db", sql=sql)
+
+    assert result.rows[0].errlevel == 0
+    mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
+
+
+def test_execute_check_alter_quoted_distributed_rejects_update(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = "ALTER TABLE `track_event_detail` UPDATE `event_name` = 'x' WHERE `id` = 1"
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "Distributed"}
+    ), patch.object(engine, "_execute_single_command") as mock_command:
+        result = engine.execute_check(db_name="aibet", sql=sql)
+
+    assert result.rows[0].errlevel == 2
+    assert "DELETE与UPDATE仅支持*MergeTree引擎表" in result.rows[0].errormessage
+    mock_command.assert_not_called()
+
+
+def test_execute_check_truncate_quoted_table(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ) as mock_get_table_engine, patch.object(
+        engine, "_execute_single_command", return_value=ResultSet()
+    ):
+        result = engine.execute_check(
+            db_name="aibet", sql="TRUNCATE TABLE `aibet`.`track_event_detail`"
+        )
+
+    assert result.rows[0].errlevel == 0
+    mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
