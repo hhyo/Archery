@@ -654,7 +654,15 @@
                 success: function (data) {
                     if (data.status === 0) {
                         var result = data.data;
+                        var isIotdb = $('#instance_name :selected').parent().attr('id') === 'optgroup-iotdb';
+                        var hasNoDatabase = isIotdb && result.length === 0;
                         $("#db_name").empty();
+                        if (hasNoDatabase) {
+                            $("#db_name").append('<option value="" selected="selected">{% translate "无数据库（仅库级 DDL）"|escapejs %}</option>');
+                            $("#db_name").removeAttr("required");
+                        } else {
+                            $("#db_name").attr("required", "required");
+                        }
                         var dbs = [];
                         for (var i = 0; i < result.length; i++) {
                             var item = result[i];
@@ -833,7 +841,7 @@
                 data: JSON.stringify({
                     full_sql: editor.getValue(),
                     instance_id: $("#instance_name option:selected").attr("instance-id"),
-                    db_name: $("#db_name").val()
+                    db_name: $("#db_name").val() || ""
                 }),
                 beforeSend: function (xhr) {
                     $('#btn-autoreview').button('loading')
@@ -983,7 +991,7 @@
                             demand_url: formData.demand_url,
                             group_id: $("#group_name option:selected").attr("group-id"),
                             instance: $("#instance_name option:selected").attr("instance-id"),
-                            db_name: formData.db_name,
+                            db_name: formData.db_name || "",
                             is_backup: formData.is_backup === 'True',
                             run_date_start: formData.run_date_start,
                             run_date_end: formData.run_date_end,

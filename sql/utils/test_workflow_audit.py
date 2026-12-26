@@ -6,6 +6,7 @@ import pytest
 from pytest_mock import MockFixture
 from django.contrib.auth.models import Permission, Group
 from django.test import TestCase
+from rest_framework.test import APIClient
 
 from common.config import SysConfig
 from common.utils.const import WorkflowStatus, WorkflowType, WorkflowAction
@@ -21,6 +22,7 @@ from sql.models import (
     WorkflowAuditDetail,
     WorkflowAuditSetting,
 )
+from sql.utils.sql_review import can_cancel
 from sql.utils.tests import User
 from sql.utils.workflow_audit import (
     Audit,
@@ -557,9 +559,11 @@ def test_auto_review_with_default_regex(
     assert audit.is_auto_review() == expected_result
 
 
-def _mq_workflow(instance, sql_content, review_content):
+def _make_workflow(
+    instance, sql_content, review_content, *, db_name="/", syntax_type=1
+):
     workflow = SqlWorkflow.objects.create(
-        workflow_name="mq_write",
+        workflow_name="write",
         group_id=1,
         group_name="g1",
         engineer="submitter",
@@ -568,8 +572,8 @@ def _mq_workflow(instance, sql_content, review_content):
         status="workflow_manreviewing",
         is_backup=False,
         instance=instance,
-        db_name="/",
-        syntax_type=1,
+        db_name=db_name,
+        syntax_type=syntax_type,
     )
     SqlWorkflowContent.objects.create(
         workflow=workflow,
@@ -625,7 +629,7 @@ def test_mq_write_stays_pending_while_sql_can_auto_approve(
         sql='rabbitmqadmin -H 127.0.0.1 publish routing_key=orders payload="hi"'
     )
     connect.assert_not_called()
-    rabbit_workflow = _mq_workflow(rabbit, reviewed.full_sql, reviewed.json())
+    rabbit_workflow = _make_workflow(rabbit, reviewed.full_sql, reviewed.json())
     rabbit_audit = AuditV2(workflow=rabbit_workflow, sys_config=setup_sys_config)
     rabbit_audit.create_audit()
     assert rabbit_audit.audit.current_status == WorkflowStatus.WAITING
@@ -640,7 +644,7 @@ def test_mq_write_stays_pending_while_sql_can_auto_approve(
         password="guest",
     )
     mqtt.instance_tag.add(instance_tag)
-    mqtt_workflow = _mq_workflow(
+    mqtt_workflow = _make_workflow(
         mqtt,
         "pub -t demo -m hi",
         json.dumps([{"sql": "pub -t demo -m hi", "affected_rows": 0, "errlevel": 0}]),
@@ -648,6 +652,132 @@ def test_mq_write_stays_pending_while_sql_can_auto_approve(
     mqtt_audit = AuditV2(workflow=mqtt_workflow, sys_config=setup_sys_config)
     mqtt_audit.create_audit()
     assert mqtt_audit.audit.current_status == WorkflowStatus.WAITING
+
+
+def test_iotdb_write_stays_pending_when_auto_review_is_enabled(
+    db_instance, sql_workflow, instance_tag, setup_sys_config
+):
+    """auto_review must not auto-approve IoTDB writes, while normal SQL still does."""
+    setup_sys_config.set("auto_review", True)
+    setup_sys_config.set("auto_review_db_type", "mysql,iotdb")
+    setup_sys_config.set("auto_review_tag", instance_tag.tag_code)
+    setup_sys_config.set("auto_review_regex", "^select")
+    setup_sys_config.set("auto_review_max_update_rows", 1000)
+    db_instance.instance_tag.add(instance_tag)
+    auth_group = Group.objects.create(name="iotdb_auto_review_group")
+    WorkflowAuditSetting.objects.create(
+        group_id=1,
+        group_name="g1",
+        workflow_type=WorkflowType.SQL_REVIEW,
+        audit_auth_groups=str(auth_group.id),
+    )
+
+    sql_workflow, sql_content = sql_workflow
+    sql_content.review_content = json.dumps(
+        [
+            {
+                "sql": "insert into my_table values (1)",
+                "affected_rows": 1,
+                "errlevel": 0,
+            }
+        ]
+    )
+    sql_content.save()
+    sql_audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+    sql_audit.create_audit()
+    assert sql_audit.audit.current_status == WorkflowStatus.PASSED
+
+    iotdb = Instance.objects.create(
+        instance_name="iotdb_write_ins",
+        type="master",
+        db_type="iotdb",
+        host="127.0.0.1",
+        port=6667,
+        user="root",
+        password="root",
+    )
+    iotdb.instance_tag.add(instance_tag)
+    iotdb_workflow = _make_workflow(
+        iotdb,
+        "INSERT INTO demo.sensor(time, x) VALUES (1, 1)",
+        json.dumps(
+            [
+                {
+                    "sql": "INSERT INTO demo.sensor(time, x) VALUES (1, 1)",
+                    "affected_rows": 0,
+                    "errlevel": 0,
+                }
+            ]
+        ),
+        db_name="demo",
+        syntax_type=2,
+    )
+    iotdb_audit = AuditV2(workflow=iotdb_workflow, sys_config=setup_sys_config)
+    iotdb_audit.create_audit()
+    assert iotdb_audit.audit.current_status == WorkflowStatus.WAITING
+    assert iotdb_audit.audit.audit_auth_groups == str(auth_group.id)
+
+
+def test_iotdb_auto_dml_level_does_not_skip_human_review(
+    db_instance, sql_workflow, setup_sys_config
+):
+    """IoTDB's placeholder affected_rows must not reduce audit levels."""
+    setup_sys_config.set("auto_review", False)
+    setup_sys_config.set("auto_dml_level", 1)
+    setup_sys_config.set("auto_dml_max_affected_rows", 10000)
+    auth_group = Group.objects.create(name="iotdb_auto_dml_group")
+    WorkflowAuditSetting.objects.create(
+        group_id=1,
+        group_name="g1",
+        workflow_type=WorkflowType.SQL_REVIEW,
+        audit_auth_groups=str(auth_group.id),
+    )
+
+    sql_workflow, sql_content = sql_workflow
+    sql_workflow.syntax_type = 2
+    sql_workflow.save()
+    sql_content.review_content = json.dumps(
+        [
+            {
+                "sql": "delete from my_table where id = 1",
+                "affected_rows": 0,
+                "errlevel": 0,
+            }
+        ]
+    )
+    sql_content.save()
+    sql_audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+    sql_audit.create_audit()
+    assert sql_audit.audit.current_status == WorkflowStatus.PASSED
+
+    iotdb = Instance.objects.create(
+        instance_name="iotdb_dml_ins",
+        type="master",
+        db_type="iotdb",
+        host="127.0.0.1",
+        port=6667,
+        user="root",
+        password="root",
+    )
+    iotdb_workflow = _make_workflow(
+        iotdb,
+        "DELETE FROM demo.sensor WHERE time = 1",
+        json.dumps(
+            [
+                {
+                    "sql": "DELETE FROM demo.sensor WHERE time = 1",
+                    "affected_rows": 0,
+                    "errlevel": 0,
+                }
+            ]
+        ),
+        db_name="demo",
+        syntax_type=2,
+    )
+    iotdb_audit = AuditV2(workflow=iotdb_workflow, sys_config=setup_sys_config)
+    iotdb_audit.create_audit()
+    assert iotdb_audit.audit.current_status == WorkflowStatus.WAITING
+    assert iotdb_audit.audit.audit_auth_groups == str(auth_group.id)
 
 
 def test_get_review_info(
@@ -1072,3 +1202,185 @@ class TestAuditExtra(TestCase):
             Audit.change_settings(
                 group_id=99999, workflow_type=1, audit_auth_groups="1,2"
             )
+
+
+@pytest.fixture
+def two_node_workflow(sql_workflow, resource_group, django_user_model):
+    """两级审批的 SQL 上线工单, 每个审批节点各有一名审批人"""
+    workflow, _ = sql_workflow
+    workflow.engineer = "submitter"
+    reviewers, groups = [], []
+    for name in ("node1", "node2"):
+        group = Group.objects.create(name=name)
+        user = django_user_model.objects.create(username=name, is_active=True)
+        user.groups.add(group)
+        user.resource_group.add(resource_group)
+        user.user_permissions.add(Permission.objects.get(codename="sql_review"))
+        groups.append(group)
+        reviewers.append(user)
+    nodes = [str(group.id) for group in groups]
+    workflow.audit_auth_groups = ",".join(nodes)
+    workflow.save()
+    audit = WorkflowAudit.objects.create(
+        group_id=workflow.group_id,
+        group_name=workflow.group_name,
+        workflow_id=workflow.id,
+        workflow_type=WorkflowType.SQL_REVIEW,
+        workflow_title=workflow.workflow_name,
+        audit_auth_groups=workflow.audit_auth_groups,
+        current_audit="-1",
+        next_audit="-1",
+        current_status=WorkflowStatus.PASSED,
+        create_user="submitter",
+    )
+    return workflow, audit, reviewers
+
+
+def _set_node(workflow, audit, status, current=None):
+    workflow.status = status
+    workflow.save()
+    if current is not None:
+        nodes = audit.audit_auth_groups.split(",")
+        audit.current_status = WorkflowStatus.WAITING
+        audit.current_audit = nodes[current]
+        audit.save()
+
+
+@pytest.mark.parametrize(
+    "status,current,expected",
+    [
+        # 审核已完成, 待执行: 所有审批节点均可终止
+        ("workflow_review_pass", None, [True, True]),
+        ("workflow_timingtask", None, [True, True]),
+        # 审核中: 已经过的和当前的审批节点可终止, 后续节点不可
+        ("workflow_manreviewing", 0, [True, False]),
+        ("workflow_manreviewing", 1, [True, True]),
+        # 已开始执行: 均不可终止
+        ("workflow_queuing", None, [False, False]),
+        ("workflow_executing", None, [False, False]),
+        ("workflow_finish", None, [False, False]),
+        ("workflow_exception", None, [False, False]),
+    ],
+)
+def test_reviewer_terminate_sql_workflow(two_node_workflow, status, current, expected):
+    workflow, audit, reviewers = two_node_workflow
+    _set_node(workflow, audit, status, current)
+    assert [can_cancel(user, workflow.id) for user in reviewers] == expected
+    auditor = AuditV2(workflow=workflow)
+    assert [
+        auditor.can_operate(WorkflowAction.REJECT, user, raise_exception=False)
+        for user in reviewers
+    ] == expected
+
+
+def test_passed_node_cannot_approve_again(two_node_workflow):
+    """已经过的节点只能终止, 不能代替当前节点审批"""
+    workflow, audit, (node1, node2) = two_node_workflow
+    _set_node(workflow, audit, "workflow_manreviewing", 1)
+    auditor = AuditV2(workflow=workflow)
+    assert not auditor.can_operate(WorkflowAction.PASS, node1, raise_exception=False)
+    assert auditor.can_operate(WorkflowAction.PASS, node2)
+
+
+@pytest.mark.parametrize("current", [None, 0])
+@pytest.mark.parametrize("missing", ["resource_group", "groups", "user_permissions"])
+def test_reviewer_terminate_requires_membership(two_node_workflow, missing, current):
+    """资源组、审批组、审核权限缺一不可, 即使同节点还有其他合格的审批人"""
+    workflow, audit, (node1, node2) = two_node_workflow
+    node2.groups.set(node1.groups.all())
+    status = "workflow_review_pass" if current is None else "workflow_manreviewing"
+    _set_node(workflow, audit, status, current)
+    getattr(node1, missing).clear()
+    node1 = User.objects.get(pk=node1.pk)
+    assert not can_cancel(node1, workflow.id)
+    assert can_cancel(node2, workflow.id)
+    with pytest.raises(AuditException):
+        AuditV2(workflow=workflow).operate(WorkflowAction.REJECT, node1, "test")
+
+
+def test_executor_outside_review_flow_cannot_terminate(
+    two_node_workflow, resource_group, normal_user
+):
+    """仅有执行权限的用户不在审批流内, 不展示也不允许终止"""
+    workflow, _, _ = two_node_workflow
+    workflow.status = "workflow_review_pass"
+    workflow.save()
+    normal_user.resource_group.add(resource_group)
+    normal_user.user_permissions.add(
+        *Permission.objects.filter(
+            codename__in=["sql_review", "sql_execute_for_resource_group"]
+        )
+    )
+    assert AuditV2(workflow=workflow).can_execute(normal_user)
+    assert not can_cancel(normal_user, workflow.id)
+
+
+def test_auto_passed_workflow_has_no_reviewer(two_node_workflow, super_user):
+    """无需审批的工单没有审批节点, 只有提交人和超级管理员可终止"""
+    workflow, audit, reviewers = two_node_workflow
+    workflow.status = "workflow_review_pass"
+    workflow.save()
+    audit.audit_auth_groups = ""
+    audit.save()
+    assert not any(can_cancel(user, workflow.id) for user in reviewers)
+    assert can_cancel(super_user, workflow.id)
+
+
+def test_passed_query_apply_cannot_be_rejected(
+    sql_query_apply, resource_group, normal_user, create_auth_group
+):
+    """查询权限通过后立即生效, 审批人不能再将申请改为拒绝"""
+    normal_user.groups.add(create_auth_group)
+    normal_user.resource_group.add(resource_group)
+    normal_user.user_permissions.add(Permission.objects.get(codename="query_review"))
+    WorkflowAudit.objects.create(
+        group_id=1,
+        group_name="some_name",
+        workflow_id=sql_query_apply.apply_id,
+        workflow_type=WorkflowType.QUERY,
+        workflow_title="t",
+        audit_auth_groups=str(create_auth_group.id),
+        current_audit="-1",
+        next_audit="-1",
+        current_status=WorkflowStatus.PASSED,
+        create_user="some_user",
+    )
+    with pytest.raises(AuditException):
+        AuditV2(workflow=sql_query_apply).operate(
+            WorkflowAction.REJECT, normal_user, "test"
+        )
+
+
+@pytest.mark.parametrize(
+    "status,endpoint,code",
+    [
+        ("workflow_review_pass", "cancellation", 200),
+        ("workflow_timingtask", "cancellation", 200),
+        ("workflow_finish", "cancellation", 403),
+        ("workflow_finish", "rejection", 400),
+    ],
+)
+def test_reviewer_terminate_approved_workflow_api(
+    two_node_workflow, mocker, status, endpoint, code
+):
+    """审批人通过接口终止已审核通过的工单, 已执行的工单不受影响"""
+    mocker.patch("sql_api.api_workflow_operations.async_task")
+    workflow, audit, (node1, _) = two_node_workflow
+    workflow.status = status
+    workflow.save()
+    client = APIClient()
+    client.force_authenticate(user=node1)
+    response = client.post(
+        f"/api/v1/sql-workflows/{audit.audit_id}/{endpoint}/",
+        {"cancel_remark": "暂不执行", "reject_remark": "暂不执行"},
+        format="json",
+    )
+    assert response.status_code == code, response.content
+    workflow.refresh_from_db()
+    audit.refresh_from_db()
+    if code == 200:
+        assert workflow.status == "workflow_abort"
+        assert audit.current_status == WorkflowStatus.REJECTED
+    else:
+        assert workflow.status == status
+        assert audit.current_status == WorkflowStatus.PASSED

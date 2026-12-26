@@ -65,11 +65,12 @@ class ExecuteCheck(views.APIView):
         instance = serializer.get_instance()
         # 交给engine进行检测
         try:
-            db_name = request.data["db_name"]
+            db_name = serializer.validated_data.get("db_name", "")
             check_engine = get_engine(instance=instance)
             db_name = check_engine.escape_string(db_name)
             check_result = check_engine.execute_check(
-                db_name=db_name, sql=request.data["full_sql"].strip()
+                db_name=db_name,
+                sql=serializer.validated_data["full_sql"].strip(),
             )
         except Exception as e:
             raise serializers.ValidationError({"errors": f"{e}"})
@@ -248,7 +249,7 @@ class AuditWorkflow(views.APIView):
         elif serializer.data["audit_type"] == "cancel":
             notify_config_key = "Cancel"
             success_message = "canceled"
-            if auditor.workflow.engineer == serializer.data["engineer"]:
+            if auditor.audit.create_user == serializer.data["engineer"]:
                 action = WorkflowAction.ABORT
             else:
                 raise serializers.ValidationError({"errors": _("用户无权操作此工单")})

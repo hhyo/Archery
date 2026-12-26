@@ -238,6 +238,10 @@ class AuditV2:
         # MQTT / RabbitMQ 上线仍等人审；SQL 工单继续走下面的规则。
         if self.workflow.instance.db_type in ("mqtt", "rabbitmq"):
             return False
+        # IoTDB 写入预检返回的 affected_rows 固定是 0，不是真实影响行数估计。
+        # 首版 IoTDB 写入仍走人工审批，不按 SQL 工单规则自动通过。
+        if self.workflow.instance.db_type == "iotdb":
+            return False
         auto_review_enabled = self.sys_config.get("auto_review", False)
         if not auto_review_enabled:
             return False
@@ -304,7 +308,12 @@ class AuditV2:
         # dml免审批的级数
         auto_dml_level = int(self.sys_config.get("auto_dml_level", 0))
         # 只对DML处理免审批级数
-        if getattr(self.workflow, "syntax_type", 0) == 2 and auto_dml_level > 0:
+        # IoTDB 的预检影响行数是占位 0，不能据其跳过人工审批级数。
+        if (
+            getattr(self.workflow, "syntax_type", 0) == 2
+            and auto_dml_level > 0
+            and self.workflow.instance.db_type != "iotdb"
+        ):
             dml_max_rows = int(self.sys_config.get("auto_dml_max_affected_rows", 10000))
             if self.all_affected_rows <= dml_max_rows:
                 n = auto_dml_level
@@ -475,6 +484,16 @@ class AuditV2:
             if not actor.has_perm(need_user_permission):
                 raise AuditException("用户无相关审批权限, 请合理配置权限")
 
+            if (
+                action == WorkflowAction.REJECT
+                and self.workflow_type == WorkflowType.SQL_REVIEW
+            ):
+                if not self._is_terminable_by_reviewer(actor):
+                    raise AuditException(
+                        "工单执行前, 仅已经过的和当前的审批节点可以终止工单, 且需在工单所属资源组内"
+                    )
+                return
+
             # 确认权限, 是否在当前权限组内
             try:
                 audit_auth_group = Group.objects.get(id=self.audit.current_audit)
@@ -513,6 +532,27 @@ class AuditV2:
             return
 
         raise AuditException(f"不支持的操作, 无法判断权限")
+
+    def _is_terminable_by_reviewer(self, actor: Users) -> bool:
+        """SQL 上线工单执行前, 已经过的和当前的审批节点均可终止工单"""
+        nodes = self.audit.audit_auth_groups.split(",")
+        if self.audit.current_status == WorkflowStatus.WAITING:
+            current = str(self.audit.current_audit)
+            if current not in nodes:
+                return False
+            nodes = nodes[: nodes.index(current) + 1]
+        elif self.workflow.status not in (
+            "workflow_review_pass",
+            "workflow_timingtask",
+        ):
+            return False
+        group_ids = [int(node) for node in nodes if node.isdecimal()]
+        return (
+            actor.groups.filter(id__in=group_ids).exists()
+            and actor.resource_group.filter(
+                group_id=self.resource_group_id, is_deleted=0
+            ).exists()
+        )
 
     def operate(
         self, action: WorkflowAction, actor: Users, remark: str

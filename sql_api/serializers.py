@@ -465,7 +465,11 @@ class MqQueryJobCreateSerializer(serializers.Serializer):
 
 class ExecuteCheckSerializer(serializers.Serializer):
     instance_id = serializers.IntegerField(label=pgettext_lazy("API form", "实例id"))
-    db_name = serializers.CharField(label=pgettext_lazy("API form", "数据库名"))
+    db_name = serializers.CharField(
+        label=pgettext_lazy("API form", "数据库名"),
+        required=False,
+        allow_blank=True,
+    )
     full_sql = serializers.CharField(label=pgettext_lazy("API form", "SQL内容"))
 
     def validate_instance_id(self, instance_id):
@@ -476,6 +480,12 @@ class ExecuteCheckSerializer(serializers.Serializer):
                 {"errors": _("不存在该实例：%(id)s") % {"id": instance_id}}
             )
         return instance_id
+
+    def validate(self, attrs):
+        instance = Instance.objects.get(pk=attrs["instance_id"])
+        if instance.db_type != "iotdb" and not attrs.get("db_name"):
+            raise serializers.ValidationError({"db_name": _("该字段不能为空。")})
+        return attrs
 
     def get_instance(self):
         return Instance.objects.get(pk=self.validated_data["instance_id"])
@@ -497,6 +507,13 @@ class ExecuteCheckResultSerializer(serializers.Serializer):
 
 
 class WorkflowSerializer(serializers.ModelSerializer):
+    db_name = serializers.CharField(
+        label=pgettext_lazy("API form", "数据库名"),
+        required=False,
+        allow_blank=True,
+        default="",
+        max_length=64,
+    )
     serializer_field_mapping = {
         **serializers.ModelSerializer.serializer_field_mapping,
         models.DateTimeField: ServerDateTimeField,
@@ -518,6 +535,16 @@ class WorkflowSerializer(serializers.ModelSerializer):
                 {"errors": _("不存在该资源组：%(id)s") % {"id": group_id}}
             )
         return group_id
+
+    def validate(self, attrs):
+        instance = attrs.get("instance")
+        if (
+            instance
+            and not attrs.get("db_name")
+            and (instance.db_type != "iotdb" or attrs.get("is_offline_export"))
+        ):
+            raise serializers.ValidationError({"db_name": _("该字段不能为空。")})
+        return attrs
 
     class Meta:
         model = SqlWorkflow
@@ -588,6 +615,8 @@ class WorkflowContentSerializer(serializers.ModelSerializer):
         sql_content = validated_data["sql_content"].strip()
         group = ResourceGroup.objects.get(pk=workflow_data["group_id"])
         engineer = workflow_data.get("engineer")
+        # 选填字段，未传时按SQL上线工单处理
+        is_offline_export = workflow_data.get("is_offline_export", 0)
 
         # 管理员可以指定提交人信息
         if self.context["request"].user.is_superuser and engineer:
@@ -602,9 +631,7 @@ class WorkflowContentSerializer(serializers.ModelSerializer):
             user = self.context["request"].user
 
         # 验证提交用户的组权限（用户是否在该组、该组是否有指定实例）
-        tag_codes = (
-            ["can_read"] if workflow_data["is_offline_export"] else ["can_write"]
-        )
+        tag_codes = ["can_read"] if is_offline_export else ["can_write"]
         try:
             user_instances(user, tag_codes=tag_codes).get(id=instance.id)
         except instance.DoesNotExist:
@@ -614,7 +641,7 @@ class WorkflowContentSerializer(serializers.ModelSerializer):
         try:
             check_engine = get_engine(instance=instance)
             sql_export = OffLineDownLoad()
-            if workflow_data["is_offline_export"]:
+            if is_offline_export:
                 instance.sql_content = sql_content
                 instance.selected_db_name = workflow_data["db_name"]
                 check_result = sql_export.pre_count_check(workflow=instance)
@@ -630,13 +657,11 @@ class WorkflowContentSerializer(serializers.ModelSerializer):
 
         # 未开启备份选项，并且engine支持备份，强制设置备份
         is_backup = (
-            False
-            if workflow_data["is_offline_export"]
-            else workflow_data.get("is_backup", False)
+            False if is_offline_export else workflow_data.get("is_backup", False)
         )
         sys_config = SysConfig()
         if not sys_config.get("enable_backup_switch") and check_engine.auto_backup:
-            if not workflow_data["is_offline_export"]:
+            if not is_offline_export:
                 is_backup = True
 
         workflow_data.update(
@@ -740,7 +765,6 @@ class WorkflowAuditListSerializer(serializers.ModelSerializer):
         model = WorkflowAudit
         exclude = [
             "group_id",
-            "workflow_id",
             "workflow_remark",
             "next_audit",
             "create_user",
