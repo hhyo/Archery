@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from sql.engines.clickhouse import ClickHouseEngine
+from sql.engines.clickhouse import ClickHouseEngine, _parse_insert_table
 from sql.engines.models import ResultSet, ReviewSet
 
 
@@ -336,3 +336,87 @@ def test_data_dictionary_helpers(mock_query, engine):
     )
     grouped = engine.get_group_tables_by_db("db")
     assert grouped["t"] == [["t1", "c1"], ["t2", ""]]
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        (
+            "INSERT INTO `aibet`.`track_event_detail` (`id`, `module_name`) "
+            "VALUES (1, 'x')",
+            "aibet.track_event_detail",
+        ),
+        ("insert into tb_test(name) values('nick');", "tb_test"),
+        ("insert into db.t select * from s", "db.t"),
+        ("insert into `tb` format Values", "tb"),
+        ("insert into t (a, b) with x as (select 1) select * from x", "t"),
+        ('insert into "db"."t" values(1)', "db.t"),
+        ("insert into t values(1)", "t"),
+        ("insert into t foo", None),
+        ("insert into t", None),
+        ("select 1", None),
+    ],
+)
+def test_parse_insert_table(sql, expected):
+    assert _parse_insert_table(sql) == expected
+
+
+def test_execute_check_insert_with_quoted_identifiers(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = (
+        "INSERT INTO `aibet`.`track_event_detail` (`id`, `module_name`) "
+        "VALUES (1, 'x');"
+    )
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ) as mock_get_table_engine:
+        result = engine.execute_check(db_name="aibet", sql=sql)
+
+    assert result.rows[0].errlevel == 0
+    mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
+
+
+def test_execute_check_insert_unqualified_table_uses_db_name(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ) as mock_get_table_engine:
+        result = engine.execute_check(
+            db_name="aibet", sql="INSERT INTO `track_event_detail` (`id`) VALUES (1);"
+        )
+
+    assert result.rows[0].errlevel == 0
+    mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
+
+
+def test_execute_check_insert_missing_table(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    with patch.object(engine, "get_table_engine", return_value={"status": 0}):
+        result = engine.execute_check(
+            db_name="aibet",
+            sql="INSERT INTO `aibet`.`missing` (`id`) VALUES (1);",
+        )
+
+    assert result.rows[0].errlevel == 2
+    assert result.rows[0].errormessage == "表 aibet.missing 不存在！"
+
+
+def test_execute_check_insert_invalid_syntax(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    with patch.object(engine, "get_table_engine") as mock_get_table_engine:
+        result = engine.execute_check(
+            db_name="aibet",
+            sql="INSERT INTO `aibet`.`t` (`id`) SELECT_ME (1);",
+        )
+
+    assert result.rows[0].errlevel == 2
+    assert result.rows[0].errormessage == "INSERT语法不正确！"
+    mock_get_table_engine.assert_not_called()

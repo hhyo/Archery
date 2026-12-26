@@ -34,6 +34,44 @@ logger = logging.getLogger("default")
 
 DEFAULT_HTTP_PORT = 8123
 
+# A ClickHouse identifier segment: backtick-, double-quote- or bare-quoted.
+_CK_IDENT = r"(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[A-Za-z_][0-9A-Za-z_]*)"
+
+# INSERT INTO [TABLE] db.t [(col, ...)] VALUES|FORMAT|SELECT|WITH ...
+# ClickHouse accepts backtick/double-quoted identifiers for the database and
+# table name, e.g. INSERT INTO `aibet`.`track_event`.`event` (`id`, ...).
+_INSERT_TARGET_RE = re.compile(
+    rf"^insert\s+into\s+(?:table\s+)?({_CK_IDENT}(?:\s*\.\s*{_CK_IDENT})?)"
+    r"(?:\s*\([^)]*\))?\s*(?:values|format|select|with)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _unquote_identifier(segment):
+    """Strip surrounding quotes from one ClickHouse identifier segment."""
+    segment = segment.strip()
+    if len(segment) >= 2 and segment[0] == segment[-1] and segment[0] in ('"', "`"):
+        quote = segment[0]
+        segment = segment[1:-1].replace(quote * 2, quote)
+    return segment
+
+
+def _parse_insert_table(statement):
+    """Return the normalized ``db.table`` (or ``table``) of an INSERT.
+
+    Returns ``None`` when *statement* is not a recognized INSERT statement.
+    Quoting is removed so the result can be passed to ``get_table_engine`` and
+    compared with the instance database name.
+    """
+    match = _INSERT_TARGET_RE.match(statement.strip())
+    if not match:
+        return None
+    raw_name = match.group(1)
+    segments = re.findall(_CK_IDENT, raw_name)
+    if not segments:
+        return None
+    return ".".join(_unquote_identifier(segment) for segment in segments)
+
 
 def get_client(**kwargs):
     """Indirection to clickhouse_connect.get_client for easier mocking."""
@@ -694,16 +732,8 @@ class ClickHouseEngine(EngineBase):
                     )
             # insert语句，explain无法正确判断，暂时只做表存在性检查与简单关键字匹配
             elif re.match(r"^insert", statement, re.M | re.IGNORECASE):
-                if re.match(
-                    r"^insert\s+into\s+([a-zA-Z_][0-9a-zA-Z_.]+)([\w\W]*?)(values|format|select)(\s+|\()",
-                    statement,
-                    re.M | re.IGNORECASE,
-                ):
-                    table_name = re.match(
-                        r"^insert\s+into\s+([a-zA-Z_][0-9a-zA-Z_.]+)([\w\W]*?)(values|format|select)(\s+|\()",
-                        statement,
-                        re.M | re.IGNORECASE,
-                    ).group(1)
+                table_name = _parse_insert_table(statement)
+                if table_name:
                     if "." not in table_name:
                         table_name = f"{db_name}.{table_name}"
                     table_exist = self.get_table_engine(table_name)["status"]
