@@ -886,6 +886,10 @@ msgid "搜索您要查询的表"
 msgstr "Search tables"
 
 #: sql/templates/sqlquery.html
+msgid "表较多，仅显示前 {limit} 张，请输入关键字搜索"
+msgstr "Only the first {limit} tables are shown. Type to search all tables."
+
+#: sql/templates/sqlquery.html
 msgid "查看表结构"
 msgstr "View table structure"
 
