@@ -967,11 +967,14 @@
             var number = Number(text);
             // 去掉小数末尾的 0 再比较，1.50 也算数值
             var canonical = /^-?\d+\.\d+$/.test(text) ? text.replace(/\.?0+$/, '') : text;
+            // 不带科学计数法的小数，如 0.00000012（JavaScript 会写成 1.2e-7）；
+            // Excel 最多显示 30 位小数，有效数字超出 30 位小数的不算，否则会显示成 0
+            var plainDecimal = /^-?(0|[1-9]\d*)\.\d+$/.test(text) && (canonical.split('.')[1] || '').length <= 30;
             // 有效数字：去掉指数、符号、小数点和前导零
             var digits = canonical.replace(/e.*$/, '').replace(/[-.]/g, '').replace(/^0+/, '');
             // 转成数值后不能还原的内容（前导零、千分位、百分比等）写成文本；
             // Excel 只保留 15 位有效数字，超过的整数和小数也写成文本
-            if (!isFinite(number) || String(number) !== canonical || digits.length > 15) {
+            if (!isFinite(number) || (!plainDecimal && String(number) !== canonical) || digits.length > 15) {
                 return '@';
             }
             if (/e/.test(text)) {

@@ -5,6 +5,7 @@ from django.contrib.auth.models import Permission
 from django.http import HttpRequest
 from django.utils.translation import override
 from datetime import datetime, date
+from decimal import Decimal
 from io import BytesIO
 import tempfile
 import os
@@ -583,6 +584,34 @@ class TestOfflineDownload(TestCase):
 
         # 清理
         os.unlink(temp_file.name)
+
+    def test_save_decimal_without_scientific_notation(self):
+        """
+        各种文本格式都按原小数位数导出 Decimal，不出现 0E-8
+        """
+        values = ["0.00000000", "0.00000012", "12345678901234567.89"]
+        result = [tuple(Decimal(value) for value in values)]
+        columns = ["a", "b", "c"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "export")
+
+            save_csv(path, result, columns)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(list(csv.reader(f))[1], values)
+
+            save_xml(path, result, columns)
+            cells = ET.parse(path).getroot().find("data/row")
+            self.assertEqual([cell.text for cell in cells], values)
+
+            save_sql(path, result, columns)
+            with open(path) as f:
+                self.assertIn(f"VALUES ({', '.join(values)});", f.read())
+
+            path += ".xlsx"
+            save_xlsx(path, result, columns)
+            row = pd.read_excel(path, dtype=str).iloc[0]
+            self.assertEqual(row.tolist(), values)
 
     def test_save_csv_special_chars(self):
         """
