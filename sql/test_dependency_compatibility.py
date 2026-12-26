@@ -166,3 +166,60 @@ def test_started_ssh_forwarder_is_closed_once_on_finalization(mocker):
     # Repeated cleanup must not try to stop a server that is already stopped.
     connection.__del__()
     forwarder.close.assert_called_once_with()
+
+
+def _generate_private_key_pem(key_type):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+    if key_type == "ed25519":
+        key = ed25519.Ed25519PrivateKey.generate()
+        key_format = serialization.PrivateFormat.OpenSSH
+    else:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        key_format = (
+            serialization.PrivateFormat.TraditionalOpenSSL
+            if key_type == "rsa_pkcs1"
+            else serialization.PrivateFormat.PKCS8
+        )
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        key_format,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+@pytest.mark.parametrize(
+    "key_type, expected_class",
+    [
+        ("ed25519", paramiko.Ed25519Key),
+        ("rsa_pkcs1", paramiko.RSAKey),
+        ("rsa_pkcs8", paramiko.RSAKey),
+    ],
+)
+def test_ssh_connection_supports_non_rsa_private_keys(mocker, key_type, expected_class):
+    from sql.utils.ssh_tunnel import SSHConnection
+
+    forwarder = mocker.Mock(is_alive=False, local_bind_port=12345)
+    forwarder.start.side_effect = lambda: setattr(forwarder, "is_alive", True)
+    forwarder.close.side_effect = lambda: setattr(forwarder, "is_alive", False)
+    forwarder_cls = mocker.patch(
+        "sql.utils.ssh_tunnel.SSHTunnelForwarder", return_value=forwarder
+    )
+
+    connection = SSHConnection(
+        "127.0.0.1",
+        3306,
+        "127.0.0.1",
+        22,
+        "test-only",
+        "",
+        _generate_private_key_pem(key_type),
+        "",
+    )
+
+    ssh_pkey = forwarder_cls.call_args.kwargs["ssh_pkey"]
+    assert isinstance(ssh_pkey, expected_class)
+    assert connection.get_ssh() == ("127.0.0.1", 12345)
+    connection.__del__()
+    assert forwarder.close.call_count == 1
