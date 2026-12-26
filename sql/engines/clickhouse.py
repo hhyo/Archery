@@ -56,6 +56,99 @@ _INSERT_TARGET_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# Output formats accepted in a trailing ``FORMAT <name>`` clause. Requiring a
+# known format name prevents identifier/keyword pairs such as the trailing
+# ``format DESC`` of ``SELECT 1 AS format ORDER BY format DESC`` from being
+# mistaken for a FORMAT clause.
+_CLICKHOUSE_FORMATS = frozenset(
+    name.lower()
+    for name in (
+        "Arrow",
+        "ArrowStream",
+        "Avro",
+        "BSON",
+        "BSONEachRow",
+        "CapnProto",
+        "CSV",
+        "CSVWithNames",
+        "CSVWithNamesAndTypes",
+        "CustomSeparated",
+        "CustomSeparatedIgnoreSpaces",
+        "CustomSeparatedIgnoreSpacesWithNames",
+        "CustomSeparatedIgnoreSpacesWithNamesAndTypes",
+        "CustomSeparatedWithNames",
+        "CustomSeparatedWithNamesAndTypes",
+        "GeoJSON",
+        "GeoJSONEachRow",
+        "GeoJSONStringsEachRow",
+        "HiveText",
+        "JSON",
+        "JSONAsObject",
+        "JSONAsString",
+        "JSONCompact",
+        "JSONCompactColumns",
+        "JSONCompactEachRow",
+        "JSONCompactEachRowWithNames",
+        "JSONCompactEachRowWithNamesAndTypes",
+        "JSONCompactEachRowWithProgress",
+        "JSONCompactStrings",
+        "JSONCompactStringsEachRow",
+        "JSONCompactStringsEachRowWithNames",
+        "JSONCompactStringsEachRowWithNamesAndTypes",
+        "JSONCompactStringsEachRowWithProgress",
+        "JSONEachRow",
+        "JSONEachRowWithProgress",
+        "JSONObjectEachRow",
+        "JSONStrings",
+        "JSONStringsEachRow",
+        "JSONStringsEachRowWithProgress",
+        "LinesAsString",
+        "Markdown",
+        "MsgPack",
+        "Native",
+        "Null",
+        "ODBCDriver2",
+        "ORC",
+        "Parquet",
+        "PostgreSQLWire",
+        "Pretty",
+        "PrettyCompact",
+        "PrettyCompactMonoBlock",
+        "PrettyCompactMonoBlockNoEscapes",
+        "PrettyCompactNoEscapes",
+        "PrettyMonoBlock",
+        "PrettyMonoBlockNoEscapes",
+        "PrettyNoEscapes",
+        "PrettySpace",
+        "PrettySpaceMonoBlock",
+        "PrettySpaceMonoBlockNoEscapes",
+        "PrettySpaceNoEscapes",
+        "Prometheus",
+        "Protobuf",
+        "ProtobufList",
+        "ProtobufSingle",
+        "RawBLOB",
+        "RowBinary",
+        "RowBinaryWithDefaults",
+        "RowBinaryWithNames",
+        "RowBinaryWithNamesAndTypes",
+        "SQLInsert",
+        "TabSeparated",
+        "TabSeparatedRaw",
+        "TabSeparatedRawWithNames",
+        "TabSeparatedRawWithNamesAndTypes",
+        "TabSeparatedWithNames",
+        "TabSeparatedWithNamesAndTypes",
+        "TSV",
+        "TSVRaw",
+        "TSVWithNames",
+        "TSVWithNamesAndTypes",
+        "Values",
+        "Vertical",
+        "XML",
+    )
+)
+
 
 def _unquote_identifier(segment):
     """Strip surrounding quotes from one ClickHouse identifier segment."""
@@ -172,8 +265,10 @@ def _strip_trailing_format_clause(sql):
 
     clickhouse-connect always requests and parses ClickHouse's native format
     itself. A user supplied FORMAT clause would make the server return another
-    wire format and break the client parser. Detection works on parsed tokens,
-    so FORMAT inside string literals, comments or identifiers is left alone.
+    wire format and break the client parser. Detection works on parsed tokens
+    and only accepts a known ClickHouse output format name, so FORMAT inside
+    string literals, comments, identifiers or ``ORDER BY format DESC`` stays
+    untouched.
     """
     tokens = _flatten_tokens(sql)
     if not tokens:
@@ -193,7 +288,7 @@ def _strip_trailing_format_clause(sql):
         return sql
     if name_token.ttype in String or name_token.ttype in Comment:
         return sql
-    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name_token.value):
+    if name_token.value.lower() not in _CLICKHOUSE_FORMATS:
         return sql
 
     start = tokens[format_index][1]
@@ -319,20 +414,23 @@ class ClickHouseEngine(EngineBase):
 
     @property
     def server_version(self):
+        """ClickHouse 服务端版本号，格式为 (major, minor, patch)。
+
+        版本号决定审核能力（如是否支持 EXPLAIN AST），查询失败时不能按旧版本
+        处理，否则审核检查会被静默跳过，因此这里直接抛出异常由上层感知。
+        """
         if self._server_version is not None:
             return self._server_version
-        try:
-            result = self.query(sql="SELECT version()")
-            if result.error or not result.rows:
-                return (0, 0, 0)
-            version_str = str(result.rows[0][0])
-            match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_str)
-            if not match:
-                return (0, 0, 0)
-            self._server_version = tuple(int(part) for part in match.groups())
-        except Exception as e:
-            logger.warning(f"ClickHouse获取版本失败: {e}")
-            return (0, 0, 0)
+        result = self.query(sql="SELECT version()")
+        if result.error:
+            raise RuntimeError(f"ClickHouse获取版本失败: {result.error}")
+        if not result.rows:
+            raise RuntimeError("ClickHouse获取版本失败: 版本查询未返回结果")
+        version_str = str(result.rows[0][0])
+        match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_str)
+        if not match:
+            raise RuntimeError(f"ClickHouse获取版本失败: 无法解析版本号 {version_str}")
+        self._server_version = tuple(int(part) for part in match.groups())
         return self._server_version
 
     def get_table_engine(self, tb_name):

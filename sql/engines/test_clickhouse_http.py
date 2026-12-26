@@ -146,24 +146,33 @@ def test_query_error(mock_get_client, engine):
     assert "Stack trace" not in rs.error
 
 
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("select 'FORMAT' as x, ';' as y;", "select 'FORMAT' as x, ';' as y"),
+        ("select 1 FORMAT JSON", "select 1"),
+        ("select 1 format TabSeparatedWithNamesAndTypes", "select 1"),
+        ("select 1 FORMAT PrettyCompactMonoBlock", "select 1"),
+        ("select 1 -- FORMAT JSON", "select 1 -- FORMAT JSON"),
+        # `format` is an identifier here and DESC is a sort keyword, not an
+        # output format: the clause must not be stripped.
+        (
+            "select 1 AS format ORDER BY format DESC",
+            "select 1 AS format ORDER BY format DESC",
+        ),
+        (
+            "select 1 AS format ORDER BY format DESC;",
+            "select 1 AS format ORDER BY format DESC",
+        ),
+        ("select format from t", "select format from t"),
+    ],
+)
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
-def test_query_format_clause_detection(mock_get_client, engine):
+def test_query_format_clause_detection(mock_get_client, engine, sql, expected):
     mock_client = mock_get_client.return_value
-    mock_client.query.return_value = _query_result([("FORMAT",)], columns=("x",))
-
-    engine.query(sql="select 'FORMAT' as x, ';' as y;")
-    args, _ = mock_client.query.call_args
-    assert args[0] == "select 'FORMAT' as x, ';' as y"
-
-    mock_client.query.reset_mock()
-    engine.query(sql="select 1 FORMAT JSON")
-    args, _ = mock_client.query.call_args
-    assert args[0] == "select 1"
-
-    mock_client.query.reset_mock()
-    engine.query(sql="select 1 -- FORMAT JSON")
-    args, _ = mock_client.query.call_args
-    assert args[0] == "select 1 -- FORMAT JSON"
+    mock_client.query.return_value = _query_result([], columns=())
+    engine.query(sql=sql)
+    assert mock_client.query.call_args.args[0] == expected
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
@@ -276,6 +285,40 @@ def test_execute_workflow_fail_stop(mock_get_client, engine):
 def test_server_version(mock_query, engine):
     mock_query.return_value = ResultSet(rows=[("ClickHouse 21.8.3.44",)])
     assert engine.server_version == (21, 8, 3)
+
+
+@patch.object(ClickHouseEngine, "query")
+def test_server_version_query_error_raises(mock_query, engine):
+    result = ResultSet()
+    result.error = "Code: 516. Authentication failed"
+    mock_query.return_value = result
+
+    with pytest.raises(RuntimeError, match="Authentication failed"):
+        _ = engine.server_version
+    assert engine._server_version is None
+
+
+@patch.object(ClickHouseEngine, "query")
+def test_server_version_empty_rows_raises(mock_query, engine):
+    mock_query.return_value = ResultSet(rows=[])
+    with pytest.raises(RuntimeError):
+        _ = engine.server_version
+    assert engine._server_version is None
+
+
+@patch.object(ClickHouseEngine, "query")
+def test_execute_check_propagates_server_version_failure(mock_query, engine):
+    result = ResultSet()
+    result.error = "connection refused"
+    mock_query.return_value = result
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+
+    with pytest.raises(RuntimeError, match="connection refused"):
+        engine.execute_check(
+            db_name="db",
+            sql="CREATE TABLE t (id Int32) ENGINE = MergeTree ORDER BY id;",
+        )
 
 
 @patch.object(ClickHouseEngine, "query")

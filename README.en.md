@@ -103,7 +103,7 @@ Dependencies
 - MongoDB connector: [pymongo](https://github.com/mongodb/mongo-python-driver) (requires MongoDB 4.4 or newer)
 - Phoenix connector: [phoenixdb](https://github.com/lalinsky/python-phoenixdb)
 - ODPS connector: [pyodps](https://github.com/aliyun/aliyun-odps-python-sdk)
-- ClickHouse connector: [clickhouse-driver](https://github.com/mymarilyn/clickhouse-driver)
+- ClickHouse connector: [clickhouse-connect](https://github.com/ClickHouse/clickhouse-connect)
 - TDengine connector: [tdengine-driver](https://github.com/taosdata/taos-connector-python)
 - MQTT connector: [paho-mqtt](https://github.com/eclipse/paho.mqtt.python)
 - RabbitMQ connector: [pika](https://github.com/pika/pika)
