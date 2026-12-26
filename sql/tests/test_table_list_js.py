@@ -30,4 +30,4 @@ def test_table_list_scenarios():
     results = json.loads(proc.stdout)
     failed = [f"{r['name']}\n{r['error']}" for r in results if not r["ok"]]
     assert not failed, "\n\n".join(failed)
-    assert len(results) >= 7
+    assert len(results) >= 9

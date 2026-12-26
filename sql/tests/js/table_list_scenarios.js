@@ -44,9 +44,30 @@ const scenarios = {
     },
     'tables of the previous database are forgotten'() {
         const list = listOf(many);
-        list.set([]);
+        list.begin();
         assert.strictEqual(list.has('Biz_00001'), false);
         assert.deepStrictEqual(list.pick(''), {names: [], truncated: false});
+    },
+    'A -> B -> A: a late reply to the first A is ignored'() {
+        const list = createTableList(1000);
+        const send = () => list.begin()((names) => list.set(names));
+        const [firstA, b, secondA] = [send(), send(), send()];
+        b(['b_table']);
+        assert.deepStrictEqual(list.pick('').names, []);
+        secondA(['a_new']);
+        firstA(['a_old']);
+        assert.deepStrictEqual(list.pick('').names, ['a_new']);
+    },
+    'only the last request runs its callbacks, with their arguments'() {
+        const list = createTableList(1000);
+        const calls = [];
+        const log = (...args) => calls.push(args);
+        const older = list.begin()(log);
+        const latest = list.begin();
+        older('older', 'error');
+        latest(log)('latest', 'success');
+        latest(log)('latest', 'complete');
+        assert.deepStrictEqual(calls, [['latest', 'success'], ['latest', 'complete']]);
     },
 };
 

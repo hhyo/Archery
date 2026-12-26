@@ -2032,6 +2032,7 @@
                 return;
             }
             optgroup_control(true);
+            table_list.begin(); // 忽略上一个实例还没返回的表名请求
             $("#db_name").empty();
             $('#db_name').selectpicker('render');
             $('#db_name').selectpicker('refresh');
@@ -2128,7 +2129,7 @@
         $("#db_name").change(function () {
             // 清空表名列表
             tb_name_list = [];
-            table_list.set([]);
+            var if_latest = table_list.begin();
             var db_name = $("#db_name").val();
             if (!db_name) {
                 return;
@@ -2155,7 +2156,7 @@
                     db_name: $("#db_name").val(),
                     resource_type: resource_type
                 },
-                complete: function () {
+                complete: if_latest(function () {
                     if (optgroup === "PgSQL" || optgroup === "GaussDB") {
                         //获取schema
                         $("#div-schema_name").show();
@@ -2164,8 +2165,8 @@
                             $("#schema_name").selectpicker().trigger("change");
                         }
                     }
-                },
-                success: function (data) {
+                }),
+                success: if_latest(function (data) {
                     if (data.status === 0) {
                         var result = data.data;
                         if (resource_type === "table") {
@@ -2191,10 +2192,10 @@
                     } else {
                         alert(data.msg);
                     }
-                },
-                error: function (XMLHttpRequest, textStatus, errorThrown) {
+                }),
+                error: if_latest(function (XMLHttpRequest, textStatus, errorThrown) {
                     alert(errorThrown);
-                }
+                })
             });
         });
 
@@ -2202,7 +2203,7 @@
         $("#schema_name").change(function () {
             // 清空表名列表
             tb_name_list = [];
-            table_list.set([]);
+            var if_latest = table_list.begin();
             $("#table_name").empty();
             $('#table_name').selectpicker('render');
             $('#table_name').selectpicker('refresh');
@@ -2220,7 +2221,7 @@
                 complete: function () {
                     $("#schema_name").attr('disabled', false);
                 },
-                success: function (data) {
+                success: if_latest(function (data) {
                     if (data.status === 0) {
                         var result = data.data;
                         table_list.set(result);
@@ -2230,10 +2231,10 @@
                     } else {
                         alert(data.msg);
                     }
-                },
-                error: function (XMLHttpRequest, textStatus, errorThrown) {
+                }),
+                error: if_latest(function (XMLHttpRequest, textStatus, errorThrown) {
                     alert(errorThrown);
-                }
+                })
             });
         });
 

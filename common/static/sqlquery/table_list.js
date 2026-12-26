@@ -16,7 +16,21 @@
 
     function createTableList(limit) {
         var names = [];
+        var latest = 0;
         return {
+            // 切换实例、数据库或模式时调用：清空表名，并返回包装回调的函数。
+            // 再次调用后，之前包装的回调不再执行，较晚返回的旧请求不会覆盖当前列表
+            begin: function () {
+                var request = ++latest;
+                names = [];
+                return function (callback) {
+                    return function () {
+                        if (request === latest) {
+                            return callback.apply(this, arguments);
+                        }
+                    };
+                };
+            },
             set: function (list) { names = list || []; },
             has: function (name) { return names.indexOf(name) !== -1; },
             isLarge: function () { return names.length > limit; },
