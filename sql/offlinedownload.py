@@ -28,6 +28,7 @@ from sql.storage import DynamicStorage
 from sql.utils.sql_review import can_view
 from sql.engines import get_engine
 from common.config import SysConfig
+from common.utils.extend_json_encoder import plain_decimal
 
 logger = logging.getLogger("default")
 
@@ -473,7 +474,9 @@ def save_csv(file_path, result, columns):
             csv_writer.writerow(columns)
 
         for row in result:
-            csv_row = ["null" if value is None else value for value in row]
+            csv_row = [
+                "null" if value is None else plain_decimal(value) for value in row
+            ]
             csv_writer.writerow(csv_row)
 
 
@@ -517,7 +520,7 @@ def save_xml(file_path, result, columns):
                 elif isinstance(value, (datetime.date, datetime.datetime)):
                     text = value.isoformat()
                 else:
-                    text = escape(str(value))
+                    text = escape(str(plain_decimal(value)))
                 f.write(f"      <column-{col_idx}>{text}</column-{col_idx}>\n")
             f.write("    </row>\n")
         f.write("  </data>\n")
@@ -536,7 +539,11 @@ def save_xlsx(file_path, result, columns):
         def generate_rows():
             for row in result:
                 yield [
-                    str(value) if value is not None and value != "NULL" else ""
+                    (
+                        str(plain_decimal(value))
+                        if value is not None and value != "NULL"
+                        else ""
+                    )
                     for value in row
                 ]
 
@@ -572,7 +579,11 @@ def save_sql(file_path, result, columns):
                         if isinstance(value, str)
                         or isinstance(value, datetime.date)
                         or isinstance(value, datetime.datetime)
-                        else "NULL" if value is None or value == "" else str(value)
+                        else (
+                            "NULL"
+                            if value is None or value == ""
+                            else str(plain_decimal(value))
+                        )
                     )
                     for value in row
                 ]

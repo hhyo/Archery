@@ -479,6 +479,7 @@
     <script src="{% static 'ace/snippets/mysql.js' %}"></script>
     <script src="{% static 'ace/ace-init.js' %}"></script>
     <script src="{% static 'sqlquery/mq_query.js' %}"></script>
+    <script src="{% static 'sqlquery/table_list.js' %}"></script>
     <script src="{% static 'bootstrap-table/export-libs/FileSaver/FileSaver.min.js' %}"></script>
     <script src="{% static 'bootstrap-table/export-libs/js-xlsx/xlsx.core.min.js' %}"></script>
     <script src="{% static 'bootstrap-table/js/bootstrap-table-export.min.js' %}"></script>
@@ -967,11 +968,14 @@
             var number = Number(text);
             // 去掉小数末尾的 0 再比较，1.50 也算数值
             var canonical = /^-?\d+\.\d+$/.test(text) ? text.replace(/\.?0+$/, '') : text;
+            // 不带科学计数法的小数，如 0.00000012（JavaScript 会写成 1.2e-7）；
+            // Excel 最多显示 30 位小数，有效数字超出 30 位小数的不算，否则会显示成 0
+            var plainDecimal = /^-?(0|[1-9]\d*)\.\d+$/.test(text) && (canonical.split('.')[1] || '').length <= 30;
             // 有效数字：去掉指数、符号、小数点和前导零
             var digits = canonical.replace(/e.*$/, '').replace(/[-.]/g, '').replace(/^0+/, '');
             // 转成数值后不能还原的内容（前导零、千分位、百分比等）写成文本；
             // Excel 只保留 15 位有效数字，超过的整数和小数也写成文本
-            if (!isFinite(number) || String(number) !== canonical || digits.length > 15) {
+            if (!isFinite(number) || (!plainDecimal && String(number) !== canonical) || digits.length > 15) {
                 return '@';
             }
             if (/e/.test(text)) {
@@ -1856,6 +1860,9 @@
     <script>
         // 全局参数，记录已选择的表名列表
         var tb_name_list = [];
+        // 当前库的全部表名；表很多时下拉框只放前 1000 张，见 table_list.js
+        var TABLE_OPTION_LIMIT = 1000;
+        var table_list = ArcheryTableList.createTableList(TABLE_OPTION_LIMIT);
 
         // 提取SQL中的动态参数 ${varname}
         function extractDynamicParams(sql) {
@@ -2025,6 +2032,7 @@
                 return;
             }
             optgroup_control(true);
+            table_list.begin(); // 忽略上一个实例还没返回的表名请求
             $("#db_name").empty();
             $('#db_name').selectpicker('render');
             $('#db_name').selectpicker('refresh');
@@ -2077,9 +2085,51 @@
         }
 
         //数据库变更获取表/模式名称
+        // 按搜索词重建表名选项；query 为空时显示前 TABLE_OPTION_LIMIT 张
+        function render_table_options(query, current) {
+            var select = document.getElementById('table_name');
+            var is_tdengine = $('#instance_name :selected').parent().attr('label') === 'TDengine';
+            var picked = table_list.pick(query, current);
+            var fragment = document.createDocumentFragment();
+            if (picked.truncated) {
+                var hint = new Option('{% translate "表较多，仅显示前 {limit} 张，请输入关键字搜索"|escapejs %}'.replace('{limit}', TABLE_OPTION_LIMIT), 'is-empty');
+                hint.disabled = true;
+                hint.setAttribute('data-tokens', query); // 搜索时也保留这条提示
+                fragment.appendChild(hint);
+            }
+            picked.names.forEach(function (name) {
+                var option = new Option(name, name);
+                if (is_tdengine && (name === "普通表" || name === "超级表")) {
+                    option = new Option(name + ':', 'is-empty');
+                    option.disabled = true;
+                }
+                option.selected = name === current;
+                fragment.appendChild(option);
+            });
+            // 保留“查看集合字段:”和 selectpicker 自己的标题选项
+            $(select).children('[data-table-option]').remove();
+            $(fragment).children().attr('data-table-option', '');
+            select.appendChild(fragment);
+            $(select).selectpicker('refresh');
+        }
+
+        // 表很多时，搜索查的是全部表名，而不只是下拉框里已有的选项
+        $('#div-table_name').on('input', '.bs-searchbox input', function () {
+            if (table_list.isLarge()) {
+                render_table_options($(this).val(), $('#table_name').val());
+                $(this).trigger('propertychange'); // 让 selectpicker 按搜索词重新显示
+            }
+        });
+        $('#table_name').on('hidden.bs.select', function () {
+            if (table_list.isLarge()) {
+                render_table_options('', $(this).val());
+            }
+        });
+
         $("#db_name").change(function () {
             // 清空表名列表
             tb_name_list = [];
+            var if_latest = table_list.begin();
             var db_name = $("#db_name").val();
             if (!db_name) {
                 return;
@@ -2106,7 +2156,7 @@
                     db_name: $("#db_name").val(),
                     resource_type: resource_type
                 },
-                complete: function () {
+                complete: if_latest(function () {
                     if (optgroup === "PgSQL" || optgroup === "GaussDB") {
                         //获取schema
                         $("#div-schema_name").show();
@@ -2115,24 +2165,16 @@
                             $("#schema_name").selectpicker().trigger("change");
                         }
                     }
-                },
-                success: function (data) {
+                }),
+                success: if_latest(function (data) {
                     if (data.status === 0) {
                         var result = data.data;
                         if (resource_type === "table") {
                             if (optgroup == 'Mongo') {
                                 $("#table_name").prepend("<option value=\"is-empty\" disabled=\"\" selected=\"selected\">{% translate "查看集合字段:"|escapejs %}</option>")
                             }
-                            for (var i = 0; i < result.length; i++) {
-                                if (optgroup == 'TDengine' && (result[i] === "普通表" || result[i] === "超级表")) {
-                                    var name = "<option value=\"is-empty\" disabled=\"\">" + result[i] + ":</option>";
-                                } else {
-                                    var name = "<option>" + result[i] + "</option>";
-                                }
-                                $("#table_name").append(name);
-                            }
-                            $('#table_name').selectpicker('render');
-                            $('#table_name').selectpicker('refresh');
+                            table_list.set(result);
+                            render_table_options('');
                             //自动补全提示
                             $("#schema_name").val('');
                             setTablesCompleteData(result)
@@ -2150,10 +2192,10 @@
                     } else {
                         alert(data.msg);
                     }
-                },
-                error: function (XMLHttpRequest, textStatus, errorThrown) {
+                }),
+                error: if_latest(function (XMLHttpRequest, textStatus, errorThrown) {
                     alert(errorThrown);
-                }
+                })
             });
         });
 
@@ -2161,6 +2203,7 @@
         $("#schema_name").change(function () {
             // 清空表名列表
             tb_name_list = [];
+            var if_latest = table_list.begin();
             $("#table_name").empty();
             $('#table_name').selectpicker('render');
             $('#table_name').selectpicker('refresh');
@@ -2178,24 +2221,20 @@
                 complete: function () {
                     $("#schema_name").attr('disabled', false);
                 },
-                success: function (data) {
+                success: if_latest(function (data) {
                     if (data.status === 0) {
                         var result = data.data;
-                        for (var i = 0; i < result.length; i++) {
-                            var name = "<option>" + result[i] + "</option>";
-                            $("#table_name").append(name);
-                        }
-                        $('#table_name').selectpicker('render');
-                        $('#table_name').selectpicker('refresh');
+                        table_list.set(result);
+                        render_table_options('');
                         //自动补全提示
                         setTablesCompleteData(result)
                     } else {
                         alert(data.msg);
                     }
-                },
-                error: function (XMLHttpRequest, textStatus, errorThrown) {
+                }),
+                error: if_latest(function (XMLHttpRequest, textStatus, errorThrown) {
                     alert(errorThrown);
-                }
+                })
             });
         });
 
@@ -2483,11 +2522,12 @@
             if (!tableName) { return; }
 
             // 步骤 3：等待 #table_name 出现目标表后自动选中（FR-013）
+            // 目标表可能不在下拉框的前 1000 张里，所以查完整的表名列表
             var tableSelect = document.getElementById('table_name');
             await new Promise(function (resolve) {
                 var observer = new MutationObserver(function (mutations, obs) {
                     if (myVersion !== _fillVersion) { obs.disconnect(); resolve(); return; }
-                    if (Array.from(tableSelect.options).some(function (opt) { return opt.value === tableName; })) {
+                    if (table_list.has(tableName)) {
                         obs.disconnect();
                         resolve();
                     }
@@ -2496,8 +2536,7 @@
             });
             if (myVersion !== _fillVersion) { return; }
 
-            $('#table_name').selectpicker('val', tableName);
-            $('#table_name').selectpicker('refresh');
+            render_table_options('', tableName);
             $('#table_name').selectpicker().trigger('change');
         });
 
