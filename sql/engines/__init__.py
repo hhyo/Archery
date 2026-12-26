@@ -33,7 +33,7 @@ class EngineBase:
             if self.instance.tunnel:
                 self.ssh = SSHConnection(
                     self.host,
-                    self.port,
+                    self.get_tunnel_remote_port(),
                     instance.tunnel.host,
                     instance.tunnel.port,
                     instance.tunnel.user,
@@ -42,6 +42,10 @@ class EngineBase:
                     instance.tunnel.pkey_password,
                 )
                 self.host, self.port = self.ssh.get_ssh()
+
+    def get_tunnel_remote_port(self):
+        """获取SSH隧道映射的远端端口，默认使用实例端口，子类可重写"""
+        return self.port
 
     def __del__(self):
         if hasattr(self, "ssh"):

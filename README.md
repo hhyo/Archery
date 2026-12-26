@@ -100,7 +100,7 @@ pytest -q sql common sql_api
 - MongoDB Connector [pymongo](https://github.com/mongodb/mongo-python-driver)（需要 MongoDB 4.4 或更高版本）
 - Phoenix Connector [phoenixdb](https://github.com/lalinsky/python-phoenixdb)
 - ODPS Connector [pyodps](https://github.com/aliyun/aliyun-odps-python-sdk)
-- ClickHouse Connector [clickhouse-driver](https://github.com/mymarilyn/clickhouse-driver)
+- ClickHouse Connector [clickhouse-connect](https://github.com/ClickHouse/clickhouse-connect)
 - TDengine Connector [tdengine-driver](https://github.com/taosdata/taos-connector-python)
 - MQTT Connector [paho-mqtt](https://github.com/eclipse/paho.mqtt.python)
 - RabbitMQ Connector [pika](https://github.com/pika/pika)

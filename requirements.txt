@@ -28,7 +28,7 @@ pycryptodome==3.19.1
 pyodps==0.*
 numpy==2.*
 pandas==3.*
-clickhouse-driver==0.*
+clickhouse-connect>=0.7.0
 djangorestframework>=3.14.0
 djangorestframework-simplejwt==5.5.1
 django-filter>=22.1

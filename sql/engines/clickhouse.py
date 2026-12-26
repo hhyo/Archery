@@ -1,47 +1,247 @@
 from django.utils.translation import gettext as _
 
 # -*- coding: UTF-8 -*-
-from clickhouse_driver import connect
-from clickhouse_driver.util.escape import escape_chars_map
+"""ClickHouse engine backed by the HTTP protocol client ``clickhouse-connect``.
+
+The native TCP driver (``clickhouse-driver``) is no longer maintained and only
+supports ClickHouse up to roughly v20.10. ClickHouse Connect is the official
+HTTP client and keeps working with newer ClickHouse versions because the HTTP
+interface is protocol-version independent.
+
+HTTP port resolution:
+- Normal instances use the SysConfig ``ck_http_port`` (default 8123), so
+  existing instances configured with the native port (9000) keep working.
+- When an SSH tunnel is configured Archery rewrites ``self.host``/``self.port``
+  to the local forwarded endpoint; in that case the local forwarded port must
+  be used instead of the global HTTP port.
+"""
+
+import logging
+import math
+import re
+
+import clickhouse_connect
+import sqlparse
+from sqlparse.tokens import Comment, Punctuation, String
+
 from sql.utils.sql_utils import get_syntax_type
 from .models import ResultSet, ReviewResult, ReviewSet
 from common.utils.timer import FuncTimer
 from common.config import SysConfig
 from . import EngineBase
-import sqlparse
-import logging
-import re
 
 logger = logging.getLogger("default")
+
+DEFAULT_HTTP_PORT = 8123
+
+
+def get_client(**kwargs):
+    """Indirection to clickhouse_connect.get_client for easier mocking."""
+    return clickhouse_connect.get_client(**kwargs)
+
+
+def _format_error(error):
+    """Normalize exception text for display in the query result."""
+    message = str(error).split("Stack trace")[0].strip()
+    return message or error.__class__.__name__
+
+
+def _flatten_tokens(sql):
+    """Return ``[(token, start, end), ...]`` covering *sql* in order.
+
+    Returns ``None`` when sqlparse cannot parse the input so callers can fall
+    back to plain string handling.
+    """
+    try:
+        statements = sqlparse.parse(sql or "")
+    except Exception:
+        return None
+    tokens = []
+    offset = 0
+    for statement in statements:
+        for token in statement.flatten():
+            value = token.value
+            start = offset
+            offset += len(value)
+            tokens.append((token, start, offset))
+    return tokens
+
+
+def _meaningful_indices(tokens):
+    """Token indices ignoring whitespace and SQL comments."""
+    indices = []
+    for index, (token, _, _) in enumerate(tokens):
+        if token.is_whitespace:
+            continue
+        if token.ttype in Comment:
+            continue
+        indices.append(index)
+    return indices
+
+
+def _strip_trailing_semicolons(sql):
+    """Remove trailing statement terminators without touching quotes/comments."""
+    sql = sql or ""
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        return sql.strip()
+    meaningful = _meaningful_indices(tokens)
+    if not meaningful:
+        return sql.strip()
+
+    remove = set()
+    position = len(meaningful) - 1
+    while position >= 0:
+        token_index = meaningful[position]
+        token = tokens[token_index][0]
+        if token.ttype == Punctuation and token.value == ";":
+            remove.add(token_index)
+            position -= 1
+        else:
+            break
+    if not remove:
+        return sql.strip()
+    return "".join(
+        token.value for index, (token, _, _) in enumerate(tokens) if index not in remove
+    ).strip()
+
+
+def _strip_trailing_format_clause(sql):
+    """Remove a genuine top-level ``FORMAT <format>`` suffix from a query.
+
+    clickhouse-connect always requests and parses ClickHouse's native format
+    itself. A user supplied FORMAT clause would make the server return another
+    wire format and break the client parser. Detection works on parsed tokens,
+    so FORMAT inside string literals, comments or identifiers is left alone.
+    """
+    tokens = _flatten_tokens(sql)
+    if not tokens:
+        return sql
+    meaningful = _meaningful_indices(tokens)
+    if len(meaningful) < 2:
+        return sql
+
+    format_index = meaningful[-2]
+    name_index = meaningful[-1]
+    format_token = tokens[format_index][0]
+    name_token = tokens[name_index][0]
+
+    if format_token.ttype in String:
+        return sql
+    if format_token.value.upper() != "FORMAT":
+        return sql
+    if name_token.ttype in String or name_token.ttype in Comment:
+        return sql
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name_token.value):
+        return sql
+
+    start = tokens[format_index][1]
+    end = tokens[name_index][2]
+    return (sql[:start] + sql[end:]).strip()
+
+
+def _split_statements(sql):
+    """Split SQL into executable statements, ignoring empty/comment-only ones."""
+    if not sql:
+        return []
+    try:
+        raw_statements = sqlparse.split(sql)
+    except Exception:
+        raw_statements = [sql]
+    statements = []
+    for raw_statement in raw_statements:
+        statement = _strip_trailing_semicolons(raw_statement)
+        if not statement:
+            continue
+        tokens = _flatten_tokens(statement)
+        if tokens is not None and not _meaningful_indices(tokens):
+            continue
+        statements.append(statement)
+    return statements
+
+
+def _split_body_and_tail(sql):
+    """Split a statement into its body and trailing terminators/comments.
+
+    The returned ``tail`` contains trailing semicolons, whitespace and comments
+    only; comments appearing before the last meaningful token stay in ``body``.
+    """
+    tokens = _flatten_tokens(sql or "")
+    if not tokens:
+        return (sql or "").strip(), ""
+    meaningful = [
+        index
+        for index in _meaningful_indices(tokens)
+        if not (tokens[index][0].ttype == Punctuation and tokens[index][0].value == ";")
+    ]
+    if not meaningful:
+        return "", (sql or "").strip()
+    end = tokens[meaningful[-1]][2]
+    return (sql or "")[:end].strip(), (sql or "")[end:].strip()
+
+
+def _first_keyword(sql):
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        match = re.match(r"\s*([A-Za-z_]+)", sql or "")
+        return match.group(1).upper() if match else ""
+    for index in _meaningful_indices(tokens):
+        value = tokens[index][0].value
+        if value:
+            return value.upper()
+    return ""
 
 
 class ClickHouseEngine(EngineBase):
     test_query = "SELECT 1"
 
     def __init__(self, instance=None):
-        super(ClickHouseEngine, self).__init__(instance=instance)
         self.config = SysConfig()
+        self.http_port = self._read_http_port()
+        super(ClickHouseEngine, self).__init__(instance=instance)
+        self._server_version = None
+
+    def get_tunnel_remote_port(self):
+        # The SSH tunnel must forward to the ClickHouse HTTP port, not to the
+        # native TCP port stored in instance.port.
+        return self.http_port
+
+    def _read_http_port(self):
+        try:
+            port = int(self.config.get("ck_http_port", DEFAULT_HTTP_PORT))
+            return port if port > 0 else DEFAULT_HTTP_PORT
+        except Exception:
+            return DEFAULT_HTTP_PORT
+
+    @property
+    def _connect_host(self):
+        host = self.host or ""
+        if "," in host:
+            host = host.split(",")[0].strip()
+        return host
+
+    @property
+    def _connect_port(self):
+        # EngineBase redirects self.host/self.port to the local SSH tunnel
+        # endpoint when instance.tunnel is configured. Using the global HTTP
+        # port there would bypass the tunnel.
+        if getattr(self, "instance", None) and getattr(self.instance, "tunnel", None):
+            return int(self.port)
+        return int(self.http_port)
 
     def get_connection(self, db_name=None):
         if self.conn:
             return self.conn
+        connect_kwargs = {
+            "host": self._connect_host,
+            "port": self._connect_port,
+            "username": self.user,
+            "password": self.password,
+            "connect_timeout": 10,
+        }
         if db_name:
-            self.conn = connect(
-                host=self.host,
-                port=self.port,
-                user=self.user,
-                password=self.password,
-                database=db_name,
-                connect_timeout=10,
-            )
-        else:
-            self.conn = connect(
-                host=self.host,
-                port=self.port,
-                user=self.user,
-                password=self.password,
-                connect_timeout=10,
-            )
+            connect_kwargs["database"] = db_name
+        self.conn = get_client(**connect_kwargs)
         return self.conn
 
     name = "ClickHouse"
@@ -49,7 +249,7 @@ class ClickHouseEngine(EngineBase):
 
     def escape_string(self, value: str) -> str:
         """字符串参数转义"""
-        return "%s" % "".join(escape_chars_map.get(c, c) for c in value)
+        return value.replace("\\", "\\\\").replace("'", "\\'")
 
     @property
     def auto_backup(self):
@@ -58,21 +258,35 @@ class ClickHouseEngine(EngineBase):
 
     @property
     def server_version(self):
-        sql = "select value from system.build_options where name = 'VERSION_FULL';"
-        result = self.query(sql=sql)
-        version = result.rows[0][0].split(" ")[1]
-        return tuple([int(n) for n in version.split(".")[:3]])
+        if self._server_version is not None:
+            return self._server_version
+        try:
+            result = self.query(sql="SELECT version()")
+            if result.error or not result.rows:
+                return (0, 0, 0)
+            version_str = str(result.rows[0][0])
+            match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_str)
+            if not match:
+                return (0, 0, 0)
+            self._server_version = tuple(int(part) for part in match.groups())
+        except Exception as e:
+            logger.warning(f"ClickHouse获取版本失败: {e}")
+            return (0, 0, 0)
+        return self._server_version
 
     def get_table_engine(self, tb_name):
         """获取某个table的engine type"""
-        db, tb = tb_name.split(".")
-        sql = f"""select engine from system.tables where database=%(db)s and name=%(tb)s"""
-        query_result = self.query(sql=sql, parameters={"db": db, "tb": tb})
-        if query_result.rows:
-            result = {"status": 1, "engine": query_result.rows[0][0]}
-        else:
-            result = {"status": 0, "engine": "None"}
-        return result
+        try:
+            db, tb = tb_name.split(".", 1)
+            sql = (
+                "select engine from system.tables where database=%(db)s and name=%(tb)s"
+            )
+            query_result = self.query(sql=sql, parameters={"db": db, "tb": tb})
+            if query_result.rows:
+                return {"status": 1, "engine": query_result.rows[0][0]}
+        except Exception as e:
+            logger.warning(f"ClickHouse获取表引擎失败: {e}")
+        return {"status": 0, "engine": "None"}
 
     def get_all_databases(self):
         """获取数据库列表, 返回一个ResultSet"""
@@ -97,7 +311,7 @@ class ClickHouseEngine(EngineBase):
 
     def get_all_columns_by_tb(self, db_name, tb_name, **kwargs):
         """获取所有字段, 返回一个ResultSet"""
-        sql = f"""select
+        sql = """select
             name,
             type,
             comment
@@ -126,6 +340,70 @@ class ClickHouseEngine(EngineBase):
         )
         return result
 
+    def _normalize_query_sql(self, sql, limit_num=0):
+        """Normalize a query before handing it to clickhouse-connect.
+
+        - strip trailing semicolons/comments safely (token based)
+        - remove a real trailing FORMAT clause
+        - push limit_num down into the SQL instead of only slicing in Python
+        """
+        normalized = _strip_trailing_semicolons(sql)
+        normalized = _strip_trailing_format_clause(normalized)
+        try:
+            has_limit = int(limit_num) > 0
+        except (TypeError, ValueError):
+            has_limit = False
+        if has_limit:
+            normalized = self.filter_sql(normalized, limit_num)
+            normalized = _strip_trailing_semicolons(normalized)
+        return normalized
+
+    @staticmethod
+    def _build_settings(kwargs):
+        settings = {}
+        max_execution_time = kwargs.get("max_execution_time")
+        if max_execution_time:
+            try:
+                timeout_ms = float(max_execution_time)
+            except (TypeError, ValueError):
+                timeout_ms = 0
+            if timeout_ms > 0:
+                # Archery passes max_execution_time in milliseconds (same as
+                # MySQL/PostgreSQL engines), ClickHouse expects seconds.
+                settings["max_execution_time"] = max(
+                    1, int(math.ceil(timeout_ms / 1000.0))
+                )
+        return settings
+
+    @staticmethod
+    def _apply_http_timeout(conn, settings):
+        seconds = settings.get("max_execution_time")
+        if not seconds:
+            return
+        try:
+            from urllib3.util import Timeout
+
+            current = getattr(conn, "timeout", None)
+            connect_timeout = getattr(current, "connect_timeout", None) or 10
+            conn.timeout = Timeout(
+                connect=connect_timeout, read=max(int(seconds) + 10, 30)
+            )
+        except Exception:
+            # Timeout tuning is best effort; server-side max_execution_time
+            # setting still applies.
+            pass
+
+    @staticmethod
+    def _extract_result(query_result):
+        column_names = getattr(query_result, "column_names", None)
+        if not isinstance(column_names, (list, tuple)):
+            column_names = getattr(query_result, "column_list", []) or []
+        rows = getattr(query_result, "result_set", None)
+        if not isinstance(rows, (list, tuple)):
+            fallback = getattr(query_result, "result_rows", None)
+            rows = fallback if isinstance(fallback, (list, tuple)) else []
+        return list(column_names), [tuple(row) for row in rows]
+
     def query(
         self,
         db_name=None,
@@ -139,20 +417,33 @@ class ClickHouseEngine(EngineBase):
         result_set = ResultSet(full_sql=sql)
         try:
             conn = self.get_connection(db_name=db_name)
-            cursor = conn.cursor()
-            cursor.execute(sql, parameters)
-            if int(limit_num) > 0:
-                rows = cursor.fetchmany(size=int(limit_num))
-            else:
-                rows = cursor.fetchall()
-            fields = cursor.description
-
-            result_set.column_list = [i[0] for i in fields] if fields else []
+            try:
+                query_limit = int(limit_num or 0)
+            except (TypeError, ValueError):
+                query_limit = 0
+            if query_limit < 0:
+                query_limit = 0
+            # clickhouse-connect pushes client.query_limit down as a SQL LIMIT
+            # when the statement is a SELECT without an existing LIMIT.
+            if hasattr(conn, "query_limit"):
+                conn.query_limit = query_limit
+            settings = self._build_settings(kwargs)
+            self._apply_http_timeout(conn, settings)
+            statement = self._normalize_query_sql(sql, query_limit)
+            query_result = conn.query(
+                statement,
+                parameters=parameters,
+                settings=settings or None,
+            )
+            column_list, rows = self._extract_result(query_result)
+            if query_limit > 0 and len(rows) > query_limit:
+                rows = rows[:query_limit]
+            result_set.column_list = column_list
             result_set.rows = rows
             result_set.affected_rows = len(rows)
         except Exception as e:
             logger.warning(f"ClickHouse语句执行报错，语句：{sql}，错误信息{e}")
-            result_set.error = str(e).split("Stack trace")[0]
+            result_set.error = _format_error(e)
         finally:
             if close_conn:
                 self.close()
@@ -190,33 +481,44 @@ class ClickHouseEngine(EngineBase):
 
     def filter_sql(self, sql="", limit_num=0):
         # 对查询sql增加limit限制,limit n 或 limit n,n 或 limit n offset n统一改写成limit n
-        sql = sql.rstrip(";").strip()
-        if re.match(r"^select", sql, re.I):
+        body, tail = _split_body_and_tail(sql or "")
+        if _first_keyword(body) in ("SELECT", "WITH"):
             # LIMIT N
-            limit_n = re.compile(r"limit\s+(\d+)\s*$", re.I)
+            limit_n = re.compile(r"\blimit\s+(\d+)\s*$", re.I)
             # LIMIT M OFFSET N
-            limit_offset = re.compile(r"limit\s+(\d+)\s+offset\s+(\d+)\s*$", re.I)
+            limit_offset = re.compile(r"\blimit\s+(\d+)\s+offset\s+(\d+)\s*$", re.I)
             # LIMIT M,N
-            offset_comma_limit = re.compile(r"limit\s+(\d+)\s*,\s*(\d+)\s*$", re.I)
-            if limit_n.search(sql):
-                sql_limit = limit_n.search(sql).group(1)
-                limit_num = min(int(limit_num), int(sql_limit))
-                sql = limit_n.sub(f"limit {limit_num};", sql)
-            elif limit_offset.search(sql):
-                sql_limit = limit_offset.search(sql).group(1)
-                sql_offset = limit_offset.search(sql).group(2)
-                limit_num = min(int(limit_num), int(sql_limit))
-                sql = limit_offset.sub(f"limit {limit_num} offset {sql_offset};", sql)
-            elif offset_comma_limit.search(sql):
-                sql_offset = offset_comma_limit.search(sql).group(1)
-                sql_limit = offset_comma_limit.search(sql).group(2)
-                limit_num = min(int(limit_num), int(sql_limit))
-                sql = offset_comma_limit.sub(f"limit {sql_offset},{limit_num};", sql)
+            offset_comma_limit = re.compile(r"\blimit\s+(\d+)\s*,\s*(\d+)\s*$", re.I)
+            try:
+                target_limit = int(limit_num)
+            except (TypeError, ValueError):
+                target_limit = 0
+            limit_n_match = limit_n.search(body)
+            limit_offset_match = limit_offset.search(body)
+            offset_comma_match = offset_comma_limit.search(body)
+            if limit_n_match:
+                sql_limit = int(limit_n_match.group(1))
+                target_limit = min(target_limit, sql_limit)
+                body = limit_n.sub(f"limit {target_limit}", body)
+            elif limit_offset_match:
+                sql_limit = int(limit_offset_match.group(1))
+                sql_offset = limit_offset_match.group(2)
+                target_limit = min(target_limit, sql_limit)
+                body = limit_offset.sub(
+                    f"limit {target_limit} offset {sql_offset}", body
+                )
+            elif offset_comma_match:
+                sql_offset = offset_comma_match.group(1)
+                sql_limit = int(offset_comma_match.group(2))
+                target_limit = min(target_limit, sql_limit)
+                body = offset_comma_limit.sub(
+                    f"limit {sql_offset},{target_limit}", body
+                )
             else:
-                sql = f"{sql} limit {limit_num};"
-        else:
-            sql = f"{sql};"
-        return sql
+                body = f"{body} limit {target_limit}"
+
+        trailing = tail.lstrip(";").strip()
+        return f"{body};" + (f" {trailing}" if trailing else "")
 
     def explain_check(self, check_result, db_name=None, line=0, statement=""):
         """使用explain ast检查sql语法, 返回Review set"""
@@ -431,70 +733,83 @@ class ClickHouseEngine(EngineBase):
         sql_list = sqlparse.split(sqls)
 
         line = 1
-        for statement in sql_list:
-            with FuncTimer() as t:
-                result = self.execute(
-                    db_name=workflow.db_name, sql=statement, close_conn=True
-                )
-            if not result.error:
-                execute_result.rows.append(
-                    ReviewResult(
-                        id=line,
-                        errlevel=0,
-                        stagestatus="Execute Successfully",
-                        errormessage="None",
+        try:
+            for statement in sql_list:
+                with FuncTimer() as t:
+                    # Keep the same underlying HTTP client/session across all
+                    # statements so session state (USE/SET/temporary tables)
+                    # is preserved.
+                    result = self.execute(
+                        db_name=workflow.db_name,
                         sql=statement,
-                        affected_rows=0,
-                        execute_time=t.cost,
+                        close_conn=False,
                     )
-                )
-                line += 1
-            else:
-                # 追加当前报错语句信息到执行结果中
-                execute_result.error = result.error
-                execute_result.rows.append(
-                    ReviewResult(
-                        id=line,
-                        errlevel=2,
-                        stagestatus="Execute Failed",
-                        errormessage=f"异常信息：{result.error}",
-                        sql=statement,
-                        affected_rows=0,
-                        execute_time=0,
-                    )
-                )
-                line += 1
-                # 报错语句后面的语句标记为审核通过、未执行，追加到执行结果中
-                for statement in sql_list[line - 1 :]:
+                if not result.error:
                     execute_result.rows.append(
                         ReviewResult(
                             id=line,
                             errlevel=0,
-                            stagestatus="Audit completed",
-                            errormessage=f"前序语句失败, 未执行",
+                            stagestatus="Execute Successfully",
+                            errormessage="None",
+                            sql=statement,
+                            affected_rows=0,
+                            execute_time=t.cost,
+                        )
+                    )
+                    line += 1
+                else:
+                    # 追加当前报错语句信息到执行结果中
+                    execute_result.error = result.error
+                    execute_result.rows.append(
+                        ReviewResult(
+                            id=line,
+                            errlevel=2,
+                            stagestatus="Execute Failed",
+                            errormessage=f"异常信息：{result.error}",
                             sql=statement,
                             affected_rows=0,
                             execute_time=0,
                         )
                     )
                     line += 1
-                break
+                    # 报错语句后面的语句标记为审核通过、未执行，追加到执行结果中
+                    for statement in sql_list[line - 1 :]:
+                        execute_result.rows.append(
+                            ReviewResult(
+                                id=line,
+                                errlevel=0,
+                                stagestatus="Audit completed",
+                                errormessage=f"前序语句失败, 未执行",
+                                sql=statement,
+                                affected_rows=0,
+                                execute_time=0,
+                            )
+                        )
+                        line += 1
+                    break
+        finally:
+            self.close()
         return execute_result
 
-    def execute(self, db_name=None, sql="", close_conn=True, parameters=None):
+    def execute(self, db_name=None, sql="", close_conn=True, parameters=None, **kwargs):
         """原生执行语句"""
         result = ResultSet(full_sql=sql)
-        conn = self.get_connection(db_name=db_name)
         try:
-            cursor = conn.cursor()
-            for statement in sqlparse.split(sql):
-                cursor.execute(statement, parameters)
-            cursor.close()
+            conn = self.get_connection(db_name=db_name)
+            settings = self._build_settings(kwargs)
+            self._apply_http_timeout(conn, settings)
+            for statement in _split_statements(sql):
+                conn.command(
+                    statement,
+                    parameters=parameters,
+                    settings=settings or None,
+                )
         except Exception as e:
             logger.warning(f"ClickHouse语句执行报错，语句：{sql}，错误信息{e}")
-            result.error = str(e).split("Stack trace")[0]
-        if close_conn:
-            self.close()
+            result.error = _format_error(e)
+        finally:
+            if close_conn:
+                self.close()
         return result
 
     def get_group_tables_by_db(self, db_name):

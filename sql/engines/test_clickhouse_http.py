@@ -1,0 +1,284 @@
+# -*- coding: UTF-8 -*-
+"""Unit tests for the clickhouse-connect based ClickHouse engine."""
+
+from unittest.mock import Mock, patch
+
+import pytest
+
+from sql.engines.clickhouse import ClickHouseEngine
+from sql.engines.models import ResultSet, ReviewSet
+
+
+@pytest.fixture
+def mock_instance():
+    ins = Mock()
+    ins.instance_name = "ch_ins"
+    ins.host = "some_host"
+    ins.port = 9000
+    ins.db_name = "test_db"
+    ins.db_type = "clickhouse"
+    ins.mode = ""
+    ins.tunnel = None
+    ins.get_username_password.return_value = ("ins_user", "some_str")
+    return ins
+
+
+@pytest.fixture
+def engine(mock_instance):
+    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
+        sys_config.return_value.get.return_value = 8123
+        yield ClickHouseEngine(instance=mock_instance)
+
+
+def _query_result(rows=None, columns=()):
+    result = Mock()
+    result.column_names = tuple(columns)
+    result.result_set = rows or []
+    return result
+
+
+def test_engine_base_info(engine):
+    assert engine.name == "ClickHouse"
+    assert engine.info == "ClickHouse engine"
+    assert engine.test_query == "SELECT 1"
+    assert engine.auto_backup is False
+
+
+def test_escape_string(engine):
+    assert engine.escape_string("a'b\\c") == "a\\'b\\\\c"
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_uses_http_port(mock_get_client, mock_instance):
+    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
+        sys_config.return_value.get.return_value = 18123
+        engine = ClickHouseEngine(instance=mock_instance)
+        engine.get_connection(db_name="my_db")
+    kwargs = mock_get_client.call_args.kwargs
+    assert kwargs["host"] == "some_host"
+    assert kwargs["port"] == 18123
+    assert kwargs["username"] == "ins_user"
+    assert kwargs["password"] == "some_str"
+    assert kwargs["database"] == "my_db"
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_uses_first_host(mock_get_client, mock_instance):
+    mock_instance.host = "host1,host2"
+    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
+        sys_config.return_value.get.return_value = 8123
+        engine = ClickHouseEngine(instance=mock_instance)
+        engine.get_connection()
+    assert mock_get_client.call_args.kwargs["host"] == "host1"
+    assert "database" not in mock_get_client.call_args.kwargs
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+@patch("sql.engines.SSHConnection")
+def test_get_connection_uses_ssh_tunnel_local_port(
+    mock_ssh, mock_get_client, mock_instance
+):
+    mock_instance.tunnel = Mock()
+    mock_ssh.return_value.get_ssh.return_value = ("127.0.0.1", 54321)
+    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
+        sys_config.return_value.get.return_value = 8123
+        engine = ClickHouseEngine(instance=mock_instance)
+        engine.get_connection()
+    kwargs = mock_get_client.call_args.kwargs
+    assert kwargs["host"] == "127.0.0.1"
+    assert kwargs["port"] == 54321
+    # Tunnel forwards to the HTTP port instead of the native 9000 port.
+    assert mock_ssh.call_args.args[1] == 8123
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_reuse(mock_get_client, engine):
+    engine.conn = Mock()
+    assert engine.get_connection() is engine.conn
+    mock_get_client.assert_not_called()
+
+
+def test_close(engine):
+    mock_conn = Mock()
+    engine.conn = mock_conn
+    engine.close()
+    mock_conn.close.assert_called_once()
+    assert engine.conn is None
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_success_and_limit_pushdown(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.return_value = _query_result([("v1", "v2")], columns=("k1", "k2"))
+
+    rs = engine.query(
+        sql="select id, name from t where id > 1",
+        limit_num=10,
+        max_execution_time=60000,
+    )
+    assert isinstance(rs, ResultSet)
+    assert rs.column_list == ["k1", "k2"]
+    assert rs.rows == [("v1", "v2")]
+    assert rs.affected_rows == 1
+    assert mock_client.query_limit == 10
+    args, kwargs = mock_client.query.call_args
+    assert args[0] == "select id, name from t where id > 1 limit 10"
+    assert kwargs["settings"] == {"max_execution_time": 60}
+    mock_client.close.assert_called_once()
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_slices_rows_when_client_returns_more(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.return_value = _query_result(
+        [("a",), ("b",), ("c",)], columns=("c",)
+    )
+    rs = engine.query(sql="show tables", limit_num=2)
+    assert rs.rows == [("a",), ("b",)]
+    assert rs.affected_rows == 2
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_error(mock_get_client, engine):
+    mock_get_client.return_value.query.side_effect = Exception("boom\nStack trace:xxx")
+    rs = engine.query(sql="bad sql")
+    assert rs.error == "boom"
+    assert "Stack trace" not in rs.error
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_format_clause_detection(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.return_value = _query_result([("FORMAT",)], columns=("x",))
+
+    engine.query(sql="select 'FORMAT' as x, ';' as y;")
+    args, _ = mock_client.query.call_args
+    assert args[0] == "select 'FORMAT' as x, ';' as y"
+
+    mock_client.query.reset_mock()
+    engine.query(sql="select 1 FORMAT JSON")
+    args, _ = mock_client.query.call_args
+    assert args[0] == "select 1"
+
+    mock_client.query.reset_mock()
+    engine.query(sql="select 1 -- FORMAT JSON")
+    args, _ = mock_client.query.call_args
+    assert args[0] == "select 1 -- FORMAT JSON"
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_multiple_statements_keep_same_client(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    result = engine.execute(
+        db_name="db",
+        sql="set max_threads = 1; select 1;",
+        max_execution_time=1500,
+    )
+    assert result.error is None
+    assert mock_get_client.call_count == 1
+    assert [call.args[0] for call in mock_client.command.call_args_list] == [
+        "set max_threads = 1",
+        "select 1",
+    ]
+    assert mock_client.command.call_args.kwargs["settings"] == {"max_execution_time": 2}
+    mock_client.close.assert_called_once()
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_workflow_reuses_client(mock_get_client, engine):
+    wf = Mock()
+    wf.db_name = "db"
+    wf.sqlworkflowcontent = Mock()
+    wf.sqlworkflowcontent.sql_content = (
+        "insert into t values(1); insert into t values(2);"
+    )
+    result = engine.execute_workflow(wf)
+    assert isinstance(result, ReviewSet)
+    assert len(result.rows) == 2
+    assert all(row.errlevel == 0 for row in result.rows)
+    assert mock_get_client.call_count == 1
+    assert mock_get_client.return_value.command.call_count == 2
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_workflow_fail_stop(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.command.side_effect = [None, Exception("failed")]
+    wf = Mock()
+    wf.db_name = "db"
+    wf.sqlworkflowcontent = Mock()
+    wf.sqlworkflowcontent.sql_content = (
+        "insert into t values(1); insert into t values(2); insert into t values(3);"
+    )
+    result = engine.execute_workflow(wf)
+    assert len(result.rows) == 3
+    assert result.rows[0].errlevel == 0
+    assert result.rows[1].errlevel == 2
+    assert result.error == "failed"
+    assert result.rows[2].stagestatus == "Audit completed"
+
+
+@patch.object(ClickHouseEngine, "query")
+def test_server_version(mock_query, engine):
+    mock_query.return_value = ResultSet(rows=[("ClickHouse 21.8.3.44",)])
+    assert engine.server_version == (21, 8, 3)
+
+
+@patch.object(ClickHouseEngine, "query")
+def test_get_table_engine(mock_query, engine):
+    mock_query.return_value = ResultSet(rows=[("MergeTree",)])
+    assert engine.get_table_engine("db.tb") == {"status": 1, "engine": "MergeTree"}
+    mock_query.return_value = ResultSet(rows=[])
+    assert engine.get_table_engine("db.tb") == {"status": 0, "engine": "None"}
+
+
+@pytest.mark.parametrize(
+    "sql,limit_num,expected",
+    [
+        ("select user from usertable;", 100, "select user from usertable limit 100;"),
+        ("select user from usertable", 100, "select user from usertable limit 100;"),
+        (
+            "select user from usertable limit 10",
+            1,
+            "select user from usertable limit 1;",
+        ),
+        (
+            "select user from usertable limit 10",
+            100,
+            "select user from usertable limit 10;",
+        ),
+        (
+            "select user from usertable limit 10 offset 100",
+            1,
+            "select user from usertable limit 1 offset 100;",
+        ),
+        (
+            "select user from usertable limit 10, 100",
+            1,
+            "select user from usertable limit 10,1;",
+        ),
+        (
+            "SELECT USER FROM usertable LIMIT 10, 100",
+            1,
+            "SELECT USER FROM usertable limit 10,1;",
+        ),
+        ("show create table usertable;", 1, "show create table usertable;"),
+        ("select 1; -- comment", 100, "select 1 limit 100; -- comment"),
+        ("select 1 -- comment", 100, "select 1 limit 100; -- comment"),
+        ("select ';' as x;", 100, "select ';' as x limit 100;"),
+        ("select 1;;", 100, "select 1 limit 100;"),
+        ("select 'limit 10' as x", 100, "select 'limit 10' as x limit 100;"),
+    ],
+)
+def test_filter_sql(engine, sql, limit_num, expected):
+    assert engine.filter_sql(sql=sql, limit_num=limit_num) == expected
+
+
+@patch.object(ClickHouseEngine, "query")
+def test_data_dictionary_helpers(mock_query, engine):
+    mock_query.return_value = ResultSet(
+        column_list=["name", "comment"],
+        rows=[("t1", "c1"), ("t2", "")],
+    )
+    grouped = engine.get_group_tables_by_db("db")
+    assert grouped["t"] == [["t1", "c1"], ["t2", ""]]
