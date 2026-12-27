@@ -69,11 +69,6 @@ _INSERT_PREFIX_RE = re.compile(r"^\s*insert\s+into\s+(?:table\s+)?", re.IGNORECA
 _TABLE_REF_RE = re.compile(_TABLE_REF)
 _INSERT_DATA_CLAUSE_KEYWORDS = frozenset({"VALUES", "FORMAT", "SELECT", "WITH"})
 
-# EXPLAIN statements that mention INSERT INTO are misclassified as INSERT by
-# clickhouse-connect's query path (the client skips FORMAT Native and then
-# tries to decode the textual AST as Native). Those statements are sent through
-# raw_query() instead; see ``_is_explain_insert``.
-
 # Output formats accepted in a trailing ``FORMAT <name>`` clause. Requiring a
 # known format name prevents identifier/keyword pairs such as the trailing
 # ``format DESC`` of ``SELECT 1 AS format ORDER BY format DESC`` from being
@@ -385,36 +380,6 @@ def _meaningful_indices(tokens):
             continue
         indices.append(index)
     return indices
-
-
-def _is_explain_insert(sql):
-    """Return True for EXPLAIN statements whose body contains ``INSERT INTO``.
-
-    Detection works on parsed tokens rather than a regular expression so that
-    crafted input such as many ``/*...*/`` style comments cannot cause
-    catastrophic backtracking, and commented/string literals are ignored.
-    """
-    tokens = _flatten_tokens(sql)
-    if tokens is None:
-        return False
-    meaningful = _meaningful_indices(tokens)
-    if len(meaningful) < 2:
-        return False
-    first_token = tokens[meaningful[0]][0]
-    if first_token.ttype in String or first_token.value.upper() != "EXPLAIN":
-        return False
-    keywords = []
-    for index in meaningful[1:]:
-        token = tokens[index][0]
-        keywords.append(
-            None
-            if token.ttype in String or token.ttype in Comment
-            else token.value.upper()
-        )
-    return any(
-        keywords[position] == "INSERT" and keywords[position + 1] == "INTO"
-        for position in range(len(keywords) - 1)
-    )
 
 
 def _strip_trailing_semicolons(sql):
@@ -1086,30 +1051,14 @@ class ClickHouseEngine(EngineBase):
             rows = fallback if isinstance(fallback, (list, tuple)) else []
         return list(column_names), [tuple(row) for row in rows]
 
-    @staticmethod
-    def _extract_raw_explain_result(raw):
-        """Build a ResultSet-like pair from a raw textual EXPLAIN response."""
-        if isinstance(raw, bytes):
-            text = raw.decode("utf-8", errors="replace")
-        elif isinstance(raw, str):
-            text = raw
-        else:
-            text = "" if raw is None else str(raw)
-        lines = text.splitlines()
-        while lines and not lines[-1].strip():
-            lines.pop()
-        return ["explain"], [(line,) for line in lines]
-
     def _execute_single_command(self, db_name, sql, **kwargs):
         """Execute one statement with ``command`` and return a ResultSet.
 
-        ``clickhouse-connect``'s ``query`` parses responses as Native format and
-        decides whether to append ``FORMAT Native`` with a naive ``is_insert``
-        heuristic (it matches ``INSERT INTO`` anywhere in the statement). A
-        syntax check like ``EXPLAIN AST INSERT INTO ...`` is therefore mistaken
-        for an INSERT, sent without ``FORMAT Native`` and the plain text AST
-        response fails to decode as Native data. ``command`` never negotiates a
-        format and returns the raw response, which is all these checks need.
+        ``command`` never negotiates a result format and returns the raw
+        response: success produces no rows (an empty result), while a syntax
+        or execution error surfaces as an exception whose text is reported
+        verbatim. That is exactly what a syntax check such as ``EXPLAIN AST``
+        needs -- it only has to know whether the statement is valid.
         """
         result = ResultSet(full_sql=sql)
         try:
@@ -1151,26 +1100,19 @@ class ClickHouseEngine(EngineBase):
             settings = self._build_settings(kwargs)
             self._apply_http_timeout(conn, settings)
             statement = self._normalize_query_sql(sql, query_limit)
-            if _is_explain_insert(statement):
-                # clickhouse-connect's query path treats INSERT statements
-                # specially (skipping FORMAT Native), and some versions
-                # misclassify any statement containing INSERT INTO as INSERT,
-                # including user-issued EXPLAIN AST INSERT. The server then
-                # returns plain text which fails Native decoding. raw_query()
-                # returns the response untouched, which is all EXPLAIN needs.
-                raw = self._call_client(conn.raw_query, statement, settings, parameters)
-                column_list, rows = self._extract_raw_explain_result(raw)
-                column_types = ()
-            else:
-                query_result = self._call_client(
-                    conn.query,
-                    statement,
-                    settings,
-                    parameters,
-                    query_formats=_CLICKHOUSE_QUERY_FORMATS,
-                )
-                column_list, rows = self._extract_result(query_result)
-                column_types = getattr(query_result, "column_types", ()) or ()
+            # clickhouse-connect (>=1.14.0) classifies INSERT with a
+            # token-based leading-keyword check, so an EXPLAIN or SELECT whose
+            # text merely mentions ``INSERT INTO`` is still sent through the
+            # normal Native query path and its result is parsed correctly.
+            query_result = self._call_client(
+                conn.query,
+                statement,
+                settings,
+                parameters,
+                query_formats=_CLICKHOUSE_QUERY_FORMATS,
+            )
+            column_list, rows = self._extract_result(query_result)
+            column_types = getattr(query_result, "column_types", ()) or ()
             unlocalized_datetime = bool(
                 rows
                 and not getattr(conn, "protocol_version", 0)

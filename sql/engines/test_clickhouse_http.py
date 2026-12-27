@@ -4,7 +4,6 @@
 from unittest.mock import Mock, patch
 from datetime import datetime
 import os
-import time
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,7 +12,6 @@ from sql.engines.clickhouse import (
     ClickHouseEngine,
     EXECUTE_SEND_RECEIVE_TIMEOUT,
     _format_error,
-    _is_explain_insert,
     _is_readonly_settings_error,
     _parse_insert_table,
 )
@@ -329,19 +327,19 @@ def test_execute_workflow_fail_stop(mock_get_client, engine):
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
-def test_query_explain_insert_uses_raw_query(mock_get_client, engine):
+def test_query_explain_insert_uses_query(mock_get_client, engine):
     mock_client = mock_get_client.return_value
-    mock_client.raw_query.return_value = (
-        b"Expression ((Projection + Before ORDER BY))\nReadFromTable\n"
+    mock_client.query.return_value = _query_result(
+        [("Expression ((Projection + Before ORDER BY))",), ("ReadFromTable",)],
+        columns=("explain",),
     )
 
     rs = engine.query(sql="EXPLAIN AST INSERT INTO db.t VALUES (1)")
 
-    mock_client.query.assert_not_called()
-    mock_client.raw_query.assert_called_once()
+    mock_client.raw_query.assert_not_called()
+    mock_client.query.assert_called_once()
     assert (
-        mock_client.raw_query.call_args.args[0]
-        == "EXPLAIN AST INSERT INTO db.t VALUES (1)"
+        mock_client.query.call_args.args[0] == "EXPLAIN AST INSERT INTO db.t VALUES (1)"
     )
     assert rs.error is None
     assert rs.column_list == ["explain"]
@@ -735,43 +733,6 @@ def test_execute_check_truncate_quoted_table(engine):
 
     assert result.rows[0].errlevel == 0
     mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "EXPLAIN AST INSERT INTO db.t VALUES (1)",
-        "  explain  ast  insert\n into t values (1)",
-        "/* c */ EXPLAIN ASYNC INSERT INTO `db`.`t` VALUES (1)",
-        "-- c\nEXPLAIN INSERT INTO t VALUES(1)",
-        "EXPLAIN SYNTAX INSERT INTO TABLE t SELECT 1",
-    ],
-)
-def test_is_explain_insert_matches(sql):
-    assert _is_explain_insert(sql) is True
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "EXPLAIN SELECT 1",
-        "SELECT 1",
-        "INSERT INTO t VALUES(1)",
-        "EXPLAIN SELECT 'INSERT INTO'",
-        "EXPLAIN SELECT insert_col, into_col FROM t",
-        "EXPLAIN SELECT 1 /* INSERT INTO t */",
-    ],
-)
-def test_is_explain_insert_rejects(sql):
-    assert _is_explain_insert(sql) is False
-
-
-def test_is_explain_insert_handles_comment_bomb_quickly():
-    """Regression test for the CodeQL ReDoS alert on the old regex."""
-    payload = "/*" + "*//*" * 3000 + "*/ EXPLAIN INSERT INTO t VALUES (1)"
-    started = time.monotonic()
-    assert _is_explain_insert(payload) is True
-    assert time.monotonic() - started < 2.0
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
