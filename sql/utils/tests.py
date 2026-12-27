@@ -1140,6 +1140,64 @@ class TestDataMasking(TestCase):
                 self.assertIsNone(r.error)
                 self.assertEqual(r.rows, [expected])
 
+    def test_simple_column_mask_ignores_table_alias(self):
+        """表别名与输出字段同名时, 普通字段保持原值"""
+        value = "13800138000"
+        cases = [
+            ("select id,x from phone x", ["id", "x"], (1, value)),
+            ("select x.x from phone as x", ["x"], (value,)),
+            ("select u.x from users u join phone x on x.id = u.id", ["x"], (value,)),
+            ("select t.x from (select x.x from phone x) t", ["x"], (value,)),
+            (
+                "select x from users where id in (select id from phone x)",
+                ["x"],
+                (value,),
+            ),
+            ("select x from users union select x.x from phone x", ["x"], (value,)),
+            # 有同名列时会检查每一处别名, 表别名也不能算进去
+            (
+                "select a.name x, b.name x from phone x, users b",
+                ["x", "x"],
+                (value, value),
+            ),
+        ]
+        for sql, columns, row in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(list(r.rows), [row])
+
+    def test_simple_column_mask_keeps_field_alias(self):
+        """只看输出字段后, 原来能识别的字段别名仍要脱敏"""
+        phone, masked = "18888888888", "188****8888"
+        cases = [
+            "select phone as m from users p",
+            "SELECT u.phone M FROM users u",
+            'select "phone" as "m" from users',
+            "with t as (select phone as m from users) select m from t",
+            "select t.* from (select phone as m from users) t",
+            "select phone m from users union all select name from users",
+            # 输出字段里的 FROM 不是 FROM 子句
+            "select extract(year from now()) y, phone as m from users",
+            "select id is distinct from 1 y, phone as m from users",
+            "select id is not distinct /* x */ from 1 y, phone as m from users",
+            "select 'a from b' y, phone as m from users",
+            "select u.FROM y, phone as m from users u",
+            "select q'[it's from b]' y, phone as m from users",
+            "select id y, /* from */ phone as m from users",
+            "select id y, -- from\n phone as m from users",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql):
+                columns, row, expected = ["m"], (phone,), (masked,)
+                if " y, " in sql:
+                    columns, row, expected = ["y", "m"], (1, phone), (1, masked)
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(r.rows, [expected])
+
 
 class TestResourceGroup(TestCase):
     def setUp(self):

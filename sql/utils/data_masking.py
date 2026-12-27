@@ -4,7 +4,8 @@ import math
 
 import sqlparse
 from django.forms import model_to_dict
-from sqlparse.tokens import Keyword
+from sqlparse.lexer import tokenize
+from sqlparse.tokens import Comment, Keyword, Whitespace
 import pandas as pd
 
 from sql.engines.goinception import GoInceptionEngine
@@ -238,6 +239,35 @@ def _column_positions(column_list, column_name):
     return [i for i, name in enumerate(column_list) if name == column_name]
 
 
+def _select_list_sql(sql):
+    """只保留各层 SELECT 的输出字段部分, 避免把 FROM 之后的表别名当成字段别名
+
+    子查询的输出字段也要保留, 外层可能直接引用里面的字段别名.
+    """
+    if re.search(r"\bn?q'", sql, re.I):
+        # sqlparse 不能识别 Oracle 的 q'[...]' 字符串, 保留整条 SQL, 宁可多脱敏
+        return sql
+    kept = []
+    # 每层括号一个状态, 表示当前位置是否在输出字段里
+    in_select_list = [False]
+    previous = ""
+    for ttype, value in tokenize(sql):
+        word = value.upper() if ttype in Keyword else ""
+        if word == "SELECT":
+            in_select_list[-1] = True
+        elif word == "FROM" and previous not in ("DISTINCT", "."):
+            # IS [NOT] DISTINCT FROM 是比较运算, t.from 是字段, 都不是 FROM 子句
+            in_select_list[-1] = False
+        elif value == ")" and len(in_select_list) > 1:
+            in_select_list.pop()
+        kept.append(value if in_select_list[-1] else " ")
+        if value == "(":
+            in_select_list.append(in_select_list[-1])
+        if ttype not in Whitespace and ttype not in Comment:
+            previous = value.upper()
+    return "".join(kept)
+
+
 def simple_column_mask(instance, sql_result):
     """输入的是一个resultset
     sql_result.full_sql
@@ -251,6 +281,7 @@ def simple_column_mask(instance, sql_result):
     sql_result_column_list = [c.lower() for c in sql_result.column_list]
     if masking_columns:
         try:
+            select_list_sql = _select_list_sql(sql_result.full_sql)
             for mc in masking_columns:
                 # 脱敏规则字段名
                 column_name = mc.column_name.lower()
@@ -268,11 +299,10 @@ def simple_column_mask(instance, sql_result):
                         )
                         alias_column_r = re.compile(alias_column_regex, re.I)
                         # 解析原SQL查询别名字段
-                        search_data = re.search(alias_column_r, sql_result.full_sql)
-                        alias_matches = [search_data]
+                        alias_matches = list(alias_column_r.finditer(select_list_sql))
                         # 多列同名时, 同一个别名可能对应不同字段, 需要检查每一处
-                        if sql_result_column_list.count(_c) > 1:
-                            alias_matches = alias_column_r.finditer(sql_result.full_sql)
+                        if sql_result_column_list.count(_c) == 1:
+                            alias_matches = alias_matches[:1]
                         for search_data in alias_matches:
                             # 字段名
                             _column_name = search_data.group(1).lower()
