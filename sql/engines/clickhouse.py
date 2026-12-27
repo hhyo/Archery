@@ -675,6 +675,11 @@ _LIMIT_NOT_CLAUSE_FOLLOWERS = frozenset(
     }
 )
 
+# Set-operation keywords that start a new SELECT arm. A LIMIT/OFFSET before one
+# of these only bounds that earlier arm, so it must not be treated as bounding
+# the final arm's result.
+_SET_OPERATION_KEYWORDS = frozenset({"UNION", "INTERSECT", "EXCEPT"})
+
 _DESCRIBABLE_QUERY_KEYWORDS = frozenset(
     {"SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "EXISTS", "VALUES"}
 )
@@ -719,6 +724,12 @@ def _has_trailing_limit_clause(sql):
         if token.ttype in String:
             continue
         keyword = token.value.upper()
+        # sqlparse folds ``union all`` / ``union distinct`` into one token, so
+        # match on the leading word of the keyword.
+        if keyword.split()[0] in _SET_OPERATION_KEYWORDS:
+            # Reached a set-operation arm boundary: the final arm has no
+            # LIMIT/OFFSET, so the result is not globally bounded.
+            break
         if keyword not in ("LIMIT", "OFFSET"):
             continue
         if index == len(top_tokens) - 1:
@@ -849,6 +860,10 @@ def _standalone_offset_index(sql):
         if token.ttype in String:
             continue
         keyword = token.value.upper()
+        # sqlparse folds ``union all`` / ``union distinct`` into one token.
+        if keyword.split()[0] in _SET_OPERATION_KEYWORDS:
+            # A set-operation arm boundary: the final arm has no OFFSET.
+            break
         if keyword not in ("LIMIT", "OFFSET"):
             continue
         if index == len(top_tokens) - 1:
@@ -875,14 +890,34 @@ def _is_describable_query(statement):
     return _first_keyword(statement) in _DESCRIBABLE_QUERY_KEYWORDS
 
 
+# EXPLAIN modifier keywords that precede the explained statement. ``EXPLAIN
+# ESTIMATE SELECT ...`` and ``EXPLAIN AST INSERT ...`` both skip these to reach
+# the statement's own leading keyword.
+_EXPLAIN_OPTION_KEYWORDS = frozenset(
+    {
+        "AST",
+        "SYNTAX",
+        "QUERY",
+        "TREE",
+        "PLAN",
+        "PIPELINE",
+        "ESTIMATE",
+        "TABLE",
+        "OVERRIDE",
+    }
+)
+
+
 def _is_explain_insert(sql):
     """Return True for an EXPLAIN statement whose subject is an INSERT.
 
     ``EXPLAIN AST/SYNTAX ... INSERT ...`` replies with a textual AST/syntax
     dump that some ClickHouse servers do not deliver in Native format, so the
-    native decoder fails. Detection is token based (first keyword EXPLAIN plus
-    a later top-level INSERT keyword) so string/comment literals and a crafted
-    ``/*...*/`` comment bomb cannot trigger false positives or backtracking.
+    native decoder fails. Only the explained statement's *leading* keyword is
+    inspected (after skipping EXPLAIN modifiers such as AST/ESTIMATE), so an
+    ``INSERT`` alias such as ``SELECT id AS insert`` does not trigger the raw
+    path. Detection is token based, so string/comment literals cannot trigger
+    false positives.
     """
     tokens = _flatten_tokens(sql)
     if tokens is None:
@@ -897,8 +932,9 @@ def _is_explain_insert(sql):
         token = tokens[index][0]
         if token.ttype in String or token.ttype in Comment:
             continue
-        if token.value.upper() == "INSERT":
-            return True
+        if token.value.upper() in _EXPLAIN_OPTION_KEYWORDS:
+            continue
+        return token.value.upper() == "INSERT"
     return False
 
 

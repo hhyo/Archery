@@ -1076,6 +1076,30 @@ def test_filter_sql_inserts_limit_before_standalone_offset(engine, sql, expected
     assert engine.filter_sql(sql=sql, limit_num=100) == expected
 
 
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        # A LIMIT in an earlier set-operation arm does not bound the final arm.
+        (
+            "select number from numbers(1) limit 1 union all select number from numbers(1000000000)",
+            "select number from numbers(1) limit 1 union all select number from numbers(1000000000) limit 100;",
+        ),
+        ("select 1 union all select 2", "select 1 union all select 2 limit 100;"),
+        (
+            "select 1 limit 5 union all select 2",
+            "select 1 limit 5 union all select 2 limit 100;",
+        ),
+        # A LIMIT on the final arm already bounds the whole result.
+        (
+            "select number from numbers(1000000000) union all select number from numbers(10) limit 10",
+            "select number from numbers(1000000000) union all select number from numbers(10) limit 10;",
+        ),
+    ],
+)
+def test_filter_sql_caps_unbounded_union_arm(engine, sql, expected):
+    assert engine.filter_sql(sql=sql, limit_num=100) == expected
+
+
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
 def test_execute_sets_long_read_timeout(mock_get_client, engine):
     from urllib3.util import Timeout
@@ -1164,6 +1188,14 @@ def test_get_connection_https_tunnel_sets_server_host_name(
         ("SELECT 'INSERT INTO t'", False),
         ("EXPLAIN SELECT insert_col, into_col FROM t", False),
         ("EXPLAIN SELECT 1 /* INSERT INTO t */", False),
+        # An ``insert`` alias/column must not trigger the raw path; only the
+        # explained statement's leading keyword (after EXPLAIN modifiers) counts.
+        ("EXPLAIN ESTIMATE SELECT id AS insert FROM db.t", False),
+        ("EXPLAIN SELECT id AS insert FROM db.t", False),
+        # Multi-word EXPLAIN modifiers still reach the INSERT subject.
+        ("EXPLAIN QUERY TREE INSERT INTO t SELECT 1", True),
+        ("EXPLAIN TABLE OVERRIDE INSERT INTO t SELECT 1", True),
+        ("EXPLAIN PIPELINE INSERT INTO t SELECT 1", True),
     ],
 )
 def test_is_explain_insert(sql, expected):
