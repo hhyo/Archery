@@ -14,6 +14,7 @@ from sql.engines.clickhouse import (
     EXECUTE_SEND_RECEIVE_TIMEOUT,
     _format_error,
     _is_explain_insert,
+    _is_readonly_settings_error,
     _parse_insert_table,
 )
 from sql.engines.models import ResultSet, ReviewSet
@@ -185,6 +186,9 @@ def test_query_error(mock_get_client, engine):
         ("select 1 FORMAT JSON", "select 1"),
         ("select 1 format TabSeparatedWithNamesAndTypes", "select 1"),
         ("select 1 FORMAT PrettyCompactMonoBlock", "select 1"),
+        # JSONEachRow aliases are recognized as a FORMAT clause too.
+        ("select 1 FORMAT NDJSON", "select 1"),
+        ("select 1 FORMAT JSONLines", "select 1"),
         ("select 1 -- FORMAT JSON", "select 1 -- FORMAT JSON"),
         # `format` is an identifier here and DESC is a sort keyword, not an
         # output format: the clause must not be stripped.
@@ -680,6 +684,42 @@ def test_execute_check_alter_quoted_distributed_rejects_update(engine):
     mock_command.assert_not_called()
 
 
+def test_execute_check_alter_on_cluster_distributed_rejects_update(engine):
+    # ON CLUSTER must not bypass the MergeTree-only mutation restriction.
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = (
+        "ALTER TABLE `track_event_detail` ON CLUSTER `c1` "
+        "UPDATE `event_name` = 'x' WHERE `id` = 1"
+    )
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "Distributed"}
+    ), patch.object(engine, "_execute_single_command") as mock_command:
+        result = engine.execute_check(db_name="aibet", sql=sql)
+
+    assert result.rows[0].errlevel == 2
+    assert "DELETE与UPDATE仅支持*MergeTree引擎表" in result.rows[0].errormessage
+    mock_command.assert_not_called()
+
+
+def test_execute_check_alter_on_cluster_mergetree_passes(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = "ALTER TABLE `track_event_detail` ON CLUSTER `c1` DELETE WHERE `id` = 1"
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ) as mock_get_table_engine, patch.object(
+        engine, "_execute_single_command", return_value=ResultSet()
+    ) as mock_command:
+        result = engine.execute_check(db_name="aibet", sql=sql)
+
+    assert result.rows[0].errlevel == 0
+    mock_get_table_engine.assert_called_once_with("aibet.track_event_detail")
+    mock_command.assert_called_once()
+
+
 def test_execute_check_truncate_quoted_table(engine):
     engine.config = Mock()
     engine.config.get.return_value = ""
@@ -797,6 +837,75 @@ def test_query_does_not_retry_unrelated_errors(mock_get_client, engine):
 
     assert "Syntax error" in rs.error
     assert mock_client.query.call_count == 1
+
+
+def _clickhouse_error(code=None, name=None, message=""):
+    """Build an exception mirroring clickhouse-connect's DatabaseError."""
+    error = Exception(message)
+    error.code = code
+    error.name = name
+    return error
+
+
+def test_is_readonly_settings_error_recognizes_codes_and_names():
+    assert _is_readonly_settings_error(_clickhouse_error(code=164, name="READONLY"))
+    assert _is_readonly_settings_error(
+        _clickhouse_error(code=452, name="SETTING_CONSTRAINT_VIOLATION")
+    )
+    # Message-only fallback for transports exposing neither code nor name.
+    assert _is_readonly_settings_error(
+        Exception(
+            "Code: 164. DB::Exception: Cannot modify 'max_execution_time' "
+            "setting in readonly mode. (READONLY)"
+        )
+    )
+
+
+def test_is_readonly_settings_error_rejects_unrelated_errors():
+    # throwIf(..., 'max_execution_time') mentions the setting name but is a
+    # user exception (code 395), not a read-only settings rejection; retrying
+    # would duplicate an already-committed mutation.
+    assert not _is_readonly_settings_error(
+        _clickhouse_error(code=395, name="FUNCTION_THROW_IF_VALUE_IS_NON_ZERO")
+    )
+    assert not _is_readonly_settings_error(
+        Exception("throwIf: max_execution_time exceeded")
+    )
+    assert not _is_readonly_settings_error(Exception("Code: 62. Syntax error"))
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_does_not_retry_throwif_mentioning_timeout(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = Exception(
+        "Code: 395. DB::Exception: throwIf: max_execution_time exceeded"
+    )
+
+    rs = engine.query(sql="select 1", max_execution_time=60000)
+
+    assert "max_execution_time" in rs.error
+    assert mock_client.query.call_count == 1
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_retries_on_settings_constraint_violation(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    error = _clickhouse_error(
+        code=452,
+        name="SETTING_CONSTRAINT_VIOLATION",
+        message="Code: 452. DB::Exception: Setting max_execution_time should not be changed",
+    )
+    mock_client.query.side_effect = [
+        error,
+        _query_result([("v1",)], columns=("k1",)),
+    ]
+
+    rs = engine.query(sql="select 1", max_execution_time=60000)
+
+    assert rs.error is None
+    assert rs.rows == [("v1",)]
+    assert mock_client.query.call_count == 2
+    assert mock_client.query.call_args_list[1].kwargs["settings"] is None
 
 
 def _describe_result(columns):

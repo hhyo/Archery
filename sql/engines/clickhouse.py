@@ -116,6 +116,7 @@ _CLICKHOUSE_FORMATS = frozenset(
         "JSONCompactStringsEachRowWithProgress",
         "JSONEachRow",
         "JSONEachRowWithProgress",
+        "JSONLines",
         "JSONObjectEachRow",
         "JSONStrings",
         "JSONStringsEachRow",
@@ -123,6 +124,7 @@ _CLICKHOUSE_FORMATS = frozenset(
         "LinesAsString",
         "Markdown",
         "MsgPack",
+        "NDJSON",
         "Native",
         "Null",
         "ODBCDriver2",
@@ -325,6 +327,31 @@ def _format_error(error):
     # ``(for url http://host:port)`` when show_clickhouse_errors is True).
     message = _ERROR_URL_RE.sub("", message).strip()
     return message or error.__class__.__name__
+
+
+# ClickHouse rejects a modified setting for read-only accounts (code 164,
+# READONLY) and when a profile constraint forbids changing it (code 452,
+# SETTING_CONSTRAINT_VIOLATION). Only these two situations justify dropping
+# the client-side max_execution_time override and retrying; matching the
+# setting name in arbitrary exception text would re-run statements whose own
+# logic merely mentions it (e.g. ``throwIf(..., 'max_execution_time')``) and
+# duplicate their side effects.
+_READONLY_ERROR_CODES = frozenset({164, 452})
+_READONLY_ERROR_NAMES = frozenset({"READONLY", "SETTING_CONSTRAINT_VIOLATION"})
+
+
+def _is_readonly_settings_error(error):
+    """Return True only for a verified read-only/settings-constraint error.
+
+    clickhouse-connect sets ``code`` (numeric) and ``name`` (symbolic) on
+    server errors, so the check is precise; the message fallback covers
+    transports that expose neither attribute.
+    """
+    if getattr(error, "code", None) in _READONLY_ERROR_CODES:
+        return True
+    if getattr(error, "name", None) in _READONLY_ERROR_NAMES:
+        return True
+    return " in readonly mode" in str(error)
 
 
 def _flatten_tokens(sql):
@@ -1006,7 +1033,7 @@ class ClickHouseEngine(EngineBase):
         try:
             return method(sql, **call_kwargs)
         except Exception as error:
-            if not settings or "max_execution_time" not in str(error):
+            if not settings or not _is_readonly_settings_error(error):
                 raise
             logger.info(
                 "ClickHouse当前账号不允许修改max_execution_time，改用客户端超时: %s",
@@ -1335,9 +1362,12 @@ class ClickHouseEngine(EngineBase):
                                 sql=statement,
                             )
                         else:
-                            # delete与update语句，实际是alter语句的变种
+                            # delete与update语句，实际是alter语句的变种。跳过
+                            # 可选的 ON CLUSTER <name> 子句后再匹配动作，否则
+                            # Merge/Distributed 表上的 ON CLUSTER UPDATE/DELETE
+                            # 会绕过下方仅 *MergeTree 的限制。
                             alter_action = re.match(
-                                r"(delete|update)\s+",
+                                rf"(?:on\s+cluster\s+{_CK_IDENT}\s+)?(delete|update)\s+",
                                 statement[alter_match.end() :],
                                 re.IGNORECASE,
                             )
