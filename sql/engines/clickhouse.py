@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import clickhouse_connect
 import sqlparse
-from sqlparse.tokens import Comment, Punctuation, String
+from sqlparse.tokens import Comment, Operator, Punctuation, String
 
 from sql.utils.sql_utils import get_syntax_type
 from .models import ResultSet, ReviewResult, ReviewSet
@@ -541,6 +541,21 @@ def _split_trailing_format_clause(sql):
         return sql, ""
     if name_token.value.lower() not in _CLICKHOUSE_FORMATS:
         return sql, ""
+
+    # ``format`` is not a reserved word, so ``SELECT format JSON`` /
+    # ``SELECT a, format JSON`` put ``format`` in the SELECT list with an
+    # implicit ``JSON`` alias -- the two tokens are an expression, not an
+    # output clause. A genuine FORMAT clause always follows a completed query
+    # body, so the FORMAT token is never the first token after SELECT/DISTINCT,
+    # a comma, or a binary operator.
+    previous = tokens[meaningful[-3]][0] if len(meaningful) >= 3 else None
+    if previous is not None:
+        if previous.value == ",":
+            return sql, ""
+        if previous.ttype in Operator:
+            return sql, ""
+        if previous.value.upper() in ("SELECT", "DISTINCT", "ALL"):
+            return sql, ""
 
     start = tokens[format_index][1]
     end = tokens[name_index][2]

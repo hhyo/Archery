@@ -251,6 +251,14 @@ def test_query_error(mock_get_client, engine):
             "select 1 AS format ORDER BY format DESC",
         ),
         ("select format from t", "select format from t"),
+        # `format` as a SELECT-list expression with an implicit alias that
+        # happens to match an output format name is NOT a FORMAT clause.
+        ("select format JSON", "select format JSON"),
+        ("select a, format JSON", "select a, format JSON"),
+        (
+            "WITH 1 AS format SELECT format JSON",
+            "WITH 1 AS format SELECT format JSON",
+        ),
         # FORMAT ... SETTINGS ... : only FORMAT is dropped, SETTINGS is kept.
         (
             "select 1 format CSV settings output_format_csv_crlf_end_of_line = 1",
