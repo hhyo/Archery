@@ -52,6 +52,11 @@ _CLICKHOUSE_QUERY_FORMATS = {"FixedString": "string"}
 # A ClickHouse identifier segment: backtick-, double-quote- or bare-quoted.
 _CK_IDENT = r"(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[A-Za-z_][0-9A-Za-z_]*)"
 
+# A cluster name in an ``ON CLUSTER <name>`` clause. ClickHouse also accepts a
+# single-quoted string literal for the cluster name, which _CK_IDENT does not
+# cover.
+_CLUSTER_NAME = rf"(?:{_CK_IDENT}|'(?:[^']|'')+')"
+
 # Optional database-qualified table reference.
 _TABLE_REF = rf"{_CK_IDENT}(?:\s*\.\s*{_CK_IDENT})?"
 
@@ -315,12 +320,72 @@ def get_client(**kwargs):
     return clickhouse_connect.get_client(**kwargs)
 
 
+# Transport exception type names (urllib3 / ssl) used to turn the generic
+# "Error executing HTTP request" (produced by show_clickhouse_errors="scrub")
+# into a short, address-free reason. A read timeout is reported separately
+# because the server may have kept running and committed the statement.
+_READ_TIMEOUT_NAMES = frozenset({"ReadTimeoutError", "ReadTimeout", "ReadTimedOut"})
+_CONNECT_TIMEOUT_NAMES = frozenset({"ConnectTimeoutError", "ConnectTimeout"})
+_CONNECTION_REFUSED_NAMES = frozenset(
+    {
+        "NewConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "NameResolutionError",
+        "ConnectionError",
+    }
+)
+_SSL_ERROR_NAMES = frozenset(
+    {
+        "SSLError",
+        "SSLCertVerificationError",
+        "SSLCertificateError",
+        "CertificateError",
+        "CertificateVerifyError",
+    }
+)
+
+
+def _error_cause_chain(error):
+    """Yield *error* and its ``__cause__``/``__context__`` chain, deduplicated."""
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _describe_connection_error(error):
+    """Return a short, address-free reason for a transport error, or None.
+
+    The host/port and certificate names stay hidden; only the failure category
+    (read timeout / connect timeout / connection refused / TLS) is reported.
+    """
+    names = {type(exc).__name__ for exc in _error_cause_chain(error)}
+    if names & _READ_TIMEOUT_NAMES:
+        return "读取超时，结果未知，请先核对数据库状态，再决定是否重试"
+    if names & _SSL_ERROR_NAMES:
+        return "TLS 连接失败（证书不受信任或主机名不符），请检查实例证书配置"
+    if names & _CONNECT_TIMEOUT_NAMES:
+        return "连接超时，请检查实例地址、端口与网络连通性"
+    if names & _CONNECTION_REFUSED_NAMES:
+        return "无法连接数据库，请检查实例地址、端口与网络连通性"
+    return None
+
+
 def _format_error(error):
     """Normalize exception text for display in the query result."""
     message = str(error).split("Stack trace")[0].strip()
     # Never expose the database address (clickhouse-connect appends
     # ``(for url http://host:port)`` when show_clickhouse_errors is True).
     message = _ERROR_URL_RE.sub("", message).strip()
+    # Transport errors all collapse to "Error executing HTTP request" under
+    # show_clickhouse_errors="scrub"; surface a short reason from the cause
+    # chain instead of the generic message.
+    reason = _describe_connection_error(error)
+    if reason:
+        return reason
     return message or error.__class__.__name__
 
 
@@ -333,20 +398,32 @@ def _format_error(error):
 # duplicate their side effects.
 _READONLY_ERROR_CODES = frozenset({164, 452})
 _READONLY_ERROR_NAMES = frozenset({"READONLY", "SETTING_CONSTRAINT_VIOLATION"})
+# clickhouse-connect raises this client-side, *before* the statement is sent,
+# when a settings profile marks max_execution_time readonly. It carries no
+# error code or name and its text has no "in readonly mode", so it needs its
+# own (anchored) pattern. Anchoring to the exact client message keeps a user
+# ``throwIf(..., 'Setting max_execution_time is readonly')`` (a server error
+# prefixed with ``Code: 395 ...``) from being mistaken for it.
+_READONLY_SETTING_MESSAGE_RE = re.compile(r"^Setting .+ is readonly$")
 
 
 def _is_readonly_settings_error(error):
     """Return True only for a verified read-only/settings-constraint error.
 
     clickhouse-connect sets ``code`` (numeric) and ``name`` (symbolic) on
-    server errors, so the check is precise; the message fallback covers
-    transports that expose neither attribute.
+    server errors, so the check is precise; the message fallbacks cover
+    transports that expose neither attribute, including the client-side
+    ``Setting <key> is readonly`` ProgrammingError raised before the statement
+    is sent (retrying without the setting is safe in that case).
     """
     if getattr(error, "code", None) in _READONLY_ERROR_CODES:
         return True
     if getattr(error, "name", None) in _READONLY_ERROR_NAMES:
         return True
-    return " in readonly mode" in str(error)
+    message = str(error)
+    if " in readonly mode" in message:
+        return True
+    return _READONLY_SETTING_MESSAGE_RE.match(message) is not None
 
 
 def _flatten_tokens(sql):
@@ -738,6 +815,80 @@ def _is_describable_query(statement):
     return _first_keyword(statement) in _DESCRIBABLE_QUERY_KEYWORDS
 
 
+def _is_explain_insert(sql):
+    """Return True for an EXPLAIN statement whose subject is an INSERT.
+
+    ``EXPLAIN AST/SYNTAX ... INSERT ...`` replies with a textual AST/syntax
+    dump that some ClickHouse servers do not deliver in Native format, so the
+    native decoder fails. Detection is token based (first keyword EXPLAIN plus
+    a later top-level INSERT keyword) so string/comment literals and a crafted
+    ``/*...*/`` comment bomb cannot trigger false positives or backtracking.
+    """
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        return False
+    meaningful = _meaningful_indices(tokens)
+    if not meaningful:
+        return False
+    first = tokens[meaningful[0]][0]
+    if first.ttype in String or first.value.upper() != "EXPLAIN":
+        return False
+    for index in meaningful[1:]:
+        token = tokens[index][0]
+        if token.ttype in String or token.ttype in Comment:
+            continue
+        if token.value.upper() == "INSERT":
+            return True
+    return False
+
+
+# ClickHouse TabSeparated escape sequences: ``\\``, ``\t``, ``\n``, ``\0``
+# (and ``\r`` for completeness). raw_query() without a FORMAT returns the
+# default TabSeparated output, so these must be unescaped.
+_TSV_ESCAPES = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r", "0": "\0"}
+
+
+def _unescape_tsv_field(value):
+    """Decode TabSeparated escape sequences in a single field value."""
+    out = []
+    index = 0
+    length = len(value)
+    while index < length:
+        char = value[index]
+        if char == "\\" and index + 1 < length:
+            replacement = _TSV_ESCAPES.get(value[index + 1])
+            if replacement is not None:
+                out.append(replacement)
+                index += 2
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _extract_raw_explain_result(raw):
+    """Build a ``(column_list, rows)`` pair from a raw TabSeparated response.
+
+    ``EXPLAIN`` returns a single ``explain`` String column; raw_query() without
+    a FORMAT gets the server's default TabSeparated output, whose escaped
+    fields (``\n``, ``\t``, ``\\``) are unescaped here before splitting.
+    """
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        text = "" if raw is None else str(raw)
+    rows = []
+    for line in text.split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if not line:
+            continue
+        rows.append(tuple(_unescape_tsv_field(field) for field in line.split("\t")))
+    return ["explain"], rows
+
+
 def _is_unlocalized_datetime_column(column_type):
     """True for a DateTime/DateTime64 type whose column timezone is missing.
 
@@ -859,6 +1010,13 @@ class ClickHouseEngine(EngineBase):
                     key_path = self._write_temp_pem(client_key)
                     self._temp_cert_files.append(key_path)
                     kwargs["client_cert_key"] = key_path
+                # clickhouse-connect defaults to "mutual" TLS auth when a
+                # client cert is set, which switches to certificate-based
+                # headers and drops the password (Basic) auth the server is
+                # configured for, yielding a 516. "strict" keeps presenting the
+                # client certificate at the TLS layer while still sending
+                # username/password authentication.
+                kwargs["tls_mode"] = "strict"
         except OSError as error:
             logger.warning("ClickHouse SSL 证书临时文件写入失败: %s", error)
         return kwargs
@@ -1172,24 +1330,33 @@ class ClickHouseEngine(EngineBase):
             settings = self._build_settings(kwargs)
             self._apply_http_timeout(conn, settings)
             statement = self._normalize_query_sql(sql, query_limit)
-            # clickhouse-connect (>=1.14.0) classifies INSERT with a
-            # token-based leading-keyword check, so an EXPLAIN or SELECT whose
-            # text merely mentions ``INSERT INTO`` is still sent through the
-            # normal Native query path and its result is parsed correctly.
-            query_result = self._call_client(
-                conn.query,
-                statement,
-                settings,
-                parameters,
-                query_formats=_CLICKHOUSE_QUERY_FORMATS,
-            )
-            column_list, rows = self._extract_result(query_result)
-            column_types = getattr(query_result, "column_types", ()) or ()
-            unlocalized_datetime = bool(
-                rows
-                and not getattr(conn, "protocol_version", 0)
-                and _has_unlocalized_datetime_column(column_types)
-            )
+            # EXPLAIN of an INSERT statement returns a textual AST/syntax dump
+            # that some servers do not deliver in Native format (they reply in
+            # TabSeparated regardless of ``FORMAT Native``), which makes the
+            # native decoder fail with "Unrecognized ClickHouse type base".
+            # Those are fetched with raw_query() and unescaped into the single
+            # ``explain`` column. Everything else -- including a SELECT whose
+            # text merely mentions INSERT -- goes through the Native path.
+            if _is_explain_insert(statement):
+                raw = self._call_client(conn.raw_query, statement, settings, parameters)
+                column_list, rows = _extract_raw_explain_result(raw)
+                column_types = ()
+                unlocalized_datetime = False
+            else:
+                query_result = self._call_client(
+                    conn.query,
+                    statement,
+                    settings,
+                    parameters,
+                    query_formats=_CLICKHOUSE_QUERY_FORMATS,
+                )
+                column_list, rows = self._extract_result(query_result)
+                column_types = getattr(query_result, "column_types", ()) or ()
+                unlocalized_datetime = bool(
+                    rows
+                    and not getattr(conn, "protocol_version", 0)
+                    and _has_unlocalized_datetime_column(column_types)
+                )
             if not column_list or unlocalized_datetime:
                 schema = self._describe_query_columns(
                     conn, statement, parameters=parameters
@@ -1382,7 +1549,7 @@ class ClickHouseEngine(EngineBase):
                             # Merge/Distributed 表上的 ON CLUSTER UPDATE/DELETE
                             # 会绕过下方仅 *MergeTree 的限制。
                             alter_action = re.match(
-                                rf"(?:on\s+cluster\s+{_CK_IDENT}\s+)?(delete|update)\s+",
+                                rf"(?:on\s+cluster\s+{_CLUSTER_NAME}\s+)?(delete|update)\s+",
                                 statement[alter_match.end() :],
                                 re.IGNORECASE,
                             )

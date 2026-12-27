@@ -11,7 +11,9 @@ import pytest
 from sql.engines.clickhouse import (
     ClickHouseEngine,
     EXECUTE_SEND_RECEIVE_TIMEOUT,
+    _extract_raw_explain_result,
     _format_error,
+    _is_explain_insert,
     _is_readonly_settings_error,
     _parse_insert_table,
 )
@@ -118,6 +120,8 @@ def test_get_connection_https_uses_instance_ssl_fields(mock_get_client, mock_ins
     assert "ca_cert" not in kwargs
     assert kwargs["client_cert"].endswith(".pem")
     assert kwargs["client_cert_key"].endswith(".pem")
+    # A client cert must keep password (Basic) auth: tls_mode="strict".
+    assert kwargs["tls_mode"] == "strict"
     paths = [kwargs["client_cert"], kwargs["client_cert_key"]]
     engine.close()
     assert all(not os.path.exists(path) for path in paths)
@@ -327,25 +331,27 @@ def test_execute_workflow_fail_stop(mock_get_client, engine):
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
-def test_query_explain_insert_uses_query(mock_get_client, engine):
+def test_query_explain_insert_uses_raw_query(mock_get_client, engine):
+    # EXPLAIN of an INSERT returns a TabSeparated AST dump on servers that do
+    # not honor FORMAT Native for it, so it is fetched via raw_query() and
+    # unescaped into the single ``explain`` column.
     mock_client = mock_get_client.return_value
-    mock_client.query.return_value = _query_result(
-        [("Expression ((Projection + Before ORDER BY))",), ("ReadFromTable",)],
-        columns=("explain",),
+    mock_client.raw_query.return_value = (
+        b"Expression ((Projection + Before ORDER BY))\\nReadFromTable"
     )
 
-    rs = engine.query(sql="EXPLAIN AST INSERT INTO db.t VALUES (1)")
+    rs = engine.query(sql="EXPLAIN AST INSERT INTO db.t SELECT 1")
 
-    mock_client.raw_query.assert_not_called()
-    mock_client.query.assert_called_once()
+    mock_client.query.assert_not_called()
+    mock_client.raw_query.assert_called_once()
     assert (
-        mock_client.query.call_args.args[0] == "EXPLAIN AST INSERT INTO db.t VALUES (1)"
+        mock_client.raw_query.call_args.args[0]
+        == "EXPLAIN AST INSERT INTO db.t SELECT 1"
     )
     assert rs.error is None
     assert rs.column_list == ["explain"]
     assert rs.rows == [
-        ("Expression ((Projection + Before ORDER BY))",),
-        ("ReadFromTable",),
+        ("Expression ((Projection + Before ORDER BY))\nReadFromTable",),
     ]
     mock_client.close.assert_called_once()
 
@@ -765,6 +771,25 @@ def test_query_retries_without_timeout_setting_for_readonly_profile(
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_retries_on_client_side_readonly_setting(mock_get_client, engine):
+    # clickhouse-connect raises ``Setting max_execution_time is readonly`` as a
+    # client-side ProgrammingError before sending the statement, so dropping the
+    # setting and retrying is safe (nothing was executed yet).
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = [
+        Exception("Setting max_execution_time is readonly"),
+        _query_result([("v1",)], columns=("k1",)),
+    ]
+
+    rs = engine.query(sql="select 1", max_execution_time=60000)
+
+    assert rs.error is None
+    assert rs.rows == [("v1",)]
+    assert mock_client.query.call_count == 2
+    assert mock_client.query.call_args_list[1].kwargs["settings"] is None
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
 def test_execute_retries_without_timeout_setting_for_readonly_profile(
     mock_get_client, engine
 ):
@@ -820,6 +845,11 @@ def test_is_readonly_settings_error_recognizes_codes_and_names():
             "setting in readonly mode. (READONLY)"
         )
     )
+    # clickhouse-connect raises this client-side (ProgrammingError) before the
+    # statement is sent; it has no code/name and no "in readonly mode".
+    assert _is_readonly_settings_error(
+        Exception("Setting max_execution_time is readonly")
+    )
 
 
 def test_is_readonly_settings_error_rejects_unrelated_errors():
@@ -833,6 +863,16 @@ def test_is_readonly_settings_error_rejects_unrelated_errors():
         Exception("throwIf: max_execution_time exceeded")
     )
     assert not _is_readonly_settings_error(Exception("Code: 62. Syntax error"))
+    # A server throwIf whose own message literally mirrors the client-side text
+    # is still a server error (code 395) and must not trigger a retry. The
+    # anchored client message pattern does not match the "Code: 395 ..." prefix.
+    assert not _is_readonly_settings_error(
+        _clickhouse_error(
+            code=395,
+            name="FUNCTION_THROW_IF_VALUE_IS_NON_ZERO",
+            message="Code: 395. DB::Exception: Setting max_execution_time is readonly",
+        )
+    )
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
@@ -1085,3 +1125,96 @@ def test_get_connection_https_tunnel_sets_server_host_name(
     assert kwargs["secure"] is True
     assert kwargs["server_host_name"] == "ch1"
     assert mock_ssh.call_args.args[1] == 8443
+
+
+# --- EXPLAIN-INSERT routing, TabSeparated unescaping, transport error causes ---
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("EXPLAIN AST INSERT INTO t SELECT 1", True),
+        ("EXPLAIN SYNTAX INSERT INTO t SELECT 1", True),
+        ("explain ast insert into t values(1)", True),
+        ("EXPLAIN PLAN INSERT INTO t SELECT 1", True),
+        ("EXPLAIN SELECT 1", False),
+        ("SELECT 'INSERT INTO t'", False),
+        ("EXPLAIN SELECT insert_col, into_col FROM t", False),
+        ("EXPLAIN SELECT 1 /* INSERT INTO t */", False),
+    ],
+)
+def test_is_explain_insert(sql, expected):
+    assert _is_explain_insert(sql) is expected
+
+
+def test_extract_raw_explain_result_unescapes_tab_separated():
+    # TabSeparated escapes: \t (tab), \n (newline), \0 (NUL), \\ (backslash).
+    raw = b"Expression (a\\tb)\\nReadFromTable" + b"\\0" + b"end\nsecond line"
+    column_list, rows = _extract_raw_explain_result(raw)
+    assert column_list == ["explain"]
+    assert rows == [
+        ("Expression (a\tb)\nReadFromTable\x00end",),
+        ("second line",),
+    ]
+
+
+def test_extract_raw_explain_result_str_input():
+    column_list, rows = _extract_raw_explain_result("plain text\nrow2")
+    assert column_list == ["explain"]
+    assert rows == [("plain text",), ("row2",)]
+
+
+def _transport_error(cause_name):
+    error = Exception("Error executing HTTP request")
+    error.__cause__ = type(cause_name, (Exception,), {})("boom")
+    return error
+
+
+def test_format_error_read_timeout_is_unknown_result():
+    message = _format_error(_transport_error("ReadTimeoutError"))
+    assert "结果未知" in message
+    assert "重试" in message
+
+
+def test_format_error_ssl_error_hides_host():
+    message = _format_error(_transport_error("SSLError"))
+    assert "证书" in message
+    assert "http" not in message
+
+
+def test_format_error_connection_refused():
+    assert "无法连接数据库" in _format_error(_transport_error("NewConnectionError"))
+    assert "无法连接数据库" in _format_error(_transport_error("NameResolutionError"))
+
+
+def test_format_error_connect_timeout():
+    assert "连接超时" in _format_error(_transport_error("ConnectTimeoutError"))
+
+
+def test_format_error_plain_message_passthrough():
+    assert (
+        _format_error(Exception("Code: 62. Syntax error")) == "Code: 62. Syntax error"
+    )
+
+
+# --- ON CLUSTER with a single-quoted cluster name ---
+
+
+def test_execute_check_alter_on_cluster_single_quoted_distributed_rejects_update(
+    engine,
+):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = (
+        "ALTER TABLE `track_event_detail` ON CLUSTER 'c1' "
+        "UPDATE `event_name` = 'x' WHERE `id` = 1"
+    )
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "Distributed"}
+    ), patch.object(engine, "_execute_single_command") as mock_command:
+        result = engine.execute_check(db_name="aibet", sql=sql)
+
+    assert result.rows[0].errlevel == 2
+    assert "DELETE与UPDATE仅支持*MergeTree引擎表" in result.rows[0].errormessage
+    mock_command.assert_not_called()
