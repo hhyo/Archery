@@ -12,12 +12,14 @@ from sql.engines.clickhouse import (
     ClickHouseEngine,
     EXECUTE_SEND_RECEIVE_TIMEOUT,
     _alter_has_mutation,
+    _apply_schema_timezones,
     _extract_raw_explain_result,
     _format_error,
     _has_top_clause,
     _is_explain_insert,
     _is_format_insert,
     _is_readonly_settings_error,
+    _is_unlocalized_datetime_column,
     _normalize_table_name,
     _parse_insert_table,
     _split_statements,
@@ -1169,6 +1171,95 @@ def test_query_modern_server_skips_describe_for_bare_datetime(mock_get_client, e
 
     assert rs.rows == [(datetime(2024, 1, 1, 19, 4, 5),)]
     assert mock_client.query.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "column_type,expected",
+    [
+        (Mock(base_type="DateTime", tzinfo=None), True),
+        (Mock(base_type="DateTime", tzinfo=ZoneInfo("UTC")), False),
+        (Mock(base_type="DateTime64", tzinfo=None), True),
+        (Mock(base_type="String"), False),
+        # Nested DateTime inside a container must also be detected.
+        (
+            Mock(
+                base_type="Array", element_type=Mock(base_type="DateTime", tzinfo=None)
+            ),
+            True,
+        ),
+        (
+            Mock(
+                base_type="Array",
+                element_type=Mock(base_type="DateTime", tzinfo=ZoneInfo("UTC")),
+            ),
+            False,
+        ),
+        (
+            Mock(
+                base_type="Tuple",
+                element_types=[
+                    Mock(base_type="String"),
+                    Mock(base_type="DateTime", tzinfo=None),
+                ],
+            ),
+            True,
+        ),
+        (
+            Mock(base_type="Map", value_type=Mock(base_type="DateTime", tzinfo=None)),
+            True,
+        ),
+        (Mock(base_type="Array", element_type=Mock(base_type="String")), False),
+    ],
+)
+def test_is_unlocalized_datetime_column_recurses(column_type, expected):
+    assert _is_unlocalized_datetime_column(column_type) is expected
+
+
+def test_apply_schema_timezones_recurses_into_containers():
+    naive = datetime(2024, 1, 1, 19, 4, 5)
+    rows = [
+        ([naive, naive],),  # Array(DateTime)
+        ({"ts": naive},),  # Map(String, DateTime)
+        ((naive, "x"),),  # Tuple(DateTime, String)
+    ]
+    schema = [
+        ("arr", "Array(DateTime('Asia/Shanghai'))"),
+        ("m", "Map(String, DateTime('Asia/Shanghai'))"),
+        ("t", "Tuple(DateTime('Asia/Shanghai'), String)"),
+    ]
+
+    converted = _apply_schema_timezones(rows, schema)
+
+    expected_dt = datetime(2024, 1, 2, 3, 4, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert converted[0][0] == [expected_dt, expected_dt]
+    assert converted[1][0] == {"ts": expected_dt}
+    assert converted[2][0] == (expected_dt, "x")
+    assert converted[2][0][0].utcoffset().total_seconds() == 8 * 3600
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_old_server_restores_nested_datetime_timezone(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.protocol_version = 0
+    naive = datetime(2024, 1, 1, 19, 4, 5)
+    first_result = _query_result([([naive],)], columns=("arr",))
+    first_result.column_types = (
+        Mock(base_type="Array", element_type=Mock(base_type="DateTime", tzinfo=None)),
+    )
+    mock_client.query.side_effect = [
+        first_result,
+        _describe_result([("arr", "Array(DateTime('Asia/Shanghai'))")]),
+    ]
+
+    rs = engine.query(sql="select [toDateTime('2024-01-02 03:04:05', 'Asia/Shanghai')]")
+
+    assert rs.error is None
+    value = rs.rows[0][0][0]
+    expected = datetime(2024, 1, 2, 3, 4, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert value == expected
+    assert value.utcoffset().total_seconds() == 8 * 3600
+    # The DESCRIBE probe was triggered by the nested DateTime detection.
+    assert mock_client.query.call_count == 2
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")

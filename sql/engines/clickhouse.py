@@ -1264,14 +1264,28 @@ def _extract_raw_explain_result(raw):
 
 
 def _is_unlocalized_datetime_column(column_type):
-    """True for a DateTime/DateTime64 type whose column timezone is missing.
+    """True for a DateTime/DateTime64 type (possibly nested) missing its timezone.
 
     Old ClickHouse servers strip the timezone from HTTP Native format type
     names; clickhouse-connect then decodes the column in UTC (or server tz).
+    Container types (Array/Tuple/Map/Nested) are inspected recursively so a
+    nested DateTime also triggers timezone recovery. Nullable/LowCardinality
+    are wrappers on the underlying type, so their ``base_type`` is already
+    DateTime/DateTime64 and needs no special handling.
     """
     base_type = getattr(column_type, "base_type", None) or type(column_type).__name__
     if base_type in ("DateTime", "DateTime64"):
         return getattr(column_type, "tzinfo", None) is None
+    if base_type in ("Array", "Map", "Tuple", "Nested"):
+        children = []
+        for attribute in ("element_type", "key_type", "value_type"):
+            element = getattr(column_type, attribute, None)
+            if element is not None:
+                children.append(element)
+        element_types = getattr(column_type, "element_types", None)
+        if isinstance(element_types, (list, tuple)):
+            children.extend(element_types)
+        return any(_is_unlocalized_datetime_column(child) for child in children)
     return False
 
 
@@ -1297,12 +1311,32 @@ def _resolve_timezone(tz_name):
         return None
 
 
+def _apply_timezone(value, tz):
+    """Convert a (possibly nested) decoded value to *tz*, recursively.
+
+    A container (list/tuple/dict) is converted element-wise so nested
+    DateTime values inside Array/Tuple/Map are repaired too.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=dt_timezone.utc)
+        return value.astimezone(tz)
+    if isinstance(value, list):
+        return [_apply_timezone(item, tz) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_apply_timezone(item, tz) for item in value)
+    if isinstance(value, dict):
+        return {key: _apply_timezone(item, tz) for key, item in value.items()}
+    return value
+
+
 def _apply_schema_timezones(rows, schema):
     """Convert naive/UTC decoded DateTime values to the column timezone.
 
     Used only for servers that strip the timezone from HTTP Native type names.
     *schema* is the result of ``DESCRIBE (<query>)``: a list of
-    ``(column_name, column_type)`` pairs in result column order.
+    ``(column_name, column_type)`` pairs in result column order. Nested
+    DateTime values (inside Array/Tuple/Map) are repaired recursively.
     """
     timezones = []
     has_explicit_tz = False
@@ -1321,12 +1355,7 @@ def _apply_schema_timezones(rows, schema):
         for index, tz in enumerate(timezones):
             if tz is None or index >= len(new_row):
                 continue
-            value = new_row[index]
-            if not isinstance(value, datetime):
-                continue
-            if value.tzinfo is None:
-                value = value.replace(tzinfo=dt_timezone.utc)
-            new_row[index] = value.astimezone(tz)
+            new_row[index] = _apply_timezone(new_row[index], tz)
         converted.append(tuple(new_row))
     return converted
 
