@@ -14,9 +14,12 @@ from sql.engines.clickhouse import (
     _alter_has_mutation,
     _extract_raw_explain_result,
     _format_error,
+    _has_top_clause,
     _is_explain_insert,
+    _is_format_insert,
     _is_readonly_settings_error,
     _parse_insert_table,
+    _split_statements,
 )
 from sql.engines.models import ResultSet, ReviewSet
 
@@ -296,6 +299,41 @@ def test_execute_multiple_statements_keep_same_client(mock_get_client, engine):
     ]
     assert mock_client.command.call_args.kwargs["settings"] == {"max_execution_time": 2}
     mock_client.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        # A trailing semicolon in raw FORMAT payload is data, not a terminator.
+        ("INSERT INTO t FORMAT CSV\nabc;", ["INSERT INTO t FORMAT CSV\nabc;"]),
+        (
+            "INSERT INTO t (s) FORMAT CSV\nabc;",
+            ["INSERT INTO t (s) FORMAT CSV\nabc;"],
+        ),
+        ("INSERT INTO t FORMAT TSV\na\tb;", ["INSERT INTO t FORMAT TSV\na\tb;"]),
+        (
+            "INSERT INTO t SETTINGS a=1 FORMAT CSV\nabc;",
+            ["INSERT INTO t SETTINGS a=1 FORMAT CSV\nabc;"],
+        ),
+        # VALUES / SELECT / WITH inserts still strip their terminator.
+        ("INSERT INTO t VALUES (1, 2);", ["INSERT INTO t VALUES (1, 2)"]),
+        ("INSERT INTO t (a) VALUES (1);", ["INSERT INTO t (a) VALUES (1)"]),
+        (
+            "INSERT INTO t SELECT * FROM src;",
+            ["INSERT INTO t SELECT * FROM src"],
+        ),
+    ],
+)
+def test_split_statements_preserves_format_payload_semicolon(sql, expected):
+    assert _split_statements(sql) == expected
+
+
+def test_is_format_insert_detects_only_raw_format_payloads():
+    assert _is_format_insert("INSERT INTO t FORMAT CSV\nabc;") is True
+    assert _is_format_insert("INSERT INTO t (s) FORMAT JSONEachRow\n{};") is True
+    assert _is_format_insert("INSERT INTO t VALUES (1)") is False
+    assert _is_format_insert("INSERT INTO t SELECT * FROM s") is False
+    assert _is_format_insert("SELECT 1 FORMAT JSON") is False
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
@@ -1123,6 +1161,17 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
         (
             "select * from t order by a offset 1 row fetch first 3 rows only",
             "select * from t order by a offset 1 row fetch first 3 rows only;",
+        ),
+        # ClickHouse SELECT TOP n (SQL Server style) already bounds the result
+        # and cannot be combined with LIMIT, so no second LIMIT is appended.
+        (
+            "WITH 1 AS x SELECT TOP 3 number FROM numbers(10)",
+            "WITH 1 AS x SELECT TOP 3 number FROM numbers(10);",
+        ),
+        ("SELECT TOP 10 * FROM t", "SELECT TOP 10 * FROM t;"),
+        (
+            "SELECT TOP 3 WITH TIES number FROM numbers(10) ORDER BY number",
+            "SELECT TOP 3 WITH TIES number FROM numbers(10) ORDER BY number;",
         ),
     ],
 )

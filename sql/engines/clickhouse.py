@@ -245,16 +245,17 @@ def _find_closing_paren(sql, open_index):
     return None
 
 
-def _has_insert_data_clause(rest):
-    """Return True when *rest* holds ``[SETTINGS ...] VALUES|FORMAT|SELECT|WITH``.
+def _insert_data_clause_keyword(rest):
+    """Return the INSERT data-clause keyword, one of VALUES/FORMAT/SELECT/WITH.
 
+    Returns ``None`` when *rest* does not hold ``[SETTINGS ...] VALUES|FORMAT|SELECT|WITH``.
     Only top-level tokens count, and strings/comments are ignored, so a
     SETTINGS value containing a keyword-like word is not mistaken for the
     data clause.
     """
     tokens = _flatten_tokens(rest)
     if not tokens:
-        return False
+        return None
     depth = 0
     seen_first = False
     for token, _, _ in tokens:
@@ -262,7 +263,7 @@ def _has_insert_data_clause(rest):
             continue
         if token.ttype in String:
             if not seen_first:
-                return False
+                return None
             continue
         value = token.value
         if value == "(":
@@ -278,10 +279,15 @@ def _has_insert_data_clause(rest):
             seen_first = True
             if keyword == "SETTINGS":
                 continue
-            return keyword in _INSERT_DATA_CLAUSE_KEYWORDS
+            return keyword if keyword in _INSERT_DATA_CLAUSE_KEYWORDS else None
         if keyword in _INSERT_DATA_CLAUSE_KEYWORDS:
-            return True
-    return False
+            return keyword
+    return None
+
+
+def _has_insert_data_clause(rest):
+    """Return True when *rest* holds ``[SETTINGS ...] VALUES|FORMAT|SELECT|WITH``."""
+    return _insert_data_clause_keyword(rest) is not None
 
 
 def _parse_insert_table(statement, db_name=None):
@@ -312,6 +318,31 @@ def _parse_insert_table(statement, db_name=None):
     if not _has_insert_data_clause(text[index:]):
         return None
     return _normalize_table_name(raw_table, db_name)
+
+
+def _is_format_insert(sql):
+    """Return True when *sql* is an INSERT whose payload is a raw FORMAT.
+
+    ``INSERT INTO t FORMAT CSV`` (or TabSeparated/JSONEachRow/...) is followed
+    by raw data rather than a SQL expression, so the payload's trailing
+    semicolon is data and must not be stripped as a statement terminator.
+    """
+    text = sql or ""
+    prefix = _INSERT_PREFIX_RE.match(text)
+    if not prefix:
+        return False
+    table_match = _TABLE_REF_RE.match(text, prefix.end())
+    if not table_match:
+        return False
+    index = table_match.end()
+    while index < len(text) and text[index].isspace():
+        index += 1
+    if index < len(text) and text[index] == "(":
+        closing = _find_closing_paren(text, index)
+        if closing is None:
+            return False
+        index = closing
+    return _insert_data_clause_keyword(text[index:]) == "FORMAT"
 
 
 # Trailing request URL appended by clickhouse-connect to HTTP errors.
@@ -666,7 +697,14 @@ def _split_statements(sql):
         raw_statements = [sql]
     statements = []
     for raw_statement in raw_statements:
-        statement = _strip_trailing_semicolons(raw_statement)
+        if _is_format_insert(raw_statement):
+            # ``INSERT ... FORMAT <fmt>`` carries raw data after the FORMAT
+            # clause; a trailing semicolon there is data, not a SQL terminator,
+            # so it is preserved verbatim (only surrounding whitespace is
+            # trimmed).
+            statement = raw_statement.strip()
+        else:
+            statement = _strip_trailing_semicolons(raw_statement)
         if not statement:
             continue
         tokens = _flatten_tokens(statement)
@@ -887,6 +925,53 @@ def _ends_with_limit_by(sql):
         elif saw_by and value in _LIMIT_NOT_CLAUSE_FOLLOWERS:
             return False
     return saw_by
+
+
+def _has_top_clause(sql):
+    """Return True when an outer SELECT carries a ``TOP n`` clause.
+
+    ClickHouse accepts SQL Server style ``SELECT TOP n [WITH TIES] ...`` as a
+    LIMIT alias and forbids combining TOP with LIMIT, so ``filter_sql`` must
+    not append one. Detection is token based and depth aware: TOP only counts
+    when it directly follows a top-level SELECT (a CTE's SELECT qualifies) and
+    is followed by an integer, so ``SELECT top FROM t`` (an identifier) is not
+    a match.
+    """
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        return False
+    depth = 0
+    top_tokens = []
+    for token, _, _ in tokens:
+        if token.is_whitespace or token.ttype in Comment:
+            continue
+        value = token.value
+        if value == "(":
+            if depth == 0:
+                top_tokens.append(token)
+            depth += 1
+            continue
+        if value == ")":
+            depth = max(depth - 1, 0)
+            if depth == 0:
+                top_tokens.append(token)
+            continue
+        if depth == 0:
+            top_tokens.append(token)
+
+    for index in range(len(top_tokens) - 2):
+        token = top_tokens[index]
+        if token.ttype in String or token.value.upper() != "SELECT":
+            continue
+        nxt = top_tokens[index + 1]
+        if nxt.ttype in String or nxt.value.upper() != "TOP":
+            continue
+        after = top_tokens[index + 2]
+        if after.ttype in String or after.ttype in Comment:
+            continue
+        if re.match(r"^\d+$", after.value):
+            return True
+    return False
 
 
 def _standalone_offset_index(sql):
@@ -1730,7 +1815,9 @@ class ClickHouseEngine(EngineBase):
                         f"{body[:offset_index]}limit {target_limit} "
                         f"{body[offset_index:]}"
                     )
-                elif not _has_trailing_limit_clause(body) or _ends_with_limit_by(body):
+                elif (
+                    not _has_trailing_limit_clause(body) or _ends_with_limit_by(body)
+                ) and not _has_top_clause(body):
                     body = f"{body} limit {target_limit}"
             trailing_clauses = " ".join(clause for _, clause in clauses)
             if trailing_clauses:
