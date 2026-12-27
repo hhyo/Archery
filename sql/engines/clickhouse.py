@@ -9,16 +9,22 @@ HTTP client and keeps working with newer ClickHouse versions because the HTTP
 interface is protocol-version independent.
 
 HTTP port resolution:
-- Normal instances use the SysConfig ``ck_http_port`` (default 8123), so
-  existing instances configured with the native port (9000) keep working.
+- The ClickHouse instance port is used as the HTTP(S) port directly, so
+  several instances on one host can expose different HTTP/HTTPS ports and
+  HTTPS ports (e.g. 8443) can be configured per instance.
 - When an SSH tunnel is configured Archery rewrites ``self.host``/``self.port``
-  to the local forwarded endpoint; in that case the local forwarded port must
-  be used instead of the global HTTP port.
+  to the local forwarded endpoint; the tunnel forwards to the instance port.
+- Existing instances configured with the old native TCP port (9000) must be
+  updated to the ClickHouse HTTP(S) port (8123 by default, 8443 for HTTPS).
 """
 
 import logging
 import math
+import os
 import re
+import tempfile
+from datetime import datetime, timezone as dt_timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import clickhouse_connect
 import sqlparse
@@ -32,7 +38,16 @@ from . import EngineBase
 
 logger = logging.getLogger("default")
 
-DEFAULT_HTTP_PORT = 8123
+# clickhouse-connect's default read timeout is 300 seconds, which is too short
+# for long running workflow statements (e.g. INSERT ... SELECT, ALTER TABLE
+# UPDATE). Interactive queries use max_execution_time + 10s instead; workflow
+# execution gets this longer client-side read timeout.
+EXECUTE_SEND_RECEIVE_TIMEOUT = 3600
+
+# FixedString defaults to clickhouse-connect's "native" read format, returning
+# NUL padded bytes. Fetch it as text so trailing \x00 padding is stripped, as
+# the previous clickhouse-driver connector did.
+_CLICKHOUSE_QUERY_FORMATS = {"FixedString": "string"}
 
 # A ClickHouse identifier segment: backtick-, double-quote- or bare-quoted.
 _CK_IDENT = r"(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[A-Za-z_][0-9A-Za-z_]*)"
@@ -294,6 +309,10 @@ def _parse_insert_table(statement, db_name=None):
     return _normalize_table_name(raw_table, db_name)
 
 
+# Trailing request URL appended by clickhouse-connect to HTTP errors.
+_ERROR_URL_RE = re.compile(r"\s*\(for url [^)]*\)")
+
+
 def get_client(**kwargs):
     """Indirection to clickhouse_connect.get_client for easier mocking."""
     return clickhouse_connect.get_client(**kwargs)
@@ -302,6 +321,9 @@ def get_client(**kwargs):
 def _format_error(error):
     """Normalize exception text for display in the query result."""
     message = str(error).split("Stack trace")[0].strip()
+    # Never expose the database address (clickhouse-connect appends
+    # ``(for url http://host:port)`` when show_clickhouse_errors is True).
+    message = _ERROR_URL_RE.sub("", message).strip()
     return message or error.__class__.__name__
 
 
@@ -563,26 +585,219 @@ def _first_keyword(sql):
     return ""
 
 
+# The token after LIMIT/OFFSET that proves it is not a limit clause (for
+# example the identifier in ``SELECT limit FROM t``).
+_LIMIT_NOT_CLAUSE_FOLLOWERS = frozenset(
+    {
+        "AS",
+        "BY",
+        "EXCEPT",
+        "FORMAT",
+        "FROM",
+        "GROUP",
+        "HAVING",
+        "INTERSECT",
+        "ORDER",
+        "SELECT",
+        "SETTINGS",
+        "UNION",
+        "WHERE",
+        "WITH",
+    }
+)
+
+_DESCRIBABLE_QUERY_KEYWORDS = frozenset(
+    {"SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "EXISTS", "VALUES"}
+)
+
+_DATETIME_TYPE_TZ_RE = re.compile(
+    r"DateTime(?:64)?\s*\((?:[^()]*,\s*)?'([^']+)'\s*\)", re.IGNORECASE
+)
+
+
+def _has_trailing_limit_clause(sql):
+    """Return True when *sql* already ends with a top-level LIMIT/OFFSET clause.
+
+    Handles forms such as ``LIMIT n WITH TIES``, ``LIMIT 1+1``, standalone
+    ``OFFSET n`` and ``LIMIT n BY expr`` so ``filter_sql`` does not append a
+    second LIMIT clause (which would be a syntax error). Detection is token
+    based so LIMIT inside strings, comments or subqueries is ignored.
+    """
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        return bool(re.search(r"\b(?:limit|offset)\b", sql or "", re.IGNORECASE))
+    depth = 0
+    top_tokens = []
+    for token, _, _ in tokens:
+        if token.is_whitespace or token.ttype in Comment:
+            continue
+        value = token.value
+        if value == "(":
+            if depth == 0:
+                top_tokens.append(token)
+            depth += 1
+            continue
+        if value == ")":
+            depth = max(depth - 1, 0)
+            if depth == 0:
+                top_tokens.append(token)
+            continue
+        if depth == 0:
+            top_tokens.append(token)
+
+    for index in range(len(top_tokens) - 1, -1, -1):
+        token = top_tokens[index]
+        if token.ttype in String:
+            continue
+        keyword = token.value.upper()
+        if keyword not in ("LIMIT", "OFFSET"):
+            continue
+        if index == len(top_tokens) - 1:
+            # ``SELECT limit`` / ``ORDER BY limit``: trailing identifier.
+            continue
+        previous = top_tokens[index - 1] if index > 0 else None
+        if previous is not None and previous.value.upper() in ("AS", "."):
+            continue
+        next_token = top_tokens[index + 1]
+        if next_token.ttype in String:
+            return True
+        next_value = next_token.value.upper()
+        if next_value in _LIMIT_NOT_CLAUSE_FOLLOWERS:
+            continue
+        if next_value in (")", ",", ".", ";"):
+            continue
+        return True
+    return False
+
+
+def _is_describable_query(statement):
+    return _first_keyword(statement) in _DESCRIBABLE_QUERY_KEYWORDS
+
+
+def _is_unlocalized_datetime_column(column_type):
+    """True for a DateTime/DateTime64 type whose column timezone is missing.
+
+    Old ClickHouse servers strip the timezone from HTTP Native format type
+    names; clickhouse-connect then decodes the column in UTC (or server tz).
+    """
+    base_type = getattr(column_type, "base_type", None) or type(column_type).__name__
+    if base_type in ("DateTime", "DateTime64"):
+        return getattr(column_type, "tzinfo", None) is None
+    return False
+
+
+def _has_unlocalized_datetime_column(column_types):
+    if not isinstance(column_types, (list, tuple)):
+        return False
+    return any(
+        _is_unlocalized_datetime_column(column_type) for column_type in column_types
+    )
+
+
+def _extract_schema_timezone(type_name):
+    match = _DATETIME_TYPE_TZ_RE.search(type_name or "")
+    return match.group(1) if match else None
+
+
+def _resolve_timezone(tz_name):
+    if not tz_name:
+        return None
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+
+
+def _apply_schema_timezones(rows, schema):
+    """Convert naive/UTC decoded DateTime values to the column timezone.
+
+    Used only for servers that strip the timezone from HTTP Native type names.
+    *schema* is the result of ``DESCRIBE (<query>)``: a list of
+    ``(column_name, column_type)`` pairs in result column order.
+    """
+    timezones = []
+    has_explicit_tz = False
+    for _, type_name in schema:
+        tz_name = _extract_schema_timezone(type_name)
+        tz = _resolve_timezone(tz_name)
+        if tz is not None:
+            has_explicit_tz = True
+        timezones.append(tz)
+    if not has_explicit_tz or not rows:
+        return rows
+
+    converted = []
+    for row in rows:
+        new_row = list(row)
+        for index, tz in enumerate(timezones):
+            if tz is None or index >= len(new_row):
+                continue
+            value = new_row[index]
+            if not isinstance(value, datetime):
+                continue
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=dt_timezone.utc)
+            new_row[index] = value.astimezone(tz)
+        converted.append(tuple(new_row))
+    return converted
+
+
 class ClickHouseEngine(EngineBase):
     test_query = "SELECT 1"
 
     def __init__(self, instance=None):
         self.config = SysConfig()
-        self.http_port = self._read_http_port()
+        self._tls_server_host_name = None
+        if instance is not None:
+            host = getattr(instance, "host", "") or ""
+            host = host if isinstance(host, str) else ""
+            self._tls_server_host_name = host.split(",")[0].strip() or None
         super(ClickHouseEngine, self).__init__(instance=instance)
         self._server_version = None
+        self._temp_cert_files = []
 
-    def get_tunnel_remote_port(self):
-        # The SSH tunnel must forward to the ClickHouse HTTP port, not to the
-        # native TCP port stored in instance.port.
-        return self.http_port
-
-    def _read_http_port(self):
+    @staticmethod
+    def _write_temp_pem(content):
+        pem = tempfile.NamedTemporaryFile(mode="w", suffix=".pem", delete=False)
         try:
-            port = int(self.config.get("ck_http_port", DEFAULT_HTTP_PORT))
-            return port if port > 0 else DEFAULT_HTTP_PORT
-        except Exception:
-            return DEFAULT_HTTP_PORT
+            pem.write(content)
+            return pem.name
+        finally:
+            pem.close()
+
+    def _ssl_connect_kwargs(self):
+        kwargs = {
+            "secure": True,
+            "verify": bool(getattr(self.instance, "verify_ssl", True)),
+        }
+        # Behind an SSH tunnel the TCP host is 127.0.0.1, but the server
+        # certificate is issued for the real instance host.
+        if getattr(self.instance, "tunnel", None) and self._tls_server_host_name:
+            kwargs["server_host_name"] = self._tls_server_host_name
+
+        def field(name):
+            value = getattr(self.instance, name, "") or ""
+            return value if isinstance(value, str) else ""
+
+        ca_cert = field("ca_cert")
+        client_cert = field("client_cert")
+        client_key = field("client_key")
+        try:
+            if ca_cert and kwargs["verify"]:
+                ca_path = self._write_temp_pem(ca_cert)
+                self._temp_cert_files.append(ca_path)
+                kwargs["ca_cert"] = ca_path
+            if client_cert:
+                cert_path = self._write_temp_pem(client_cert)
+                self._temp_cert_files.append(cert_path)
+                kwargs["client_cert"] = cert_path
+                if client_key:
+                    key_path = self._write_temp_pem(client_key)
+                    self._temp_cert_files.append(key_path)
+                    kwargs["client_cert_key"] = key_path
+        except OSError as error:
+            logger.warning("ClickHouse SSL 证书临时文件写入失败: %s", error)
+        return kwargs
 
     @property
     def _connect_host(self):
@@ -593,12 +808,10 @@ class ClickHouseEngine(EngineBase):
 
     @property
     def _connect_port(self):
-        # EngineBase redirects self.host/self.port to the local SSH tunnel
-        # endpoint when instance.tunnel is configured. Using the global HTTP
-        # port there would bypass the tunnel.
-        if getattr(self, "instance", None) and getattr(self.instance, "tunnel", None):
-            return int(self.port)
-        return int(self.http_port)
+        # self.port is the instance port (the HTTP(S) port) and, when an SSH
+        # tunnel is configured, EngineBase has already rewrote it to the local
+        # forwarded port while the tunnel forwards to get_tunnel_remote_port().
+        return int(self.port)
 
     def get_connection(self, db_name=None):
         if self.conn:
@@ -609,7 +822,13 @@ class ClickHouseEngine(EngineBase):
             "username": self.user,
             "password": self.password,
             "connect_timeout": 10,
+            # Avoid appending the request URL (database address) to SQL errors.
+            "show_clickhouse_errors": "scrub",
         }
+        if getattr(self, "instance", None) is not None and bool(
+            getattr(self.instance, "is_ssl", False)
+        ):
+            connect_kwargs.update(self._ssl_connect_kwargs())
         if db_name:
             connect_kwargs["database"] = db_name
         self.conn = get_client(**connect_kwargs)
@@ -750,25 +969,28 @@ class ClickHouseEngine(EngineBase):
         return settings
 
     @staticmethod
-    def _apply_http_timeout(conn, settings):
+    def _apply_http_timeout(conn, settings, min_read=0):
         seconds = settings.get("max_execution_time")
-        if not seconds:
+        if not seconds and not min_read:
             return
         try:
             from urllib3.util import Timeout
 
             current = getattr(conn, "timeout", None)
-            connect_timeout = getattr(current, "connect_timeout", None) or 10
-            conn.timeout = Timeout(
-                connect=connect_timeout, read=max(int(seconds) + 10, 30)
-            )
+            connect_timeout = getattr(current, "connect_timeout", None)
+            if not isinstance(connect_timeout, (int, float)):
+                connect_timeout = 10
+            read_timeout = max(int(seconds) + 10, 30) if seconds else 30
+            if min_read:
+                read_timeout = max(read_timeout, int(min_read))
+            conn.timeout = Timeout(connect=connect_timeout, read=read_timeout)
         except Exception:
             # Timeout tuning is best effort; server-side max_execution_time
             # setting still applies.
             pass
 
     @staticmethod
-    def _call_client(method, sql, settings, parameters=None):
+    def _call_client(method, sql, settings, parameters=None, **extra_kwargs):
         """Call a clickhouse-connect query/command method with *settings*.
 
         ``max_execution_time`` is sent as a server setting, but accounts with
@@ -780,6 +1002,7 @@ class ClickHouseEngine(EngineBase):
         call_kwargs = {"settings": settings or None}
         if parameters is not None:
             call_kwargs["parameters"] = parameters
+        call_kwargs.update(extra_kwargs)
         try:
             return method(sql, **call_kwargs)
         except Exception as error:
@@ -795,6 +1018,35 @@ class ClickHouseEngine(EngineBase):
                 if key != "max_execution_time"
             } or None
             return method(sql, **call_kwargs)
+
+    @staticmethod
+    def _describe_query_columns(conn, statement, parameters=None):
+        """Return ``[(name, type), ...]`` for a readable *statement*.
+
+        Older ClickHouse servers (no ``client_protocol_version`` support) omit
+        the timezone from DateTime type names and return no header block for
+        empty Native results. ``DESCRIBE (<query>)`` gives the real result
+        columns for both cases. Failures are ignored so metadata probing never
+        breaks the actual query.
+        """
+        body, _ = _split_trailing_clauses(_strip_trailing_semicolons(statement))
+        if not _is_describable_query(body):
+            return []
+        try:
+            # Newlines keep a trailing line comment from swallowing the ")".
+            result = conn.query(f"DESCRIBE (\n{body}\n)", parameters=parameters)
+            _, rows = ClickHouseEngine._extract_result(result)
+        except Exception as error:
+            logger.debug("ClickHouse DESCRIBE 查询列信息失败: %s", error)
+            return []
+        schema = []
+        for row in rows:
+            if not row:
+                continue
+            name = "" if row[0] is None else str(row[0])
+            type_name = "" if len(row) < 2 or row[1] is None else str(row[1])
+            schema.append((name, type_name))
+        return schema
 
     @staticmethod
     def _extract_result(query_result):
@@ -864,10 +1116,11 @@ class ClickHouseEngine(EngineBase):
                 query_limit = 0
             if query_limit < 0:
                 query_limit = 0
-            # clickhouse-connect pushes client.query_limit down as a SQL LIMIT
-            # when the statement is a SELECT without an existing LIMIT.
-            if hasattr(conn, "query_limit"):
-                conn.query_limit = query_limit
+            # LIMIT is pushed down by _normalize_query_sql()/filter_sql().
+            # clickhouse-connect's own query_limit pushdown only checks for a
+            # LIMIT keyword, so it appends a second LIMIT after e.g. a
+            # standalone OFFSET clause and turns a valid query into a syntax
+            # error. Rows are additionally sliced below as a safety net.
             settings = self._build_settings(kwargs)
             self._apply_http_timeout(conn, settings)
             statement = self._normalize_query_sql(sql, query_limit)
@@ -880,11 +1133,31 @@ class ClickHouseEngine(EngineBase):
                 # returns the response untouched, which is all EXPLAIN needs.
                 raw = self._call_client(conn.raw_query, statement, settings, parameters)
                 column_list, rows = self._extract_raw_explain_result(raw)
+                column_types = ()
             else:
                 query_result = self._call_client(
-                    conn.query, statement, settings, parameters
+                    conn.query,
+                    statement,
+                    settings,
+                    parameters,
+                    query_formats=_CLICKHOUSE_QUERY_FORMATS,
                 )
                 column_list, rows = self._extract_result(query_result)
+                column_types = getattr(query_result, "column_types", ()) or ()
+            unlocalized_datetime = bool(
+                rows
+                and not getattr(conn, "protocol_version", 0)
+                and _has_unlocalized_datetime_column(column_types)
+            )
+            if not column_list or unlocalized_datetime:
+                schema = self._describe_query_columns(
+                    conn, statement, parameters=parameters
+                )
+                if schema:
+                    if not column_list:
+                        column_list = [name for name, _ in schema]
+                    if unlocalized_datetime:
+                        rows = _apply_schema_timezones(rows, schema)
             if query_limit > 0 and len(rows) > query_limit:
                 rows = rows[:query_limit]
             result_set.column_list = column_list
@@ -967,7 +1240,13 @@ class ClickHouseEngine(EngineBase):
                     f"limit {sql_offset},{target_limit}", body
                 )
             else:
-                body = f"{body} limit {target_limit}"
+                # Leave LIMIT variants the simple patterns above do not
+                # rewrite (LIMIT n WITH TIES, LIMIT 1+1, LIMIT n BY expr,
+                # standalone OFFSET n) untouched; appending another LIMIT
+                # would be a syntax error. The caller still slices rows to
+                # limit_num in Python.
+                if not _has_trailing_limit_clause(body):
+                    body = f"{body} limit {target_limit}"
             trailing_clauses = " ".join(clause for _, clause in clauses)
             if trailing_clauses:
                 body = f"{body} {trailing_clauses}"
@@ -1240,7 +1519,13 @@ class ClickHouseEngine(EngineBase):
         try:
             conn = self.get_connection(db_name=db_name)
             settings = self._build_settings(kwargs)
-            self._apply_http_timeout(conn, settings)
+            # Workflow statements (INSERT ... SELECT, ALTER TABLE UPDATE, ...)
+            # can run without progress longer than clickhouse-connect's 300s
+            # default read timeout; a client timeout would falsely mark them
+            # failed while the server keeps running and commits the write.
+            self._apply_http_timeout(
+                conn, settings, min_read=EXECUTE_SEND_RECEIVE_TIMEOUT
+            )
             for statement in _split_statements(sql):
                 self._call_client(conn.command, statement, settings, parameters)
         except Exception as e:
@@ -1486,3 +1771,10 @@ class ClickHouseEngine(EngineBase):
         if self.conn:
             self.conn.close()
             self.conn = None
+        for path in getattr(self, "_temp_cert_files", []):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if hasattr(self, "_temp_cert_files"):
+            self._temp_cert_files = []

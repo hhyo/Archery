@@ -2,12 +2,17 @@
 """Unit tests for the clickhouse-connect based ClickHouse engine."""
 
 from unittest.mock import Mock, patch
+from datetime import datetime
+import os
 import time
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from sql.engines.clickhouse import (
     ClickHouseEngine,
+    EXECUTE_SEND_RECEIVE_TIMEOUT,
+    _format_error,
     _is_explain_insert,
     _parse_insert_table,
 )
@@ -24,15 +29,18 @@ def mock_instance():
     ins.db_type = "clickhouse"
     ins.mode = ""
     ins.tunnel = None
+    ins.is_ssl = False
+    ins.verify_ssl = True
+    ins.ca_cert = ""
+    ins.client_cert = ""
+    ins.client_key = ""
     ins.get_username_password.return_value = ("ins_user", "some_str")
     return ins
 
 
 @pytest.fixture
 def engine(mock_instance):
-    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
-        sys_config.return_value.get.return_value = 8123
-        yield ClickHouseEngine(instance=mock_instance)
+    yield ClickHouseEngine(instance=mock_instance)
 
 
 def _query_result(rows=None, columns=()):
@@ -54,26 +62,24 @@ def test_escape_string(engine):
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
-def test_get_connection_uses_http_port(mock_get_client, mock_instance):
-    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
-        sys_config.return_value.get.return_value = 18123
-        engine = ClickHouseEngine(instance=mock_instance)
-        engine.get_connection(db_name="my_db")
+def test_get_connection_uses_instance_port(mock_get_client, mock_instance):
+    mock_instance.port = 18123
+    engine = ClickHouseEngine(instance=mock_instance)
+    engine.get_connection(db_name="my_db")
     kwargs = mock_get_client.call_args.kwargs
     assert kwargs["host"] == "some_host"
     assert kwargs["port"] == 18123
     assert kwargs["username"] == "ins_user"
     assert kwargs["password"] == "some_str"
     assert kwargs["database"] == "my_db"
+    assert kwargs["show_clickhouse_errors"] == "scrub"
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
 def test_get_connection_uses_first_host(mock_get_client, mock_instance):
     mock_instance.host = "host1,host2"
-    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
-        sys_config.return_value.get.return_value = 8123
-        engine = ClickHouseEngine(instance=mock_instance)
-        engine.get_connection()
+    engine = ClickHouseEngine(instance=mock_instance)
+    engine.get_connection()
     assert mock_get_client.call_args.kwargs["host"] == "host1"
     assert "database" not in mock_get_client.call_args.kwargs
 
@@ -84,16 +90,38 @@ def test_get_connection_uses_ssh_tunnel_local_port(
     mock_ssh, mock_get_client, mock_instance
 ):
     mock_instance.tunnel = Mock()
+    mock_instance.port = 8443
     mock_ssh.return_value.get_ssh.return_value = ("127.0.0.1", 54321)
-    with patch("sql.engines.clickhouse.SysConfig") as sys_config:
-        sys_config.return_value.get.return_value = 8123
-        engine = ClickHouseEngine(instance=mock_instance)
-        engine.get_connection()
+    engine = ClickHouseEngine(instance=mock_instance)
+    engine.get_connection()
     kwargs = mock_get_client.call_args.kwargs
     assert kwargs["host"] == "127.0.0.1"
     assert kwargs["port"] == 54321
-    # Tunnel forwards to the HTTP port instead of the native 9000 port.
-    assert mock_ssh.call_args.args[1] == 8123
+    # Tunnel forwards to the instance port (8443 here), not the native 9000.
+    assert mock_ssh.call_args.args[1] == 8443
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_https_uses_instance_ssl_fields(mock_get_client, mock_instance):
+    mock_instance.port = 8443
+    mock_instance.is_ssl = True
+    mock_instance.verify_ssl = False
+    mock_instance.ca_cert = "CA-PEM"
+    mock_instance.client_cert = "CLIENT-CERT-PEM"
+    mock_instance.client_key = "CLIENT-KEY-PEM"
+    engine = ClickHouseEngine(instance=mock_instance)
+    engine.get_connection()
+    kwargs = mock_get_client.call_args.kwargs
+    assert kwargs["port"] == 8443
+    assert kwargs["secure"] is True
+    assert kwargs["verify"] is False
+    # verify=False ignores ca_cert, client cert/key are passed as temp files.
+    assert "ca_cert" not in kwargs
+    assert kwargs["client_cert"].endswith(".pem")
+    assert kwargs["client_cert_key"].endswith(".pem")
+    paths = [kwargs["client_cert"], kwargs["client_cert_key"]]
+    engine.close()
+    assert all(not os.path.exists(path) for path in paths)
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
@@ -125,7 +153,6 @@ def test_query_success_and_limit_pushdown(mock_get_client, engine):
     assert rs.column_list == ["k1", "k2"]
     assert rs.rows == [("v1", "v2")]
     assert rs.affected_rows == 1
-    assert mock_client.query_limit == 10
     args, kwargs = mock_client.query.call_args
     assert args[0] == "select id, name from t where id > 1 limit 10"
     assert kwargs["settings"] == {"max_execution_time": 60}
@@ -188,7 +215,7 @@ def test_query_format_clause_detection(mock_get_client, engine, sql, expected):
     mock_client = mock_get_client.return_value
     mock_client.query.return_value = _query_result([], columns=())
     engine.query(sql=sql)
-    assert mock_client.query.call_args.args[0] == expected
+    assert mock_client.query.call_args_list[0].args[0] == expected
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
@@ -770,3 +797,215 @@ def test_query_does_not_retry_unrelated_errors(mock_get_client, engine):
 
     assert "Syntax error" in rs.error
     assert mock_client.query.call_count == 1
+
+
+def _describe_result(columns):
+    return _query_result(
+        [(name, type_name) for name, type_name in columns], columns=("name", "type")
+    )
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_empty_result_fills_column_names_from_describe(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = [
+        _query_result([], columns=()),
+        _describe_result([("id", "UInt64"), ("name", "String")]),
+    ]
+
+    rs = engine.query(db_name="db", sql="select id, name from t where 0")
+
+    assert rs.error is None
+    assert rs.column_list == ["id", "name"]
+    assert rs.rows == []
+    assert rs.affected_rows == 0
+    assert mock_client.query.call_args_list[0].args[0] == (
+        "select id, name from t where 0"
+    )
+    assert mock_client.query.call_args_list[1].args[0] == (
+        "DESCRIBE (\nselect id, name from t where 0\n)"
+    )
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_describe_failure_keeps_empty_columns(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = [
+        _query_result([], columns=()),
+        Exception("Code: 62. Syntax error"),
+    ]
+
+    rs = engine.query(sql="select id from t where 0")
+
+    assert rs.error is None
+    assert rs.column_list == []
+    assert rs.rows == []
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_old_server_restores_datetime_column_timezone(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    # Server without client_protocol_version support strips the timezone from
+    # Native type names; clickhouse-connect decodes the column as naive UTC.
+    mock_client.protocol_version = 0
+    first_result = _query_result([(datetime(2024, 1, 1, 19, 4, 5),)], columns=("ts",))
+    first_result.column_types = (Mock(base_type="DateTime", tzinfo=None),)
+    mock_client.query.side_effect = [
+        first_result,
+        _describe_result([("ts", "DateTime('Asia/Shanghai')")]),
+    ]
+
+    rs = engine.query(sql="select ts from t")
+
+    assert rs.error is None
+    value = rs.rows[0][0]
+    expected = datetime(2024, 1, 2, 3, 4, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert value == expected
+    assert value.utcoffset().total_seconds() == 8 * 3600
+    # ExtendJSONEncoderFTime (used by the query API) renders datetime with
+    # isoformat(" "), keeping the timezone offset marker.
+    assert value.isoformat(" ") == "2024-01-02 03:04:05+08:00"
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_old_server_keeps_bare_datetime_naive(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.protocol_version = 0
+    first_result = _query_result([(datetime(2024, 1, 1, 19, 4, 5),)], columns=("ts",))
+    first_result.column_types = (Mock(base_type="DateTime", tzinfo=None),)
+    mock_client.query.side_effect = [
+        first_result,
+        _describe_result([("ts", "DateTime")]),
+    ]
+
+    rs = engine.query(sql="select ts from t")
+
+    assert rs.rows[0][0] == datetime(2024, 1, 1, 19, 4, 5)
+    assert rs.rows[0][0].tzinfo is None
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_modern_server_skips_describe_for_bare_datetime(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.protocol_version = 54401
+    first_result = _query_result([(datetime(2024, 1, 1, 19, 4, 5),)], columns=("ts",))
+    first_result.column_types = (Mock(base_type="DateTime", tzinfo=None),)
+    mock_client.query.return_value = first_result
+
+    rs = engine.query(sql="select ts from t")
+
+    assert rs.rows == [(datetime(2024, 1, 1, 19, 4, 5),)]
+    assert mock_client.query.call_count == 1
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_passes_fixedstring_string_format(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.return_value = _query_result([("abc",)], columns=("code",))
+
+    engine.query(sql="select code from t")
+
+    assert mock_client.query.call_args.kwargs["query_formats"] == {
+        "FixedString": "string"
+    }
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        (
+            "with 1 as x select x limit 5 with ties",
+            "with 1 as x select x limit 5 with ties;",
+        ),
+        (
+            "select * from t limit 5 with ties",
+            "select * from t limit 5 with ties;",
+        ),
+        ("with 1 as x select x offset 10", "with 1 as x select x offset 10;"),
+        ("select * from t offset 10", "select * from t offset 10;"),
+        ("with 1 as x select x limit 1+1", "with 1 as x select x limit 1+1;"),
+        ("select * from t limit 5 by id", "select * from t limit 5 by id;"),
+        ("select limit from t", "select limit from t limit 100;"),
+        ("select a as limit from t", "select a as limit from t limit 100;"),
+        (
+            "select count(*) from t where x = 'limit 5'",
+            "select count(*) from t where x = 'limit 5' limit 100;",
+        ),
+    ],
+)
+def test_filter_sql_does_not_append_limit_to_existing_variants(engine, sql, expected):
+    assert engine.filter_sql(sql=sql, limit_num=100) == expected
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_sets_long_read_timeout(mock_get_client, engine):
+    from urllib3.util import Timeout
+
+    mock_client = mock_get_client.return_value
+    mock_client.timeout = Timeout(connect=10, read=300)
+
+    result = engine.execute(db_name="db", sql="insert into t select * from s")
+
+    assert result.error is None
+    assert mock_client.timeout.read_timeout == EXECUTE_SEND_RECEIVE_TIMEOUT
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_execute_workflow_uses_long_read_timeout(mock_get_client, engine):
+    from urllib3.util import Timeout
+
+    mock_client = mock_get_client.return_value
+    mock_client.timeout = Timeout(connect=10, read=300)
+    wf = Mock()
+    wf.db_name = "db"
+    wf.sqlworkflowcontent = Mock()
+    wf.sqlworkflowcontent.sql_content = "insert into t select * from s;"
+
+    result = engine.execute_workflow(wf)
+
+    assert len(result.rows) == 1
+    assert result.rows[0].errlevel == 0
+    assert mock_client.timeout.read_timeout == EXECUTE_SEND_RECEIVE_TIMEOUT
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_error_strips_request_url(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = Exception(
+        "Received ClickHouse exception, code: 62, server response: Code: 62. "
+        "DB::Exception: Syntax error (for url http://10.0.0.8:8123)"
+    )
+
+    rs = engine.query(sql="bad sql")
+
+    assert rs.error is not None
+    assert "Syntax error" in rs.error
+    assert "for url" not in rs.error
+    assert "10.0.0.8" not in rs.error
+
+
+def test_format_error_strips_request_url():
+    error = Exception(
+        "Code: 62. Syntax error (for url http://host:8123)\nStack trace: x"
+    )
+    assert _format_error(error) == "Code: 62. Syntax error"
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+@patch("sql.engines.SSHConnection")
+def test_get_connection_https_tunnel_sets_server_host_name(
+    mock_ssh, mock_get_client, mock_instance
+):
+    mock_instance.tunnel = Mock()
+    mock_instance.host = "ch1,ch2"
+    mock_instance.port = 8443
+    mock_instance.is_ssl = True
+    mock_ssh.return_value.get_ssh.return_value = ("127.0.0.1", 55555)
+    engine = ClickHouseEngine(instance=mock_instance)
+    engine.get_connection()
+    kwargs = mock_get_client.call_args.kwargs
+    assert kwargs["host"] == "127.0.0.1"
+    assert kwargs["port"] == 55555
+    assert kwargs["secure"] is True
+    assert kwargs["server_host_name"] == "ch1"
+    assert mock_ssh.call_args.args[1] == 8443

@@ -63,6 +63,11 @@
 ===============
 [部署说明](https://github.com/hhyo/archery/wiki/manual)
 
+### ClickHouse 引擎升级说明
+- ClickHouse 引擎已改用 HTTP 协议（`clickhouse-connect` 驱动），实例配置中的**端口需填写 ClickHouse HTTP(S) 端口**（默认 `8123`，HTTPS 如 `8443`），不再使用原生 TCP 端口 `9000`。
+- 原配置为 `9000` 的 ClickHouse 实例请修改为对应的 HTTP(S) 端口；启用 SSL 时按实例填写 HTTPS 端口，SSH 隧道会映射到该实例端口。
+- 依赖 `clickhouse-connect` 限定为 `>=1.14.0,<2.0.0`，升级后请重新执行 `pip install -r requirements.txt`，不再需要 `clickhouse-driver`。
+
 运行测试
 ===============
 ```

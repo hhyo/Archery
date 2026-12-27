@@ -25,6 +25,11 @@ def mock_instance():
     ins.db_type = "clickhouse"
     ins.mode = ""
     ins.tunnel = None
+    ins.is_ssl = False
+    ins.verify_ssl = True
+    ins.ca_cert = ""
+    ins.client_cert = ""
+    ins.client_key = ""
     ins.get_username_password.return_value = ("ins_user", "some_str")
     return ins
 
@@ -59,8 +64,8 @@ def test_get_connection_without_db(mock_get_client, mock_instance):
     kwargs = mock_get_client.call_args.kwargs
     assert "database" not in kwargs
     assert kwargs["host"] == "some_host"
-    # 连接使用 ClickHouse HTTP 端口，而不是实例里配置的原生 TCP 端口(9000)
-    assert kwargs["port"] == 8123
+    # 连接使用实例配置的端口（ClickHouse HTTP(S) 端口），不再固定 8123
+    assert kwargs["port"] == 9000
     assert kwargs["username"] == "ins_user"
     assert kwargs["password"] == "some_str"
 
@@ -117,7 +122,6 @@ def test_query_success(mock_get_client, mock_instance):
     rs = engine.query(sql="select 1", limit_num=10)
     mock_client.query.assert_called_once()
     assert mock_client.query.call_args.args[0] == "select 1 limit 10"
-    assert mock_client.query_limit == 10
     assert isinstance(rs, ResultSet)
     assert rs.column_list == ["k1", "k2"]
     assert rs.rows == [("v1", "v2")]
@@ -133,7 +137,6 @@ def test_query_fetchall(mock_get_client, mock_instance):
     engine = ClickHouseEngine(instance=mock_instance)
     rs = engine.query(sql="select 1", limit_num=0)
     assert mock_client.query.call_args.args[0] == "select 1"
-    assert mock_client.query_limit == 0
     assert rs.column_list == ["col"]
     assert rs.affected_rows == 2
 

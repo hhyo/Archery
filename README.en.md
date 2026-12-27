@@ -66,6 +66,11 @@ Manual installation
 ===============
 [Deployment guide](https://github.com/hhyo/archery/wiki/manual)
 
+### ClickHouse engine upgrade notes
+- The ClickHouse engine now uses the HTTP protocol (`clickhouse-connect`). The instance **port must be the ClickHouse HTTP(S) port** (default `8123`, or `8443` for HTTPS), no longer the native TCP port `9000`.
+- Update existing ClickHouse instances configured with port `9000` to their HTTP(S) port. When SSL is enabled use the per-instance HTTPS port; SSH tunnels forward to that instance port.
+- `clickhouse-connect` is pinned to `>=1.14.0,<2.0.0`. Run `pip install -r requirements.txt` after upgrading; `clickhouse-driver` is no longer required.
+
 Running tests
 ===============
 ```
