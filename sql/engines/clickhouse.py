@@ -323,6 +323,23 @@ def get_client(**kwargs):
     return clickhouse_connect.get_client(**kwargs)
 
 
+# Backslash escapes for string/identifier literals, matching clickhouse_driver's
+# ``escape_chars_map``. Used by ``escape_string``; backticks are intentionally
+# absent (see the ``escape_string`` docstring for why).
+_ESCAPE_CHARS_MAP = {
+    "\b": "\\b",
+    "\f": "\\f",
+    "\r": "\\r",
+    "\n": "\\n",
+    "\t": "\\t",
+    "\0": "\\0",
+    "\a": "\\a",
+    "\v": "\\v",
+    "\\": "\\\\",
+    "'": "\\'",
+}
+
+
 # Transport exception type names (urllib3 / ssl) used to turn the generic
 # "Error executing HTTP request" (produced by show_clickhouse_errors="scrub")
 # into a short, address-free reason. A read timeout is reported separately
@@ -1078,9 +1095,10 @@ def _unescape_tsv_field(value):
 def _extract_raw_explain_result(raw):
     """Build a ``(column_list, rows)`` pair from a raw TabSeparated response.
 
-    ``EXPLAIN`` returns a single ``explain`` String column; raw_query() without
-    a FORMAT gets the server's default TabSeparated output, whose escaped
-    fields (``\n``, ``\t``, ``\\``) are unescaped here before splitting.
+    ``EXPLAIN`` returns a single ``explain`` String column; ``raw_query()`` is
+    called with ``fmt="TabSeparated"`` so the response is headerless
+    TabSeparated regardless of the account's default_format, and its escaped
+    fields (``\\n``, ``\\t``, ``\\\\``) are unescaped here before splitting.
     """
     if isinstance(raw, bytes):
         text = raw.decode("utf-8", errors="replace")
@@ -1277,8 +1295,15 @@ class ClickHouseEngine(EngineBase):
     info = "ClickHouse engine"
 
     def escape_string(self, value: str) -> str:
-        """字符串参数转义"""
-        return value.replace("\\", "\\\\").replace("'", "\\'")
+        """字符串参数转义。
+
+        与迁移前 clickhouse_driver 的 ``escape_chars_map`` 保持一致，转义
+        反斜杠、单引号及控制字符。反引号**不**转义：本方法同时用于构造
+        单引号字符串字面量（KILL QUERY、LIKE 模式），在那些上下文里反引号
+        是普通字符；而反引号标识符路径（``show create table `name` ``）里
+        需要的是成对反引号/反斜杠转义，语义不同，不应混在同一个转义函数里。
+        """
+        return "".join(_ESCAPE_CHARS_MAP.get(char, char) for char in value)
 
     @property
     def auto_backup(self):
@@ -1558,10 +1583,15 @@ class ClickHouseEngine(EngineBase):
             # TabSeparated regardless of ``FORMAT Native``), which makes the
             # native decoder fail with "Unrecognized ClickHouse type base".
             # Those are fetched with raw_query() and unescaped into the single
-            # ``explain`` column. Everything else -- including a SELECT whose
-            # text merely mentions INSERT -- goes through the Native path.
+            # ``explain`` column. fmt="TabSeparated" forces the wire format the
+            # decoder expects instead of relying on the account's default_format
+            # (a profile with default_format=JSON would otherwise be misread).
+            # Everything else -- including a SELECT whose text merely mentions
+            # INSERT -- goes through the Native path.
             if _is_explain_insert(statement):
-                raw = self._call_client(conn.raw_query, statement, settings, parameters)
+                raw = self._call_client(
+                    conn.raw_query, statement, settings, parameters, fmt="TabSeparated"
+                )
                 column_list, rows = _extract_raw_explain_result(raw)
                 column_types = ()
                 unlocalized_datetime = False

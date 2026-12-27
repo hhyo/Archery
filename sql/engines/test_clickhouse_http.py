@@ -63,6 +63,27 @@ def test_escape_string(engine):
     assert engine.escape_string("a'b\\c") == "a\\'b\\\\c"
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        # Control characters are backslash-escaped like clickhouse_driver did.
+        ("a\nb", "a\\nb"),
+        ("a\tb", "a\\tb"),
+        ("a\rb", "a\\rb"),
+        ("a\0b", "a\\0b"),
+        ("a\bb", "a\\bb"),
+        ("a\fb", "a\\fb"),
+        ("a\x07b", "a\\ab"),
+        ("a\x0bb", "a\\vb"),
+        # Backticks are NOT escaped: escape_string is also used to build
+        # single-quoted literals where a backtick is an ordinary character.
+        ("a`b", "a`b"),
+    ],
+)
+def test_escape_string_control_chars(engine, value, expected):
+    assert engine.escape_string(value) == expected
+
+
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
 def test_get_connection_uses_instance_port(mock_get_client, mock_instance):
     mock_instance.port = 18123
@@ -375,6 +396,9 @@ def test_query_explain_insert_uses_raw_query(mock_get_client, engine):
         mock_client.raw_query.call_args.args[0]
         == "EXPLAIN AST INSERT INTO db.t SELECT 1"
     )
+    # The wire format is forced so an account with default_format=JSON (or any
+    # non-TabSeparated default) still returns headerless TSV for the decoder.
+    assert mock_client.raw_query.call_args.kwargs["fmt"] == "TabSeparated"
     assert rs.error is None
     assert rs.column_list == ["explain"]
     assert rs.rows == [
