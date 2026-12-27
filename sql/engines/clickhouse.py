@@ -926,7 +926,15 @@ def _ends_with_limit_by(sql):
             saw_by = True
         elif value in ("LIMIT", "OFFSET"):
             return False
-        elif saw_by and value in _LIMIT_NOT_CLAUSE_FOLLOWERS:
+        elif (
+            saw_by
+            and value in _LIMIT_NOT_CLAUSE_FOLLOWERS
+            and value
+            not in (
+                "SETTINGS",
+                "FORMAT",
+            )
+        ):
             return False
     return saw_by
 
@@ -1393,6 +1401,21 @@ def _apply_column_timezone(value, column_type):
         return value
     if base_type in ("Tuple", "Nested"):
         element_types = getattr(column_type, "element_types", ()) or ()
+        element_names = getattr(column_type, "element_names", ()) or ()
+        if isinstance(value, dict) and element_names:
+            # Named Tuples decode to dicts keyed by element name; apply each
+            # member's own type by name so their timezones are recovered.
+            converted = {}
+            for index, name in enumerate(element_names):
+                if name is None or name not in value or index >= len(element_types):
+                    continue
+                converted[name] = _apply_column_timezone(
+                    value[name], element_types[index]
+                )
+            for key, item in value.items():
+                if key not in converted:
+                    converted[key] = item
+            return converted
         if isinstance(value, (list, tuple)) and element_types:
             converted = [
                 (
@@ -1977,7 +2000,7 @@ class ClickHouseEngine(EngineBase):
                 # - a standalone ``OFFSET n`` only skips rows; it does not bound
                 #   the result, so a LIMIT is inserted *before* the OFFSET.
                 offset_index = _standalone_offset_index(body)
-                if offset_index is not None:
+                if offset_index is not None and not _has_top_clause(body):
                     body = (
                         f"{body[:offset_index]}limit {target_limit} "
                         f"{body[offset_index:]}"

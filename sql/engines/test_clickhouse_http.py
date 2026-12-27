@@ -1267,6 +1267,26 @@ def test_apply_schema_timezones_falls_back_to_first_timezone():
     assert second == datetime(2024, 1, 1, 20, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
 
 
+def test_apply_schema_timezones_named_tuple_dictionaries():
+    # Named Tuples decode to dicts keyed by element name; each member keeps its
+    # own timezone instead of being returned unchanged.
+    utc_noon = datetime(2024, 1, 1, 12, 0, 0)
+    rows = [({"ts": utc_noon, "ny": utc_noon},)]
+    schema = [
+        (
+            "t",
+            "Tuple(ts DateTime('Asia/Shanghai'), ny DateTime('America/New_York'))",
+        ),
+    ]
+
+    converted = _apply_schema_timezones(rows, schema)
+
+    assert converted[0][0] == {
+        "ts": datetime(2024, 1, 1, 20, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        "ny": datetime(2024, 1, 1, 7, 0, 0, tzinfo=ZoneInfo("America/New_York")),
+    }
+
+
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
 def test_query_old_server_restores_nested_datetime_timezone(mock_get_client, engine):
     mock_client = mock_get_client.return_value
@@ -1323,6 +1343,12 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
             "select * from t limit 5 by id limit 10",
             "select * from t limit 5 by id limit 10;",
         ),
+        # A BY grouping key named like a keyword (``settings``) is still a
+        # LIMIT BY expression, not a trailing clause, so the global cap applies.
+        (
+            "select settings from t limit 1 by settings",
+            "select settings from t limit 1 by settings limit 100;",
+        ),
         ("select limit from t", "select limit from t limit 100;"),
         ("select a as limit from t", "select a as limit from t limit 100;"),
         (
@@ -1364,6 +1390,13 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
         (
             "SELECT number FROM numbers(1000000000) UNION ALL SELECT TOP 3 number FROM numbers(10)",
             "SELECT number FROM numbers(1000000000) UNION ALL SELECT TOP 3 number FROM numbers(10);",
+        ),
+        # TOP combined with a standalone OFFSET is still bounded by TOP, so no
+        # LIMIT is inserted ahead of the OFFSET (TOP and LIMIT are mutually
+        # exclusive in ClickHouse).
+        (
+            "WITH 1 AS x SELECT TOP 3 number FROM numbers(10) ORDER BY number OFFSET 1",
+            "WITH 1 AS x SELECT TOP 3 number FROM numbers(10) ORDER BY number OFFSET 1;",
         ),
     ],
 )
