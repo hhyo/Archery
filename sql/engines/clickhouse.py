@@ -971,7 +971,13 @@ def _has_top_clause(sql):
         token = top_tokens[index]
         if token.ttype in String:
             continue
-        if token.value.upper().split()[0] in _SET_OPERATION_KEYWORDS:
+        keyword = token.value.upper()
+        if keyword.split()[0] in _SET_OPERATION_KEYWORDS:
+            # ``* EXCEPT (col)`` is a column transformer, not a set operation:
+            # its EXCEPT directly follows a ``*`` and must not reset the scan.
+            previous = top_tokens[index - 1] if index > 0 else None
+            if previous is not None and previous.value == "*":
+                continue
             start = index + 1
             break
 

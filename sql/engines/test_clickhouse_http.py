@@ -706,6 +706,16 @@ def test_normalize_table_name(raw_name, db_name, expected):
             True,
         ),
         ("SELECT 1 EXCEPT SELECT TOP 2 number FROM numbers(10)", True),
+        # ``* EXCEPT (col)`` is a column transformer, not a set operation, so
+        # it must not reset the final-arm scan and hide the TOP clause.
+        ("WITH 1 AS x SELECT TOP 3 * EXCEPT (b) FROM db.t", True),
+        ("SELECT TOP 3 * EXCEPT (a, b) FROM t", True),
+        # A projection EXCEPT before a genuine set operation still leaves the
+        # final arm unbounded.
+        (
+            "SELECT * EXCEPT (b) FROM t UNION ALL SELECT number FROM numbers(10)",
+            False,
+        ),
     ],
 )
 def test_has_top_clause(sql, expected):
