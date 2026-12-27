@@ -1095,6 +1095,19 @@ def test_filter_sql_inserts_limit_before_standalone_offset(engine, sql, expected
             "select number from numbers(1000000000) union all select number from numbers(10) limit 10",
             "select number from numbers(1000000000) union all select number from numbers(10) limit 10;",
         ),
+        # A SETTINGS clause before the set-operation boundary is not the
+        # trailing clause; the union arms continue after it, so the final arm
+        # must still receive the cap.
+        (
+            "select number from numbers(1) settings max_threads = 1 union all select number from numbers(1000000000)",
+            "select number from numbers(1) settings max_threads = 1 union all select number from numbers(1000000000) limit 100;",
+        ),
+        # A genuine trailing SETTINGS (after the whole union) is peeled off and
+        # re-attached after the LIMIT.
+        (
+            "select 1 union all select 2 settings max_threads = 1",
+            "select 1 union all select 2 limit 100 settings max_threads = 1;",
+        ),
     ],
 )
 def test_filter_sql_caps_unbounded_union_arm(engine, sql, expected):
@@ -1301,6 +1314,16 @@ def test_execute_check_alter_on_cluster_single_quoted_distributed_rejects_update
         ("ADD COLUMN x String DEFAULT 'DELETE'", False),
         ("DROP COLUMN x, MODIFY COLUMN y String, DROP INDEX i", False),
         ("MODIFY COLUMN x DEFAULT (SELECT max(id) FROM t), DELETE WHERE id = 1", True),
+        # Array/map literals: the comma inside ``[...]`` / ``{...}`` must not
+        # be treated as an action separator, so a column reference named
+        # ``update``/``delete`` stays a reference, not a mutation action.
+        ("ADD COLUMN xs Array(UInt8) DEFAULT[id, update]", False),
+        ("ADD COLUMN xs Array(UInt8) DEFAULT [id, delete]", False),
+        (
+            "MODIFY COLUMN m Map(String, UInt8) DEFAULT {'a': 1, 'update': 2}",
+            False,
+        ),
+        ("ADD COLUMN xs Array(UInt8) DEFAULT [id, update], DELETE WHERE id = 1", True),
     ],
 )
 def test_alter_has_mutation(sql_tail, expected):

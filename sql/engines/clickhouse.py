@@ -564,6 +564,7 @@ def _split_trailing_settings_clause(sql):
         return (sql or "").strip(), ""
     depth = 0
     candidates = []
+    setop_indices = []
     for index, (token, start, _) in enumerate(tokens):
         value = token.value
         if value == "(":
@@ -572,12 +573,23 @@ def _split_trailing_settings_clause(sql):
             depth = max(depth - 1, 0)
         elif (
             depth == 0
+            and not token.is_whitespace
             and token.ttype not in String
             and token.ttype not in Comment
-            and value.upper() == "SETTINGS"
         ):
-            candidates.append((index, start))
+            upper = value.upper()
+            if upper == "SETTINGS":
+                candidates.append((index, start))
+            # sqlparse folds ``union all`` / ``union distinct`` into one token,
+            # so match on the leading word. A SETTINGS clause followed by a
+            # set-operation boundary is not the query's trailing clause (the
+            # union arms continue after it), so it must stay in the body for
+            # arm-aware LIMIT detection.
+            elif upper.split()[0] in _SET_OPERATION_KEYWORDS:
+                setop_indices.append(index)
     for index, start in reversed(candidates):
+        if any(setop_index > index for setop_index in setop_indices):
+            continue
         if _SETTINGS_KEY_RE.match(sql, tokens[index][2]):
             return sql[:start].strip(), sql[start:].strip()
     return (sql or "").strip(), ""
@@ -904,8 +916,8 @@ def _alter_has_mutation(sql_tail):
     ``re.match`` on the tail does) misses a later mutation such as
     ``ADD COLUMN x UInt8, DELETE WHERE id = 1`` and lets the audit fall through
     to the syntax-only EXPLAIN branch. Detection is token based so DELETE /
-    UPDATE inside strings, comments, identifiers or parenthesised expressions
-    is ignored.
+    UPDATE inside strings, comments, identifiers or bracketed expressions is
+    ignored.
     """
     tokens = _flatten_tokens(sql_tail)
     if tokens is None:
@@ -922,10 +934,14 @@ def _alter_has_mutation(sql_tail):
         if token.is_whitespace or token.ttype in Comment:
             continue
         value = token.value
-        if value == "(":
+        # Parentheses group expressions and function/type arguments; square
+        # and curly brackets delimit array/map/struct literals. All three must
+        # be depth-tracked so a comma inside them (``[id, update]`` or
+        # ``{'a': 1, 'b': 2}``) is not mistaken for an action separator.
+        if value in ("(", "[", "{"):
             depth += 1
             continue
-        if value == ")":
+        if value in (")", "]", "}"):
             depth = max(depth - 1, 0)
             continue
         if depth == 0:
