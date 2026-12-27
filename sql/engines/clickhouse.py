@@ -178,13 +178,18 @@ def _normalize_table_name(raw_name, db_name=None):
 
 
 def _skip_quoted(sql, index):
-    """Return the index just past the quoted string/identifier at *index*."""
+    """Return the index just past the quoted string/identifier at *index*.
+
+    ClickHouse accepts both doubled quotes and backslash escapes inside
+    single-quoted strings, double-quoted identifiers and backtick-quoted
+    identifiers (e.g. ```a\\`b```), so backslashes are honored for all three.
+    """
     quote = sql[index]
     index += 1
     length = len(sql)
     while index < length:
         char = sql[index]
-        if char == "\\" and quote != "`":
+        if char == "\\":
             index += 2
             continue
         if char == quote:
@@ -489,15 +494,18 @@ def _split_trailing_clauses(sql):
     body = (sql or "").strip()
     clauses = []
     for _ in range(4):
-        stripped, settings_clause = _split_trailing_settings_clause(body)
-        if settings_clause:
-            body = stripped
-            clauses.insert(0, ("settings", settings_clause))
-            continue
+        # Peel FORMAT first: a SETTINGS suffix may itself end with
+        # ``FORMAT <name>`` (``... SETTINGS k = 1 FORMAT JSON``), and the
+        # SETTINGS splitter would otherwise swallow the FORMAT clause.
         stripped, format_clause = _split_trailing_format_clause(body)
         if format_clause:
             body = stripped
             clauses.insert(0, ("format", format_clause))
+            continue
+        stripped, settings_clause = _split_trailing_settings_clause(body)
+        if settings_clause:
+            body = stripped
+            clauses.insert(0, ("settings", settings_clause))
             continue
         break
     return body, clauses

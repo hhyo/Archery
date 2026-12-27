@@ -175,6 +175,12 @@ def test_query_error(mock_get_client, engine):
             "select 1 format CSV settings output_format_csv_crlf_end_of_line = 1",
             "select 1 settings output_format_csv_crlf_end_of_line = 1",
         ),
+        # SETTINGS ... FORMAT ... : FORMAT is recognized at the tail of the
+        # SETTINGS suffix instead of being consumed by it.
+        (
+            "select 1 settings max_threads = 1 format JSON",
+            "select 1 settings max_threads = 1",
+        ),
     ],
 )
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
@@ -502,6 +508,16 @@ def test_data_dictionary_helpers(mock_query, engine):
             "db.t",
         ),
         ('INSERT INTO db.t ("price (USD)" VALUES (1)', None),
+        # Escaped quotes (including backslash-escaped backticks) inside quoted
+        # column identifiers must not close the identifier early.
+        (
+            "INSERT INTO db.t (`a\\`b`) VALUES (1)",
+            "db.t",
+        ),
+        (
+            'INSERT INTO db.t ("a\\"b", c) SETTINGS async_insert = 1 VALUES (1, 2)',
+            "db.t",
+        ),
     ],
 )
 def test_parse_insert_table(sql, expected):
