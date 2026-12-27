@@ -936,11 +936,11 @@ def _has_top_clause(sql):
     ClickHouse accepts SQL Server style ``SELECT TOP n [WITH TIES] ...`` as a
     LIMIT alias and forbids combining TOP with LIMIT, so ``filter_sql`` must
     not append one. Detection is token based and depth aware: TOP only counts
-    when it directly follows the final arm's top-level SELECT (a CTE's SELECT
-    qualifies) and is followed by an integer, so ``SELECT top FROM t`` (an
-    identifier) is not a match. TOP in an earlier set-operation arm does not
-    bound the final arm (``SELECT TOP 1 ... UNION ALL SELECT ...`` still needs
-    a cap on the final arm).
+    when it follows the final arm's top-level SELECT (a CTE's SELECT qualifies),
+    skipping an optional ``DISTINCT [ON (...)]`` modifier, and is followed by an
+    integer, so ``SELECT top FROM t`` (an identifier) is not a match. TOP in an
+    earlier set-operation arm does not bound the final arm (``SELECT TOP 1 ...
+    UNION ALL SELECT ...`` still needs a cap on the final arm).
     """
     tokens = _flatten_tokens(sql)
     if tokens is None:
@@ -975,14 +975,39 @@ def _has_top_clause(sql):
             start = index + 1
             break
 
-    for index in range(start, len(top_tokens) - 2):
+    for index in range(start, len(top_tokens)):
         token = top_tokens[index]
         if token.ttype in String or token.value.upper() != "SELECT":
             continue
-        nxt = top_tokens[index + 1]
-        if nxt.ttype in String or nxt.value.upper() != "TOP":
+        # Skip an optional ``DISTINCT [ON (...)]`` modifier between SELECT and
+        # TOP: ClickHouse accepts ``SELECT DISTINCT TOP n`` and
+        # ``SELECT DISTINCT ON (a, b) TOP n``. The ON (...) expression list is
+        # already depth-filtered, so its balanced parentheses appear in
+        # ``top_tokens`` as a single ``(`` ... ``)`` pair.
+        cursor = index + 1
+        if cursor < len(top_tokens):
+            modifier = top_tokens[cursor]
+            if modifier.ttype not in String and modifier.value.upper() == "DISTINCT":
+                cursor += 1
+                if cursor < len(top_tokens):
+                    nxt = top_tokens[cursor]
+                    if nxt.ttype not in String and nxt.value.upper() == "ON":
+                        cursor += 1
+                        if cursor < len(top_tokens) and top_tokens[cursor].value == "(":
+                            cursor += 1
+                            while (
+                                cursor < len(top_tokens)
+                                and top_tokens[cursor].value != ")"
+                            ):
+                                cursor += 1
+                            if cursor < len(top_tokens):
+                                cursor += 1
+        if cursor + 1 >= len(top_tokens):
             continue
-        after = top_tokens[index + 2]
+        top_token = top_tokens[cursor]
+        if top_token.ttype in String or top_token.value.upper() != "TOP":
+            continue
+        after = top_tokens[cursor + 1]
         if after.ttype in String or after.ttype in Comment:
             continue
         if re.match(r"^\d+$", after.value):

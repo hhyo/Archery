@@ -686,8 +686,13 @@ def test_normalize_table_name(raw_name, db_name, expected):
         ("SELECT TOP 10 * FROM t", True),
         ("WITH 1 AS x SELECT TOP 3 number FROM numbers(10)", True),
         ("SELECT TOP 3 WITH TIES number FROM numbers(10)", True),
+        # An optional DISTINCT [ON (...)] modifier sits between SELECT and TOP.
+        ("WITH 1 AS x SELECT DISTINCT TOP 3 number FROM numbers(10)", True),
+        ("SELECT DISTINCT TOP 10 * FROM t", True),
+        ("SELECT DISTINCT ON (a, b) TOP 3 a, b FROM t", True),
         # ``top`` as an identifier is not a TOP clause.
         ("SELECT top FROM t", False),
+        ("SELECT DISTINCT top FROM t", False),
         # TOP inside a subquery does not bound the outer SELECT.
         ("SELECT number FROM (SELECT TOP 5 number FROM numbers(10))", False),
         # TOP in an earlier set-operation arm does not bound the final arm.
