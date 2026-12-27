@@ -1072,6 +1072,26 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
             "select count(*) from t where x = 'limit 5'",
             "select count(*) from t where x = 'limit 5' limit 100;",
         ),
+        # SQL-standard FETCH FIRST/NEXT ... ROWS already bounds the result, so
+        # no second LIMIT is appended (which would be a syntax error).
+        (
+            "with 1 as x select number from numbers(10) order by number "
+            "fetch first 3 rows only",
+            "with 1 as x select number from numbers(10) order by number "
+            "fetch first 3 rows only;",
+        ),
+        (
+            "select * from t order by a fetch next 5 rows only",
+            "select * from t order by a fetch next 5 rows only;",
+        ),
+        (
+            "select * from t order by a fetch first 3 rows with ties",
+            "select * from t order by a fetch first 3 rows with ties;",
+        ),
+        (
+            "select * from t order by a offset 1 row fetch first 3 rows only",
+            "select * from t order by a offset 1 row fetch first 3 rows only;",
+        ),
     ],
 )
 def test_filter_sql_does_not_append_limit_to_existing_variants(engine, sql, expected):

@@ -752,6 +752,19 @@ def _has_trailing_limit_clause(sql):
             # Reached a set-operation arm boundary: the final arm has no
             # LIMIT/OFFSET, so the result is not globally bounded.
             break
+        if keyword == "FETCH":
+            # ``FETCH FIRST/NEXT n ROWS {ONLY|WITH TIES}`` is SQL-standard row
+            # limiting and bounds the result like a LIMIT; ``FETCH PART`` /
+            # ``FETCH PARTITION`` (replica parts) is not. Only the former
+            # counts.
+            if index < len(top_tokens) - 1:
+                next_token = top_tokens[index + 1]
+                if next_token.ttype not in String and next_token.value.upper() in (
+                    "FIRST",
+                    "NEXT",
+                ):
+                    return True
+            continue
         if keyword not in ("LIMIT", "OFFSET"):
             continue
         if index == len(top_tokens) - 1:
@@ -886,6 +899,17 @@ def _standalone_offset_index(sql):
         if keyword.split()[0] in _SET_OPERATION_KEYWORDS:
             # A set-operation arm boundary: the final arm has no OFFSET.
             break
+        if keyword == "FETCH":
+            # ``FETCH FIRST/NEXT n ROWS`` already bounds the result, so a
+            # preceding bare OFFSET must not trigger a LIMIT insertion.
+            if index < len(top_tokens) - 1:
+                next_token = top_tokens[index + 1][0]
+                if next_token.ttype not in String and next_token.value.upper() in (
+                    "FIRST",
+                    "NEXT",
+                ):
+                    return None
+            continue
         if keyword not in ("LIMIT", "OFFSET"):
             continue
         if index == len(top_tokens) - 1:
