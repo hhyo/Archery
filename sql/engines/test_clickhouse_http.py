@@ -129,6 +129,32 @@ def test_get_connection_https_uses_instance_ssl_fields(mock_get_client, mock_ins
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_get_connection_cleans_temp_pems_when_client_init_fails(
+    mock_get_client, mock_instance
+):
+    mock_instance.is_ssl = True
+    mock_instance.verify_ssl = True
+    mock_instance.client_cert = "CLIENT-CERT-PEM"
+    mock_instance.client_key = "CLIENT-KEY-PEM"
+    engine = ClickHouseEngine(instance=mock_instance)
+    written_paths = []
+
+    def fail_get_client(**kwargs):
+        written_paths.extend(engine._temp_cert_files)
+        raise Exception("TLS handshake failed")
+
+    mock_get_client.side_effect = fail_get_client
+    with pytest.raises(Exception):
+        engine.get_connection()
+    # The temporary PEM files written by _ssl_connect_kwargs() (including the
+    # decrypted private key) must not survive a failed connection attempt.
+    assert written_paths, "expected PEM files to be written before the failure"
+    assert all(not os.path.exists(path) for path in written_paths)
+    assert engine._temp_cert_files == []
+    assert engine.conn is None
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
 def test_get_connection_reuse(mock_get_client, engine):
     engine.conn = Mock()
     assert engine.get_connection() is engine.conn

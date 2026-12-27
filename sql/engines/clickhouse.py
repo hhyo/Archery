@@ -1238,7 +1238,15 @@ class ClickHouseEngine(EngineBase):
             connect_kwargs.update(self._ssl_connect_kwargs())
         if db_name:
             connect_kwargs["database"] = db_name
-        self.conn = get_client(**connect_kwargs)
+        try:
+            self.conn = get_client(**connect_kwargs)
+        except Exception:
+            # _ssl_connect_kwargs() wrote decrypted cert/key material to
+            # temporary PEM files; a failed handshake/auth leaves them behind
+            # because close() is never called on an engine that never
+            # connected. Remove them before propagating the error.
+            self._cleanup_temp_cert_files()
+            raise
         return self.conn
 
     name = "ClickHouse"
@@ -2174,10 +2182,7 @@ class ClickHouseEngine(EngineBase):
         )
         return self.query(sql=sql)
 
-    def close(self):
-        if self.conn:
-            self.conn.close()
-            self.conn = None
+    def _cleanup_temp_cert_files(self):
         for path in getattr(self, "_temp_cert_files", []):
             try:
                 os.unlink(path)
@@ -2185,3 +2190,9 @@ class ClickHouseEngine(EngineBase):
                 pass
         if hasattr(self, "_temp_cert_files"):
             self._temp_cert_files = []
+
+    def close(self):
+        if self.conn:
+            self.conn.close()
+            self.conn = None
+        self._cleanup_temp_cert_files()
