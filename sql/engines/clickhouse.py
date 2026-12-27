@@ -886,6 +886,69 @@ def _standalone_offset_index(sql):
     return offset_start
 
 
+def _alter_has_mutation(sql_tail):
+    """Return True when any top-level ALTER action is a DELETE/UPDATE mutation.
+
+    ALTER actions are comma-separated, and DELETE/UPDATE actions are mutations
+    that only *MergeTree engines support. Matching only the first action (as a
+    ``re.match`` on the tail does) misses a later mutation such as
+    ``ADD COLUMN x UInt8, DELETE WHERE id = 1`` and lets the audit fall through
+    to the syntax-only EXPLAIN branch. Detection is token based so DELETE /
+    UPDATE inside strings, comments, identifiers or parenthesised expressions
+    is ignored.
+    """
+    tokens = _flatten_tokens(sql_tail)
+    if tokens is None:
+        return bool(
+            re.search(
+                rf"(?:^|,)\s*(?:on\s+cluster\s+{_CLUSTER_NAME}\s+)?(?:delete|update)\b",
+                sql_tail or "",
+                re.IGNORECASE,
+            )
+        )
+    depth = 0
+    top_tokens = []
+    for token, _, _ in tokens:
+        if token.is_whitespace or token.ttype in Comment:
+            continue
+        value = token.value
+        if value == "(":
+            depth += 1
+            continue
+        if value == ")":
+            depth = max(depth - 1, 0)
+            continue
+        if depth == 0:
+            top_tokens.append(token)
+
+    start = 0
+    length = len(top_tokens)
+    # Skip the optional leading ``ON CLUSTER <name>`` clause.
+    if (
+        start + 1 < length
+        and top_tokens[start].value.upper() == "ON"
+        and top_tokens[start + 1].value.upper() == "CLUSTER"
+    ):
+        start += 2
+        if start < length:
+            start += 1  # the cluster name identifier / string literal
+
+    at_action_start = True
+    for token in top_tokens[start:]:
+        if token.ttype in String:
+            at_action_start = False
+            continue
+        keyword = token.value.upper()
+        if keyword == ",":
+            at_action_start = True
+            continue
+        if at_action_start:
+            if keyword in ("DELETE", "UPDATE"):
+                return True
+            at_action_start = False
+    return False
+
+
 def _is_describable_query(statement):
     return _first_keyword(statement) in _DESCRIBABLE_QUERY_KEYWORDS
 
@@ -1347,12 +1410,18 @@ class ClickHouseEngine(EngineBase):
         columns for both cases. Failures are ignored so metadata probing never
         breaks the actual query.
         """
-        body, _ = _split_trailing_clauses(_strip_trailing_semicolons(statement))
+        body, clauses = _split_trailing_clauses(_strip_trailing_semicolons(statement))
         if not _is_describable_query(body):
             return []
+        # Keep a trailing SETTINGS clause: settings can change the result
+        # schema (e.g. asterisk_include_alias_columns), so dropping them here
+        # would describe a different column set than the query returns. FORMAT
+        # is dropped because DESCRIBE supplies its own output format.
+        settings = " ".join(clause for kind, clause in clauses if kind == "settings")
+        probe = f"{body} {settings}".strip() if settings else body
         try:
             # Newlines keep a trailing line comment from swallowing the ")".
-            result = conn.query(f"DESCRIBE (\n{body}\n)", parameters=parameters)
+            result = conn.query(f"DESCRIBE (\n{probe}\n)", parameters=parameters)
             _, rows = ClickHouseEngine._extract_result(result)
         except Exception as error:
             logger.debug("ClickHouse DESCRIBE 查询列信息失败: %s", error)
@@ -1648,16 +1717,12 @@ class ClickHouseEngine(EngineBase):
                                 sql=statement,
                             )
                         else:
-                            # delete与update语句，实际是alter语句的变种。跳过
-                            # 可选的 ON CLUSTER <name> 子句后再匹配动作，否则
-                            # Merge/Distributed 表上的 ON CLUSTER UPDATE/DELETE
+                            # delete与update语句，实际是alter语句的变种。检查
+                            # 每一个顶层 action（而不是只匹配第一个）是否含
+                            # DELETE/UPDATE mutation，否则多 action 的 ALTER
+                            # 例如 ``ADD COLUMN x UInt8, DELETE WHERE id = 1``
                             # 会绕过下方仅 *MergeTree 的限制。
-                            alter_action = re.match(
-                                rf"(?:on\s+cluster\s+{_CLUSTER_NAME}\s+)?(delete|update)\s+",
-                                statement[alter_match.end() :],
-                                re.IGNORECASE,
-                            )
-                            if alter_action:
+                            if _alter_has_mutation(statement[alter_match.end() :]):
                                 if not table_engine.endswith("MergeTree"):
                                     result = ReviewResult(
                                         id=line,

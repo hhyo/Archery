@@ -11,6 +11,7 @@ import pytest
 from sql.engines.clickhouse import (
     ClickHouseEngine,
     EXECUTE_SEND_RECEIVE_TIMEOUT,
+    _alter_has_mutation,
     _extract_raw_explain_result,
     _format_error,
     _is_explain_insert,
@@ -1273,3 +1274,131 @@ def test_execute_check_alter_on_cluster_single_quoted_distributed_rejects_update
     assert result.rows[0].errlevel == 2
     assert "DELETE与UPDATE仅支持*MergeTree引擎表" in result.rows[0].errormessage
     mock_command.assert_not_called()
+
+
+# --- every ALTER action must be mutation-checked, not only the first ---
+
+
+@pytest.mark.parametrize(
+    "sql_tail, expected",
+    [
+        ("ADD COLUMN x UInt8, DELETE WHERE id = 1", True),
+        ("UPDATE x = 1 WHERE id = 1", True),
+        ("ON CLUSTER c DELETE WHERE id = 1", True),
+        ("ON CLUSTER c UPDATE x = 1 WHERE id = 1", True),
+        ("ON CLUSTER 'my-cluster' DELETE WHERE id = 1", True),
+        ("ADD COLUMN x UInt8", False),
+        ("MODIFY COLUMN x UInt8 DEFAULT 0, ADD INDEX i x TYPE minmax", False),
+        ("ADD COLUMN `update` UInt8", False),
+        ("ADD COLUMN x String DEFAULT 'DELETE'", False),
+        ("DROP COLUMN x, MODIFY COLUMN y String, DROP INDEX i", False),
+        ("MODIFY COLUMN x DEFAULT (SELECT max(id) FROM t), DELETE WHERE id = 1", True),
+    ],
+)
+def test_alter_has_mutation(sql_tail, expected):
+    assert _alter_has_mutation(sql_tail) is expected
+
+
+def test_execute_check_alter_multi_action_distributed_rejects_delete(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = "ALTER TABLE `t` ADD COLUMN `x` UInt8, DELETE WHERE `id` = 1"
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "Distributed"}
+    ), patch.object(engine, "_execute_single_command") as mock_command:
+        result = engine.execute_check(db_name="db", sql=sql)
+
+    assert result.rows[0].errlevel == 2
+    assert "DELETE与UPDATE仅支持*MergeTree引擎表" in result.rows[0].errormessage
+    mock_command.assert_not_called()
+
+
+def test_execute_check_alter_multi_action_distributed_rejects_update(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = "ALTER TABLE `t` ADD COLUMN `x` UInt8, UPDATE `y` = 1 WHERE `id` = 1"
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "Distributed"}
+    ), patch.object(engine, "_execute_single_command") as mock_command:
+        result = engine.execute_check(db_name="db", sql=sql)
+
+    assert result.rows[0].errlevel == 2
+    assert "DELETE与UPDATE仅支持*MergeTree引擎表" in result.rows[0].errormessage
+    mock_command.assert_not_called()
+
+
+def test_execute_check_alter_multi_action_mergetree_passes(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = "ALTER TABLE `t` ADD COLUMN `x` UInt8, DELETE WHERE `id` = 1"
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "MergeTree"}
+    ), patch.object(
+        engine, "_execute_single_command", return_value=ResultSet()
+    ) as mock_command:
+        result = engine.execute_check(db_name="db", sql=sql)
+
+    assert result.rows[0].errlevel == 0
+    mock_command.assert_called_once()
+
+
+def test_execute_check_alter_multi_action_without_mutation_passes(engine):
+    engine.config = Mock()
+    engine.config.get.return_value = ""
+    engine._server_version = (23, 8, 1)
+    sql = "ALTER TABLE `t` ADD COLUMN `x` UInt8, DROP COLUMN `y`"
+    with patch.object(
+        engine, "get_table_engine", return_value={"status": 1, "engine": "Distributed"}
+    ), patch.object(
+        engine, "_execute_single_command", return_value=ResultSet()
+    ) as mock_command:
+        result = engine.execute_check(db_name="db", sql=sql)
+
+    assert result.rows[0].errlevel == 0
+    mock_command.assert_called_once()
+
+
+# --- DESCRIBE probe must keep schema-affecting SETTINGS ---
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_describe_preserves_schema_settings(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = [
+        _query_result([], columns=()),
+        _describe_result([("id", "UInt64"), ("alias_col", "String")]),
+    ]
+
+    rs = engine.query(
+        db_name="db",
+        sql="select * from t where 0 settings asterisk_include_alias_columns=1",
+    )
+
+    assert rs.error is None
+    assert rs.column_list == ["id", "alias_col"]
+    assert mock_client.query.call_args_list[1].args[0] == (
+        "DESCRIBE (\nselect * from t where 0 settings asterisk_include_alias_columns=1\n)"
+    )
+
+
+@patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+def test_query_describe_drops_format_but_keeps_settings(mock_get_client, engine):
+    mock_client = mock_get_client.return_value
+    mock_client.query.side_effect = [
+        _query_result([], columns=()),
+        _describe_result([("id", "UInt64")]),
+    ]
+
+    rs = engine.query(
+        db_name="db",
+        sql="select * from t where 0 format CSV settings max_threads=1",
+    )
+
+    assert rs.error is None
+    assert rs.column_list == ["id"]
+    assert mock_client.query.call_args_list[1].args[0] == (
+        "DESCRIBE (\nselect * from t where 0 settings max_threads=1\n)"
+    )
