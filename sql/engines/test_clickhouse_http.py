@@ -1218,9 +1218,7 @@ def test_is_unlocalized_datetime_column_recurses(column_type, expected):
 def test_apply_schema_timezones_recurses_into_containers():
     naive = datetime(2024, 1, 1, 19, 4, 5)
     rows = [
-        ([naive, naive],),  # Array(DateTime)
-        ({"ts": naive},),  # Map(String, DateTime)
-        ((naive, "x"),),  # Tuple(DateTime, String)
+        ([naive, naive], {"ts": naive}, (naive, "x")),
     ]
     schema = [
         ("arr", "Array(DateTime('Asia/Shanghai'))"),
@@ -1232,9 +1230,41 @@ def test_apply_schema_timezones_recurses_into_containers():
 
     expected_dt = datetime(2024, 1, 2, 3, 4, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
     assert converted[0][0] == [expected_dt, expected_dt]
-    assert converted[1][0] == {"ts": expected_dt}
-    assert converted[2][0] == (expected_dt, "x")
-    assert converted[2][0][0].utcoffset().total_seconds() == 8 * 3600
+    assert converted[0][1] == {"ts": expected_dt}
+    assert converted[0][2] == (expected_dt, "x")
+    assert converted[0][2][0].utcoffset().total_seconds() == 8 * 3600
+
+
+def test_apply_schema_timezones_heterogeneous_tuple_timezones():
+    # Each Tuple member keeps its own timezone instead of sharing the first.
+    utc_noon = datetime(2024, 1, 1, 12, 0, 0)
+    rows = [((utc_noon, utc_noon),)]
+    schema = [
+        ("t", "Tuple(DateTime('Asia/Shanghai'), DateTime('America/New_York'))"),
+    ]
+
+    converted = _apply_schema_timezones(rows, schema)
+
+    first, second = converted[0][0]
+    assert first == datetime(2024, 1, 1, 20, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert second == datetime(2024, 1, 1, 7, 0, 0, tzinfo=ZoneInfo("America/New_York"))
+
+
+def test_apply_schema_timezones_falls_back_to_first_timezone():
+    # An unparsable timezone (get_from_name raises) degrades to the legacy
+    # single-timezone behavior instead of crashing the query.
+    utc_noon = datetime(2024, 1, 1, 12, 0, 0)
+    rows = [((utc_noon, utc_noon),)]
+    schema = [
+        ("t", "Tuple(DateTime('Asia/Shanghai'), DateTime('Foo/Bar'))"),
+    ]
+
+    converted = _apply_schema_timezones(rows, schema)
+
+    first, second = converted[0][0]
+    assert first == datetime(2024, 1, 1, 20, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    # Degraded: the invalid second timezone falls back to the first match.
+    assert second == datetime(2024, 1, 1, 20, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")

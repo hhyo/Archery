@@ -23,11 +23,12 @@ import math
 import os
 import re
 import tempfile
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timezone as dt_timezone, tzinfo as dt_tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import clickhouse_connect
 import sqlparse
+from clickhouse_connect.datatypes.registry import get_from_name
 from sqlparse.tokens import Comment, Operator, Punctuation, String
 
 from sql.utils.sql_utils import get_syntax_type
@@ -1311,11 +1312,44 @@ def _resolve_timezone(tz_name):
         return None
 
 
+def _parse_column_type(type_name):
+    """Parse a DESCRIBE type name back into a ClickHouse datatype, or None.
+
+    Uses clickhouse-connect's own parser so each nested DateTime member keeps
+    its own timezone. Returns None when the name cannot be parsed.
+    """
+    if not type_name:
+        return None
+    try:
+        return get_from_name(type_name)
+    except Exception:
+        return None
+
+
+def _has_explicit_timezone(column_type):
+    """True when *column_type* (possibly nested) carries an explicit timezone."""
+    if column_type is None:
+        return False
+    base_type = getattr(column_type, "base_type", None) or type(column_type).__name__
+    if base_type in ("DateTime", "DateTime64"):
+        return getattr(column_type, "tzinfo", None) is not None
+    children = []
+    for attribute in ("element_type", "key_type", "value_type"):
+        child = getattr(column_type, attribute, None)
+        if child is not None:
+            children.append(child)
+    element_types = getattr(column_type, "element_types", None)
+    if isinstance(element_types, (list, tuple)):
+        children.extend(element_types)
+    return any(_has_explicit_timezone(child) for child in children)
+
+
 def _apply_timezone(value, tz):
     """Convert a (possibly nested) decoded value to *tz*, recursively.
 
     A container (list/tuple/dict) is converted element-wise so nested
-    DateTime values inside Array/Tuple/Map are repaired too.
+    DateTime values inside Array/Tuple/Map are repaired too. Used for the
+    legacy fallback where only a single timezone is known for the column.
     """
     if isinstance(value, datetime):
         if value.tzinfo is None:
@@ -1330,32 +1364,89 @@ def _apply_timezone(value, tz):
     return value
 
 
+def _apply_column_timezone(value, column_type):
+    """Apply the timezone(s) described by *column_type* to *value*, recursively.
+
+    Walks the parsed ClickHouse datatype alongside the decoded value so each
+    nested DateTime member keeps its own timezone (e.g. a ``Tuple(DateTime
+    ('Asia/Shanghai'), DateTime('America/New_York'))``). A bare ``tzinfo``
+    (the legacy fallback) applies that single timezone to the whole value.
+    """
+    if column_type is None:
+        return value
+    if isinstance(column_type, dt_tzinfo):
+        return _apply_timezone(value, column_type)
+    base_type = getattr(column_type, "base_type", None) or type(column_type).__name__
+    if base_type in ("DateTime", "DateTime64"):
+        tz = getattr(column_type, "tzinfo", None)
+        if tz is None or not isinstance(value, datetime):
+            return value
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=dt_timezone.utc)
+        return value.astimezone(tz)
+    if base_type == "Array":
+        element_type = getattr(column_type, "element_type", None)
+        if isinstance(value, list):
+            return [_apply_column_timezone(item, element_type) for item in value]
+        if isinstance(value, tuple):
+            return tuple(_apply_column_timezone(item, element_type) for item in value)
+        return value
+    if base_type in ("Tuple", "Nested"):
+        element_types = getattr(column_type, "element_types", ()) or ()
+        if isinstance(value, (list, tuple)) and element_types:
+            converted = [
+                (
+                    _apply_column_timezone(item, element_types[index])
+                    if index < len(element_types)
+                    else item
+                )
+                for index, item in enumerate(value)
+            ]
+            return type(value)(converted)
+        return value
+    if base_type == "Map":
+        value_type = getattr(column_type, "value_type", None)
+        if isinstance(value, dict):
+            return {
+                key: _apply_column_timezone(item, value_type)
+                for key, item in value.items()
+            }
+        return value
+    return value
+
+
 def _apply_schema_timezones(rows, schema):
-    """Convert naive/UTC decoded DateTime values to the column timezone.
+    """Convert naive/UTC decoded DateTime values to each column's timezone.
 
     Used only for servers that strip the timezone from HTTP Native type names.
     *schema* is the result of ``DESCRIBE (<query>)``: a list of
-    ``(column_name, column_type)`` pairs in result column order. Nested
-    DateTime values (inside Array/Tuple/Map) are repaired recursively.
+    ``(column_name, column_type)`` pairs in result column order. Each column
+    type is parsed back into a datatype so nested DateTime members keep their
+    own timezone; a parse failure falls back to the first timezone in the name.
     """
-    timezones = []
+    if not rows:
+        return rows
+    specs = []
     has_explicit_tz = False
     for _, type_name in schema:
-        tz_name = _extract_schema_timezone(type_name)
-        tz = _resolve_timezone(tz_name)
-        if tz is not None:
+        spec = _parse_column_type(type_name)
+        if spec is None:
+            spec = _resolve_timezone(_extract_schema_timezone(type_name))
+        if isinstance(spec, dt_tzinfo):
             has_explicit_tz = True
-        timezones.append(tz)
-    if not has_explicit_tz or not rows:
+        elif _has_explicit_timezone(spec):
+            has_explicit_tz = True
+        specs.append(spec)
+    if not has_explicit_tz:
         return rows
 
     converted = []
     for row in rows:
         new_row = list(row)
-        for index, tz in enumerate(timezones):
-            if tz is None or index >= len(new_row):
-                continue
-            new_row[index] = _apply_timezone(new_row[index], tz)
+        for index, spec in enumerate(specs):
+            if index >= len(new_row):
+                break
+            new_row[index] = _apply_column_timezone(new_row[index], spec)
         converted.append(tuple(new_row))
     return converted
 
