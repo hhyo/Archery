@@ -46,7 +46,10 @@ EXECUTE_SEND_RECEIVE_TIMEOUT = 3600
 
 # FixedString defaults to clickhouse-connect's "native" read format, returning
 # NUL padded bytes. Fetch it as text so trailing \x00 padding is stripped, as
-# the previous clickhouse-driver connector did.
+# the previous clickhouse-driver connector did. Binary (non-UTF-8) FixedString
+# values are safe too: clickhouse-connect's read_fixed_str_col catches the
+# UnicodeDecodeError and returns the value as a lossless hex string, so the
+# query never fails on undecodable bytes.
 _CLICKHOUSE_QUERY_FORMATS = {"FixedString": "string"}
 
 # A ClickHouse identifier segment: backtick-, double-quote- or bare-quoted.
@@ -325,12 +328,17 @@ def get_client(**kwargs):
 # into a short, address-free reason. A read timeout is reported separately
 # because the server may have kept running and committed the statement.
 _READ_TIMEOUT_NAMES = frozenset({"ReadTimeoutError", "ReadTimeout", "ReadTimedOut"})
+# A connection reset while reading the response means the statement may
+# already have been committed (just like a read timeout), so it must be
+# reported as an unknown outcome rather than a pre-execution connection
+# failure: retrying a non-idempotent write after a reset can duplicate
+# committed data.
+_RESET_NAMES = frozenset({"ConnectionResetError"})
 _CONNECT_TIMEOUT_NAMES = frozenset({"ConnectTimeoutError", "ConnectTimeout"})
 _CONNECTION_REFUSED_NAMES = frozenset(
     {
         "NewConnectionError",
         "ConnectionRefusedError",
-        "ConnectionResetError",
         "NameResolutionError",
         "ConnectionError",
     }
@@ -365,6 +373,8 @@ def _describe_connection_error(error):
     names = {type(exc).__name__ for exc in _error_cause_chain(error)}
     if names & _READ_TIMEOUT_NAMES:
         return "读取超时，结果未知，请先核对数据库状态，再决定是否重试"
+    if names & _RESET_NAMES:
+        return "连接被重置，结果未知，请先核对数据库状态，再决定是否重试"
     if names & _SSL_ERROR_NAMES:
         return "TLS 连接失败（证书不受信任或主机名不符），请检查实例证书配置"
     if names & _CONNECT_TIMEOUT_NAMES:

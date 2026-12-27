@@ -1243,6 +1243,14 @@ def test_format_error_connection_refused():
     assert "无法连接数据库" in _format_error(_transport_error("NameResolutionError"))
 
 
+def test_format_error_connection_reset_is_unknown_result():
+    # A reset while reading the response may mean the write already committed,
+    # so it must be reported as an unknown outcome, not "cannot reach database".
+    message = _format_error(_transport_error("ConnectionResetError"))
+    assert "结果未知" in message
+    assert "无法连接数据库" not in message
+
+
 def test_format_error_connect_timeout():
     assert "连接超时" in _format_error(_transport_error("ConnectTimeoutError"))
 
