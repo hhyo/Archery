@@ -186,13 +186,16 @@ def _normalize_table_name(raw_name, db_name=None):
     """Convert a (possibly quoted) table reference into ``db.table``.
 
     ``'`aibet`.`track_event_detail`'`` becomes ``'aibet.track_event_detail'``;
-    an unqualified name is prefixed with *db_name*.
+    an unqualified name is prefixed with *db_name*. Qualification is decided by
+    the number of identifier segments, not by whether the joined name contains
+    a dot: a single quoted segment such as ``'`events.v2`'`` is a table name
+    whose dot is literal, so it still receives the *db_name* prefix.
     """
     segments = re.findall(_CK_IDENT, raw_name or "")
     if not segments:
         return raw_name
     table_name = ".".join(_unquote_identifier(segment) for segment in segments)
-    if db_name and "." not in table_name:
+    if db_name and len(segments) == 1:
         table_name = f"{db_name}.{table_name}"
     return table_name
 
@@ -928,14 +931,16 @@ def _ends_with_limit_by(sql):
 
 
 def _has_top_clause(sql):
-    """Return True when an outer SELECT carries a ``TOP n`` clause.
+    """Return True when the final set-operation arm's SELECT carries ``TOP n``.
 
     ClickHouse accepts SQL Server style ``SELECT TOP n [WITH TIES] ...`` as a
     LIMIT alias and forbids combining TOP with LIMIT, so ``filter_sql`` must
     not append one. Detection is token based and depth aware: TOP only counts
-    when it directly follows a top-level SELECT (a CTE's SELECT qualifies) and
-    is followed by an integer, so ``SELECT top FROM t`` (an identifier) is not
-    a match.
+    when it directly follows the final arm's top-level SELECT (a CTE's SELECT
+    qualifies) and is followed by an integer, so ``SELECT top FROM t`` (an
+    identifier) is not a match. TOP in an earlier set-operation arm does not
+    bound the final arm (``SELECT TOP 1 ... UNION ALL SELECT ...`` still needs
+    a cap on the final arm).
     """
     tokens = _flatten_tokens(sql)
     if tokens is None:
@@ -959,7 +964,18 @@ def _has_top_clause(sql):
         if depth == 0:
             top_tokens.append(token)
 
-    for index in range(len(top_tokens) - 2):
+    # Restrict the scan to the final set-operation arm: TOP in an earlier arm
+    # does not bound the final arm, which must still receive its cap.
+    start = 0
+    for index in range(len(top_tokens) - 1, -1, -1):
+        token = top_tokens[index]
+        if token.ttype in String:
+            continue
+        if token.value.upper().split()[0] in _SET_OPERATION_KEYWORDS:
+            start = index + 1
+            break
+
+    for index in range(start, len(top_tokens) - 2):
         token = top_tokens[index]
         if token.ttype in String or token.value.upper() != "SELECT":
             continue

@@ -18,6 +18,7 @@ from sql.engines.clickhouse import (
     _is_explain_insert,
     _is_format_insert,
     _is_readonly_settings_error,
+    _normalize_table_name,
     _parse_insert_table,
     _split_statements,
 )
@@ -656,6 +657,56 @@ def test_parse_insert_table(sql, expected):
     assert _parse_insert_table(sql) == expected
 
 
+@pytest.mark.parametrize(
+    "raw_name,db_name,expected",
+    [
+        # A single quoted identifier whose name contains a literal dot is a
+        # table name, not a database-qualified reference: it still gets the
+        # db_name prefix.
+        ("`events.v2`", "analytics", "analytics.events.v2"),
+        ('"events.v2"', "analytics", "analytics.events.v2"),
+        # Two segments are a real database.table pair: no prefix added.
+        ("`aibet`.`track_event_detail`", "analytics", "aibet.track_event_detail"),
+        ("aibet.track_event_detail", "analytics", "aibet.track_event_detail"),
+        # A plain unqualified name is prefixed.
+        ("track_event_detail", "analytics", "analytics.track_event_detail"),
+        # Without a db_name the name is returned unchanged.
+        ("`events.v2`", None, "events.v2"),
+        # Doubled backticks inside a quoted identifier collapse to one.
+        ("`a``b`", "db", "db.a`b"),
+    ],
+)
+def test_normalize_table_name(raw_name, db_name, expected):
+    assert _normalize_table_name(raw_name, db_name) == expected
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("SELECT TOP 10 * FROM t", True),
+        ("WITH 1 AS x SELECT TOP 3 number FROM numbers(10)", True),
+        ("SELECT TOP 3 WITH TIES number FROM numbers(10)", True),
+        # ``top`` as an identifier is not a TOP clause.
+        ("SELECT top FROM t", False),
+        # TOP inside a subquery does not bound the outer SELECT.
+        ("SELECT number FROM (SELECT TOP 5 number FROM numbers(10))", False),
+        # TOP in an earlier set-operation arm does not bound the final arm.
+        (
+            "SELECT TOP 1 number FROM numbers(1) UNION ALL SELECT number FROM numbers(1000000000)",
+            False,
+        ),
+        # TOP on the final arm does bound the result.
+        (
+            "SELECT number FROM numbers(1000000000) UNION ALL SELECT TOP 3 number FROM numbers(10)",
+            True,
+        ),
+        ("SELECT 1 EXCEPT SELECT TOP 2 number FROM numbers(10)", True),
+    ],
+)
+def test_has_top_clause(sql, expected):
+    assert _has_top_clause(sql) == expected
+
+
 def test_execute_check_insert_with_settings_clause(engine):
     engine.config = Mock()
     engine.config.get.return_value = ""
@@ -1173,6 +1224,11 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
             "SELECT TOP 3 WITH TIES number FROM numbers(10) ORDER BY number",
             "SELECT TOP 3 WITH TIES number FROM numbers(10) ORDER BY number;",
         ),
+        # TOP on the final set-operation arm already bounds the whole result.
+        (
+            "SELECT number FROM numbers(1000000000) UNION ALL SELECT TOP 3 number FROM numbers(10)",
+            "SELECT number FROM numbers(1000000000) UNION ALL SELECT TOP 3 number FROM numbers(10);",
+        ),
     ],
 )
 def test_filter_sql_does_not_append_limit_to_existing_variants(engine, sql, expected):
@@ -1234,6 +1290,16 @@ def test_filter_sql_inserts_limit_before_standalone_offset(engine, sql, expected
         (
             "select 1 union all select 2 settings max_threads = 1",
             "select 1 union all select 2 limit 100 settings max_threads = 1;",
+        ),
+        # TOP in an earlier set-operation arm does not bound the final arm, so
+        # the final arm still receives the cap.
+        (
+            "SELECT TOP 1 number FROM numbers(1) UNION ALL SELECT number FROM numbers(1000000000)",
+            "SELECT TOP 1 number FROM numbers(1) UNION ALL SELECT number FROM numbers(1000000000) limit 100;",
+        ),
+        (
+            "select top 5 number from numbers(10) union all select number from numbers(1000000000)",
+            "select top 5 number from numbers(10) union all select number from numbers(1000000000) limit 100;",
         ),
     ],
 )
