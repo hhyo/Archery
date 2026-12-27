@@ -811,6 +811,66 @@ def _ends_with_limit_by(sql):
     return saw_by
 
 
+def _standalone_offset_index(sql):
+    """Return the start index of a trailing standalone ``OFFSET n`` clause.
+
+    A standalone OFFSET (with no LIMIT before it) discards only the first *n*
+    rows and does not bound the total result, so ``filter_sql`` inserts a LIMIT
+    before it instead of leaving the statement unchanged. Returns ``None`` when
+    the statement already ends with a LIMIT clause, has no genuine OFFSET, or
+    cannot be parsed. Detection is token based so OFFSET inside strings,
+    comments or subqueries is ignored.
+    """
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        return None
+    depth = 0
+    top_tokens = []
+    for token, start, end in tokens:
+        if token.is_whitespace or token.ttype in Comment:
+            continue
+        value = token.value
+        if value == "(":
+            if depth == 0:
+                top_tokens.append((token, start, end))
+            depth += 1
+            continue
+        if value == ")":
+            depth = max(depth - 1, 0)
+            if depth == 0:
+                top_tokens.append((token, start, end))
+            continue
+        if depth == 0:
+            top_tokens.append((token, start, end))
+
+    offset_start = None
+    for index in range(len(top_tokens) - 1, -1, -1):
+        token, start, _end = top_tokens[index]
+        if token.ttype in String:
+            continue
+        keyword = token.value.upper()
+        if keyword not in ("LIMIT", "OFFSET"):
+            continue
+        if index == len(top_tokens) - 1:
+            # ``SELECT offset`` / ``ORDER BY offset``: trailing identifier.
+            continue
+        previous = top_tokens[index - 1][0] if index > 0 else None
+        if previous is not None and previous.value.upper() in ("AS", "."):
+            continue
+        next_token = top_tokens[index + 1][0]
+        if next_token.ttype not in String:
+            next_value = next_token.value.upper()
+            if next_value in _LIMIT_NOT_CLAUSE_FOLLOWERS:
+                continue
+            if next_value in (")", ",", ".", ";"):
+                continue
+        # A genuine LIMIT/OFFSET clause keyword.
+        if keyword == "LIMIT":
+            return None
+        offset_start = start
+    return offset_start
+
+
 def _is_describable_query(statement):
     return _first_keyword(statement) in _DESCRIBABLE_QUERY_KEYWORDS
 
@@ -1448,13 +1508,21 @@ class ClickHouseEngine(EngineBase):
                     f"limit {sql_offset},{target_limit}", body
                 )
             else:
-                # Leave LIMIT variants the simple patterns above do not
-                # rewrite (LIMIT n WITH TIES, LIMIT 1+1, standalone OFFSET n)
-                # untouched; appending another LIMIT would be a syntax error.
-                # ``LIMIT n BY expr`` is the exception: it limits rows per
-                # group, not globally, so append a global cap (ClickHouse
-                # accepts ``LIMIT n BY expr LIMIT m``).
-                if not _has_trailing_limit_clause(body) or _ends_with_limit_by(body):
+                # LIMIT variants the simple patterns above do not rewrite
+                # (LIMIT n WITH TIES, LIMIT 1+1) are left untouched: appending
+                # another LIMIT would be a syntax error. Two exceptions still
+                # get a global cap:
+                # - ``LIMIT n BY expr`` limits rows per group, not globally
+                #   (ClickHouse accepts ``LIMIT n BY expr LIMIT m``).
+                # - a standalone ``OFFSET n`` only skips rows; it does not bound
+                #   the result, so a LIMIT is inserted *before* the OFFSET.
+                offset_index = _standalone_offset_index(body)
+                if offset_index is not None:
+                    body = (
+                        f"{body[:offset_index]}limit {target_limit} "
+                        f"{body[offset_index:]}"
+                    )
+                elif not _has_trailing_limit_clause(body) or _ends_with_limit_by(body):
                     body = f"{body} limit {target_limit}"
             trailing_clauses = " ".join(clause for _, clause in clauses)
             if trailing_clauses:

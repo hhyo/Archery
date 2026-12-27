@@ -1031,8 +1031,6 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
             "select * from t limit 5 with ties",
             "select * from t limit 5 with ties;",
         ),
-        ("with 1 as x select x offset 10", "with 1 as x select x offset 10;"),
-        ("select * from t offset 10", "select * from t offset 10;"),
         ("with 1 as x select x limit 1+1", "with 1 as x select x limit 1+1;"),
         # LIMIT n BY expr caps rows per key, not globally, so a global cap is
         # still appended; a global LIMIT already present is preserved.
@@ -1050,6 +1048,31 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
     ],
 )
 def test_filter_sql_does_not_append_limit_to_existing_variants(engine, sql, expected):
+    assert engine.filter_sql(sql=sql, limit_num=100) == expected
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        (
+            "select number from numbers(1000000000) offset 10",
+            "select number from numbers(1000000000) limit 100 offset 10;",
+        ),
+        (
+            "with 1 as x select x offset 10",
+            "with 1 as x select x limit 100 offset 10;",
+        ),
+        ("select * from t offset 10", "select * from t limit 100 offset 10;"),
+        ("SELECT * FROM t OFFSET 10", "SELECT * FROM t limit 100 OFFSET 10;"),
+        # A standalone OFFSET followed by SETTINGS still gets a LIMIT before the
+        # OFFSET (LIMIT precedes both clauses).
+        (
+            "select * from t offset 10 settings max_threads = 1",
+            "select * from t limit 100 offset 10 settings max_threads = 1;",
+        ),
+    ],
+)
+def test_filter_sql_inserts_limit_before_standalone_offset(engine, sql, expected):
     assert engine.filter_sql(sql=sql, limit_num=100) == expected
 
 
