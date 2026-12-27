@@ -994,7 +994,13 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
         ("with 1 as x select x offset 10", "with 1 as x select x offset 10;"),
         ("select * from t offset 10", "select * from t offset 10;"),
         ("with 1 as x select x limit 1+1", "with 1 as x select x limit 1+1;"),
-        ("select * from t limit 5 by id", "select * from t limit 5 by id;"),
+        # LIMIT n BY expr caps rows per key, not globally, so a global cap is
+        # still appended; a global LIMIT already present is preserved.
+        ("select * from t limit 5 by id", "select * from t limit 5 by id limit 100;"),
+        (
+            "select * from t limit 5 by id limit 10",
+            "select * from t limit 5 by id limit 10;",
+        ),
         ("select limit from t", "select limit from t limit 100;"),
         ("select a as limit from t", "select a as limit from t limit 100;"),
         (

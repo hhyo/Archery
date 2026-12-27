@@ -662,6 +662,78 @@ def _has_trailing_limit_clause(sql):
     return False
 
 
+def _ends_with_limit_by(sql):
+    """Return True when *sql* ends with a ``LIMIT n BY expr`` clause.
+
+    ``LIMIT n BY expr`` limits rows per group instead of globally, so a
+    high-cardinality key can still return a huge number of rows and exhaust the
+    worker's memory before ``query()`` slices them in Python. ClickHouse
+    accepts a global ``LIMIT m`` after it (``LIMIT n BY expr LIMIT m``), so
+    ``filter_sql`` appends one; every other LIMIT/OFFSET variant already bounds
+    the total result and must not receive a second LIMIT.
+    """
+    tokens = _flatten_tokens(sql)
+    if tokens is None:
+        return False
+    depth = 0
+    top_tokens = []
+    for token, _, _ in tokens:
+        if token.is_whitespace or token.ttype in Comment:
+            continue
+        value = token.value
+        if value == "(":
+            if depth == 0:
+                top_tokens.append(token)
+            depth += 1
+            continue
+        if value == ")":
+            depth = max(depth - 1, 0)
+            if depth == 0:
+                top_tokens.append(token)
+            continue
+        if depth == 0:
+            top_tokens.append(token)
+
+    # Locate the last genuine LIMIT clause: a LIMIT whose next token is not an
+    # identifier follower (e.g. the ``limit`` column of ``SELECT limit FROM t``).
+    last_limit = -1
+    for index in range(len(top_tokens) - 1, -1, -1):
+        token = top_tokens[index]
+        if token.ttype in String or token.value.upper() != "LIMIT":
+            continue
+        if index == len(top_tokens) - 1:
+            continue
+        previous = top_tokens[index - 1] if index > 0 else None
+        if previous is not None and previous.value.upper() in ("AS", "."):
+            continue
+        next_token = top_tokens[index + 1]
+        if (
+            next_token.ttype not in String
+            and next_token.value.upper() in _LIMIT_NOT_CLAUSE_FOLLOWERS
+        ):
+            continue
+        last_limit = index
+        break
+    if last_limit < 0:
+        return False
+
+    # A global LIMIT/OFFSET after the BY expression already caps the result;
+    # only a bare ``LIMIT n BY expr`` needs a global LIMIT appended.
+    saw_by = False
+    for index in range(last_limit + 1, len(top_tokens)):
+        token = top_tokens[index]
+        if token.ttype in String:
+            continue
+        value = token.value.upper()
+        if value == "BY":
+            saw_by = True
+        elif value in ("LIMIT", "OFFSET"):
+            return False
+        elif saw_by and value in _LIMIT_NOT_CLAUSE_FOLLOWERS:
+            return False
+    return saw_by
+
+
 def _is_describable_query(statement):
     return _first_keyword(statement) in _DESCRIBABLE_QUERY_KEYWORDS
 
@@ -1210,11 +1282,12 @@ class ClickHouseEngine(EngineBase):
                 )
             else:
                 # Leave LIMIT variants the simple patterns above do not
-                # rewrite (LIMIT n WITH TIES, LIMIT 1+1, LIMIT n BY expr,
-                # standalone OFFSET n) untouched; appending another LIMIT
-                # would be a syntax error. The caller still slices rows to
-                # limit_num in Python.
-                if not _has_trailing_limit_clause(body):
+                # rewrite (LIMIT n WITH TIES, LIMIT 1+1, standalone OFFSET n)
+                # untouched; appending another LIMIT would be a syntax error.
+                # ``LIMIT n BY expr`` is the exception: it limits rows per
+                # group, not globally, so append a global cap (ClickHouse
+                # accepts ``LIMIT n BY expr LIMIT m``).
+                if not _has_trailing_limit_clause(body) or _ends_with_limit_by(body):
                     body = f"{body} limit {target_limit}"
             trailing_clauses = " ".join(clause for _, clause in clauses)
             if trailing_clauses:
