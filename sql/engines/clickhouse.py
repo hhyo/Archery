@@ -869,7 +869,9 @@ def _ends_with_limit_by(sql):
     worker's memory before ``query()`` slices them in Python. ClickHouse
     accepts a global ``LIMIT m`` after it (``LIMIT n BY expr LIMIT m``), so
     ``filter_sql`` appends one; every other LIMIT/OFFSET variant already bounds
-    the total result and must not receive a second LIMIT.
+    the total result and must not receive a second LIMIT. The ``OFFSET m`` in
+    ``LIMIT n OFFSET m BY expr`` is the per-group offset, not a global cap, so
+    it must not stop the scan before the ``BY`` is reached.
     """
     tokens = _flatten_tokens(sql)
     if tokens is None:
@@ -927,7 +929,12 @@ def _ends_with_limit_by(sql):
         if value == "BY":
             saw_by = True
         elif value in ("LIMIT", "OFFSET"):
-            return False
+            # A LIMIT/OFFSET before BY is the per-group offset of
+            # ``LIMIT n OFFSET m BY expr`` and does not bound the whole result;
+            # only one after BY is a global cap.
+            if saw_by:
+                return False
+            continue
         elif (
             saw_by
             and value in _LIMIT_NOT_CLAUSE_FOLLOWERS

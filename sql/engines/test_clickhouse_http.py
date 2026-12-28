@@ -1343,6 +1343,18 @@ def test_query_passes_fixedstring_string_format(mock_get_client, engine):
             "select * from t limit 5 by id limit 10",
             "select * from t limit 5 by id limit 10;",
         ),
+        # ``LIMIT n OFFSET m BY expr``: the OFFSET is the per-group offset of
+        # LIMIT BY, not a global cap, so a global LIMIT is still appended.
+        (
+            "select number from numbers(1000000000) limit 1 offset 0 by number",
+            "select number from numbers(1000000000) limit 1 offset 0 by number limit 100;",
+        ),
+        # A BY expression followed by a global OFFSET bounds the whole result,
+        # so no second LIMIT is appended.
+        (
+            "select * from t limit 1 by a offset 2",
+            "select * from t limit 1 by a offset 2;",
+        ),
         # A BY grouping key named like a keyword (``settings``) is still a
         # LIMIT BY expression, not a trailing clause, so the global cap applies.
         (
