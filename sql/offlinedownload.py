@@ -158,6 +158,14 @@ class OffLineDownLoad(EngineBase):
                     # 各引擎只对 SELECT 开头的语句脱敏，WITH 查询会原样返回明文
                     if re.match(r"with\b", sql, re.I):
                         raise Exception("数据脱敏不支持 WITH 查询，已阻止本次导出")
+                    # UNION 各分支同一位置的字段可能不同，按字段脱敏会漏掉其中的敏感数据；
+                    # MSSQL 按内容脱敏，不受影响
+                    if instance.db_type != "mssql" and re.search(
+                        r"\bunion\b", sql, re.I
+                    ):
+                        raise Exception(
+                            "数据脱敏不支持包含 UNION 的查询，已阻止本次导出"
+                        )
                     original_rows = results.rows
                     masking_sql = sql.rstrip().rstrip(";") + ";"
                     try:

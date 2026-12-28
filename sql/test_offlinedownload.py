@@ -28,6 +28,7 @@ from sql.models import (
 )
 from sql.engines.mongo import MongoEngine
 from sql.engines.mssql import MssqlEngine
+from sql.engines.mysql import MysqlEngine
 from sql.engines.oracle import OracleEngine
 from sql.offlinedownload import (
     OffLineDownLoad,
@@ -842,6 +843,7 @@ class TestOfflineDownload(TestCase):
         )
         self.sql_content.sql_content = sql
         self.sql_content.save()
+        self.workflow.instance = instance
         self.workflow.export_format = "json"
         self.workflow.save()
         engine = engine_class(instance=instance)
@@ -883,6 +885,58 @@ class TestOfflineDownload(TestCase):
 
         self.assertIsNone(content)
         self.assertIn("WITH", result.rows[0].errormessage)
+
+    @patch("sql.utils.data_masking.GoInceptionEngine")
+    def test_mysql_union_export_is_blocked_when_masking_is_enabled(self, inception):
+        """UNION 两边字段不同时会漏脱敏，所以不生成文件。"""
+        inception.return_value.query_data_masking.return_value = [
+            {"index": 0, "field": field, "table": "users", "schema": "db"}
+            for field in ("phone", "backup_phone")
+        ]
+        result, content = self._export_with_phone_rule(
+            MysqlEngine,
+            "mysql",
+            "SELECT phone FROM users UNION ALL SELECT backup_phone FROM users",
+            ["phone"],
+            [("13800138000",), ("13900139000",)],
+        )
+
+        self.assertIsNone(content)
+        self.assertIn("UNION", result.rows[0].errormessage)
+
+    def test_mssql_union_export_is_still_masked(self):
+        """MSSQL 按内容脱敏，UNION 查询可以正常导出。"""
+        result, content = self._export_with_phone_rule(
+            MssqlEngine,
+            "mssql",
+            "SELECT phone FROM users UNION ALL SELECT backup_phone FROM users",
+            ["phone"],
+            [("13800138000",), ("13900139000",)],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(
+            json.loads(content), [{"phone": "138****8000"}, {"phone": "139****9000"}]
+        )
+
+    @patch("sql.utils.data_masking.GoInceptionEngine")
+    def test_column_name_containing_union_is_not_blocked(self, inception):
+        inception.return_value.query_data_masking.return_value = [
+            {"index": 0, "field": "phone", "table": "users", "schema": "db"},
+            {"index": 1, "field": "union_id", "table": "users", "schema": "db"},
+        ]
+        result, content = self._export_with_phone_rule(
+            MysqlEngine,
+            "mysql",
+            "SELECT phone, union_id FROM users",
+            ["phone", "union_id"],
+            [("13800138000", "u1")],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(
+            json.loads(content), [{"phone": "138****8000", "union_id": "u1"}]
+        )
 
     def test_oracle_select_export_is_masked(self):
         result, content = self._export_with_phone_rule(
