@@ -1109,6 +1109,17 @@ class TestDataMasking(TestCase):
         mask_result_rows = [("188****8888",), ("188****8889",), ("188****8810",)]
         self.assertEqual(r.rows, mask_result_rows)
 
+    def test_simple_column_mask_duplicate_phone_columns(self):
+        """普通重复列: 同名输出列都脱敏"""
+        query_result = ReviewSet(
+            column_list=["phone", "phone"],
+            rows=(("18888888888", "18888888888"),),
+            full_sql="select phone, phone from users",
+        )
+        r = simple_column_mask(self.ins, query_result)
+        self.assertIsNone(r.error)
+        self.assertEqual(r.rows, [("188****8888", "188****8888")])
+
     def test_simple_column_mask_duplicate_columns(self):
         """结果里有同名列时, 每一列都要脱敏"""
         phone, masked = "18888888888", "188****8888"

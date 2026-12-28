@@ -234,11 +234,6 @@ def brute_mask(instance, sql_result):
     return sql_result
 
 
-def _column_positions(column_list, column_name):
-    """返回所有同名列的位置, 查询结果里可能有重复的列名"""
-    return [i for i, name in enumerate(column_list) if name == column_name]
-
-
 def _select_list_sql(sql):
     """只保留各层 SELECT 的输出字段部分, 避免把 FROM 之后的表别名当成字段别名
 
@@ -282,27 +277,31 @@ def simple_column_mask(instance, sql_result):
     if masking_columns:
         try:
             select_list_sql = _select_list_sql(sql_result.full_sql)
+            # 边收集边去重：每个输出列名只保留一次，位置也不重复，避免宽表重复处理
+            column_positions = {}
+            for index, column_name in enumerate(sql_result_column_list):
+                column_positions.setdefault(column_name, set()).add(index)
             for mc in masking_columns:
                 # 脱敏规则字段名
                 column_name = mc.column_name.lower()
                 # 脱敏规则字段索引信息
-                _masking_column_index = _column_positions(
-                    sql_result_column_list, column_name
-                )
+                masking_column_indexes = set(column_positions.get(column_name, set()))
                 # 别名字段脱敏处理
                 try:
-                    for _c in sql_result_column_list:
+                    for output_column in column_positions:
                         alias_column_regex = (
                             r'"?([^\s"]+)"?\s+(as\s+)?"?({})[",\s+]?'.format(
-                                re.escape(_c)
+                                re.escape(output_column)
                             )
                         )
                         alias_column_r = re.compile(alias_column_regex, re.I)
                         # 解析原SQL查询别名字段
-                        alias_matches = list(alias_column_r.finditer(select_list_sql))
-                        # 多列同名时, 同一个别名可能对应不同字段, 需要检查每一处
-                        if sql_result_column_list.count(_c) == 1:
-                            alias_matches = alias_matches[:1]
+                        if len(column_positions[output_column]) == 1:
+                            search_data = alias_column_r.search(select_list_sql)
+                            alias_matches = [search_data] if search_data else []
+                        else:
+                            # 多列同名时, 同一个别名可能对应不同字段, 需要检查每一处
+                            alias_matches = alias_column_r.finditer(select_list_sql)
                         for search_data in alias_matches:
                             # 字段名
                             _column_name = search_data.group(1).lower()
@@ -313,15 +312,13 @@ def simple_column_mask(instance, sql_result):
                             alias_name = search_data.group(3).lower()
                             # 如果字段名匹配脱敏配置字段,对此字段进行脱敏处理
                             if s_column_name == column_name:
-                                _masking_column_index.extend(
-                                    _column_positions(
-                                        sql_result_column_list, alias_name
-                                    )
+                                masking_column_indexes.update(
+                                    column_positions.get(alias_name, set())
                                 )
                 except:
                     pass
 
-                for masking_column_index in sorted(set(_masking_column_index)):
+                for masking_column_index in sorted(masking_column_indexes):
                     # 脱敏规则
                     masking_rule = DataMaskingRules.objects.get(rule_type=mc.rule_type)
                     # 脱敏后替换字符串
