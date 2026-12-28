@@ -161,8 +161,24 @@ def generate_sql(request):
                 db_name, tb_name, schema_name=schema_name
             )
             # 有些不存在表结构, 例如 redis
-            if len(query_result.rows) != 0:
-                table_structures.append(query_result.rows[0][-1])
+            if query_result.rows:
+                if instance.db_type == "pgsql":
+                    table_structures.append(
+                        json.dumps(
+                            {
+                                "schema": schema_name,
+                                "table": tb_name,
+                                "columns": [
+                                    dict(zip(query_result.column_list, row))
+                                    for row in query_result.rows
+                                ],
+                            },
+                            ensure_ascii=False,
+                            default=str,
+                        )
+                    )
+                else:
+                    table_structures.append(query_result.rows[0][-1])
         # 拼接所有表结构
         table_structure_str = "\n\n".join(table_structures)
         openai_client = OpenaiClient()
