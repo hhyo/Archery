@@ -240,6 +240,8 @@ def test_query_error(mock_get_client, engine):
     [
         ("select 'FORMAT' as x, ';' as y;", "select 'FORMAT' as x, ';' as y"),
         ("select 1 FORMAT JSON", "select 1"),
+        ("select 1 FORMAT JSONColumns", "select 1"),
+        ("select 1 FORMAT JSONColumnsWithMetadata", "select 1"),
         ("select 1 format TabSeparatedWithNamesAndTypes", "select 1"),
         ("select 1 FORMAT PrettyCompactMonoBlock", "select 1"),
         # JSONEachRow aliases are recognized as a FORMAT clause too.
@@ -570,6 +572,18 @@ def test_get_table_engine(mock_query, engine):
         ),
         ("select settings from t", 100, "select settings from t limit 100;"),
         ("select 1 format JSON", 100, "select 1 limit 100 format JSON;"),
+        # JSONColumns (and its WithMetadata variant) must also be recognized as
+        # a FORMAT suffix so LIMIT is placed before it, not after.
+        (
+            "with 1 as x select x format JSONColumns",
+            100,
+            "with 1 as x select x limit 100 format JSONColumns;",
+        ),
+        (
+            "with 1 as x select x format JSONColumnsWithMetadata",
+            100,
+            "with 1 as x select x limit 100 format JSONColumnsWithMetadata;",
+        ),
         # FORMAT ... SETTINGS ... ordering: LIMIT still precedes both clauses.
         (
             "with 1 as x select x format CSV settings "
@@ -1285,6 +1299,23 @@ def test_apply_schema_timezones_named_tuple_dictionaries():
         "ts": datetime(2024, 1, 1, 20, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
         "ny": datetime(2024, 1, 1, 7, 0, 0, tzinfo=ZoneInfo("America/New_York")),
     }
+
+
+def test_apply_schema_timezones_map_keys():
+    # A Map(DateTime, ...) key is a DateTime too, so it must be repaired
+    # alongside the value instead of left as the naive UTC decode.
+    utc_key = datetime(2024, 1, 1, 19, 4, 5)
+    utc_val = datetime(2024, 1, 1, 19, 4, 5)
+    rows = [({utc_key: utc_val},)]
+    schema = [
+        ("m", "Map(DateTime('Asia/Shanghai'), DateTime('America/New_York'))"),
+    ]
+
+    converted = _apply_schema_timezones(rows, schema)
+
+    expected_key = datetime(2024, 1, 2, 3, 4, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    expected_val = datetime(2024, 1, 1, 14, 4, 5, tzinfo=ZoneInfo("America/New_York"))
+    assert converted[0][0] == {expected_key: expected_val}
 
 
 @patch("sql.engines.clickhouse.clickhouse_connect.get_client")

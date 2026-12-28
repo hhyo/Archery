@@ -107,6 +107,8 @@ _CLICKHOUSE_FORMATS = frozenset(
         "JSON",
         "JSONAsObject",
         "JSONAsString",
+        "JSONColumns",
+        "JSONColumnsWithMetadata",
         "JSONCompact",
         "JSONCompactColumns",
         "JSONCompactEachRow",
@@ -1455,10 +1457,13 @@ def _apply_column_timezone(value, column_type):
             return type(value)(converted)
         return value
     if base_type == "Map":
+        key_type = getattr(column_type, "key_type", None)
         value_type = getattr(column_type, "value_type", None)
         if isinstance(value, dict):
             return {
-                key: _apply_column_timezone(item, value_type)
+                _apply_column_timezone(key, key_type): _apply_column_timezone(
+                    item, value_type
+                )
                 for key, item in value.items()
             }
         return value
