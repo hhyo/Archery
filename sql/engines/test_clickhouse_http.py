@@ -1572,6 +1572,11 @@ def test_get_connection_https_tunnel_sets_server_host_name(
         ("EXPLAIN QUERY TREE INSERT INTO t SELECT 1", True),
         ("EXPLAIN TABLE OVERRIDE INSERT INTO t SELECT 1", True),
         ("EXPLAIN PIPELINE INSERT INTO t SELECT 1", True),
+        # EXPLAIN settings (name = value[, ...]) sit between the modifier
+        # keywords and the explained statement and must be skipped.
+        ("EXPLAIN PLAN header = 1 INSERT INTO t SELECT 1", True),
+        ("EXPLAIN PLAN header = 1, description = 1 INSERT INTO t SELECT 1", True),
+        ("EXPLAIN AST header = 1 INSERT INTO t SELECT 1", True),
     ],
 )
 def test_is_explain_insert(sql, expected):
@@ -1593,6 +1598,15 @@ def test_extract_raw_explain_result_str_input():
     column_list, rows = _extract_raw_explain_result("plain text\nrow2")
     assert column_list == ["explain"]
     assert rows == [("plain text",), ("row2",)]
+
+
+def test_extract_raw_explain_result_unescapes_single_quotes():
+    # Some servers escape single quotes in raw EXPLAIN output (e.g. \'x\');
+    # the bare quote should be restored so EXPLAIN SYNTAX INSERT ... SELECT 'x'
+    # renders as 'x' rather than \'x\'.
+    column_list, rows = _extract_raw_explain_result(b"Insert \\'x\\' into t")
+    assert column_list == ["explain"]
+    assert rows == [("Insert 'x' into t",)]
 
 
 def _transport_error(cause_name):
@@ -1622,6 +1636,14 @@ def test_format_error_connection_reset_is_unknown_result():
     # A reset while reading the response may mean the write already committed,
     # so it must be reported as an unknown outcome, not "cannot reach database".
     message = _format_error(_transport_error("ConnectionResetError"))
+    assert "结果未知" in message
+    assert "无法连接数据库" not in message
+
+
+def test_format_error_remote_disconnected_is_unknown_result():
+    # A proxy or peer closing the connection mid-response has the same ambiguous
+    # commit state as a reset, so it must also read as "结果未知".
+    message = _format_error(_transport_error("RemoteDisconnected"))
     assert "结果未知" in message
     assert "无法连接数据库" not in message
 

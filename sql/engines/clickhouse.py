@@ -384,8 +384,10 @@ _READ_TIMEOUT_NAMES = frozenset({"ReadTimeoutError", "ReadTimeout", "ReadTimedOu
 # already have been committed (just like a read timeout), so it must be
 # reported as an unknown outcome rather than a pre-execution connection
 # failure: retrying a non-idempotent write after a reset can duplicate
-# committed data.
-_RESET_NAMES = frozenset({"ConnectionResetError"})
+# committed data. ``RemoteDisconnected`` is raised by urllib3 when a proxy or
+# the peer closes the connection mid-response, which has the same ambiguous
+# commit state.
+_RESET_NAMES = frozenset({"ConnectionResetError", "RemoteDisconnected"})
 _CONNECT_TIMEOUT_NAMES = frozenset({"ConnectTimeoutError", "ConnectTimeout"})
 _CONNECTION_REFUSED_NAMES = frozenset(
     {
@@ -1200,10 +1202,11 @@ def _is_explain_insert(sql):
     ``EXPLAIN AST/SYNTAX ... INSERT ...`` replies with a textual AST/syntax
     dump that some ClickHouse servers do not deliver in Native format, so the
     native decoder fails. Only the explained statement's *leading* keyword is
-    inspected (after skipping EXPLAIN modifiers such as AST/ESTIMATE), so an
-    ``INSERT`` alias such as ``SELECT id AS insert`` does not trigger the raw
-    path. Detection is token based, so string/comment literals cannot trigger
-    false positives.
+    inspected (after skipping EXPLAIN modifiers such as AST/ESTIMATE and any
+    ``setting = value`` options such as ``PLAN header = 1``), so an ``INSERT``
+    alias such as ``SELECT id AS insert`` does not trigger the raw path.
+    Detection is token based, so string/comment literals cannot trigger false
+    positives.
     """
     tokens = _flatten_tokens(sql)
     if tokens is None:
@@ -1214,11 +1217,26 @@ def _is_explain_insert(sql):
     first = tokens[meaningful[0]][0]
     if first.ttype in String or first.value.upper() != "EXPLAIN":
         return False
-    for index in meaningful[1:]:
-        token = tokens[index][0]
+
+    count = len(meaningful)
+    position = 1
+    while position < count:
+        token = tokens[meaningful[position]][0]
         if token.ttype in String or token.ttype in Comment:
+            position += 1
             continue
         if token.value.upper() in _EXPLAIN_OPTION_KEYWORDS:
+            position += 1
+            continue
+        # EXPLAIN accepts a ``setting = value[, ...]`` list between the
+        # modifier keywords and the explained statement (e.g. ``EXPLAIN PLAN
+        # header = 1 INSERT ...``). An identifier followed by ``=`` is a
+        # setting name, so skip the whole assignment list: each value is a
+        # single token, and further settings are comma-separated.
+        if position + 1 < count and tokens[meaningful[position + 1]][0].value == "=":
+            position += 3  # setting name, '=', value
+            while position < count and tokens[meaningful[position]][0].value == ",":
+                position += 4  # ',', setting name, '=', value
             continue
         return token.value.upper() == "INSERT"
     return False
@@ -1226,8 +1244,10 @@ def _is_explain_insert(sql):
 
 # ClickHouse TabSeparated escape sequences: ``\\``, ``\t``, ``\n``, ``\0``
 # (and ``\r`` for completeness). raw_query() without a FORMAT returns the
-# default TabSeparated output, so these must be unescaped.
-_TSV_ESCAPES = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r", "0": "\0"}
+# default TabSeparated output, so these must be unescaped. Some servers escape
+# single quotes in raw EXPLAIN output (e.g. ``\'x\'``), so ``\'`` is folded
+# back to a bare quote as well.
+_TSV_ESCAPES = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r", "0": "\0", "'": "'"}
 
 
 def _unescape_tsv_field(value):
