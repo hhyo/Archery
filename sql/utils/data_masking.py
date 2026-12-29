@@ -244,7 +244,7 @@ def contains_union(sql):
     return any(
         union.search(value)
         for _, value in tokenize(sql)
-        if not value.startswith(("'", '"'))
+        if not value.startswith(("'", '"', "`"))
     )
 
 

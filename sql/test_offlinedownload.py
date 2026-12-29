@@ -938,6 +938,31 @@ class TestOfflineDownload(TestCase):
             json.loads(content), [{"phone": "138****8000", "union_id": "u1"}]
         )
 
+    def test_mssql_sp_helptext_export_is_blocked_when_masking_is_enabled(self):
+        """脱敏只处理 SELECT，sp_helptext 会原样返回定义内容，所以不生成文件。"""
+        result, content = self._export_with_phone_rule(
+            MssqlEngine,
+            "mssql",
+            "sp_helptext 'customer_view'",
+            ["Text"],
+            [("13800138000",)],
+        )
+
+        self.assertIsNone(content)
+        self.assertIn("SELECT", result.rows[0].errormessage)
+
+    def test_mysql_show_export_is_blocked_when_masking_is_enabled(self):
+        result, content = self._export_with_phone_rule(
+            MysqlEngine,
+            "mysql",
+            "SHOW CREATE VIEW customer_view",
+            ["View", "Create View"],
+            [("customer_view", "13800138000")],
+        )
+
+        self.assertIsNone(content)
+        self.assertIn("SELECT", result.rows[0].errormessage)
+
     @patch("sql.utils.data_masking.GoInceptionEngine")
     def test_union_in_string_is_not_blocked(self, inception):
         """字符串里的 union 不是组合查询，正常脱敏并导出。"""

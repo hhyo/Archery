@@ -1308,6 +1308,8 @@ class TestDataMasking(TestCase):
             ("select phone from a where company = 'Union Bank'", False),
             ("select phone from a where company = 'it''s union'", False),
             ('select phone as "Union Phone" from a', False),
+            ("select phone as `union` from a", False),
+            ("select phone as `it's` from a union select name from b", True),
             ("select phone, union_id from a", False),
             ("select 'union' from a union select phone from b", True),
             ("select phone from a where id = 1.union select phone from b", True),
