@@ -397,6 +397,9 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         self.cursor.connection.version = "19.29.0.0.0"
         self.cursor.fetchone.side_effect = [(420, "YES", 0), (435,)]
         self.check_mixed_workflow_gap(log_files=[("online.log", 1)])
+        precheck = self.cursor.execute.call_args_list[-3].args[0]
+        self.assertIn("operation_code = 5", precheck)
+        self.assertIn("regexp_like(sql_redo", precheck)
         query = self.cursor.execute.call_args_list[-2].args[0]
         self.assertIn("xmlagg", query)
         self.assertIn("src_con_id", query)
@@ -406,6 +409,11 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         ddl = ReviewResult(sql="create table docs (id number)")
         dml = ReviewResult(sql="update notes set flag=1", affected_rows=1)
         disable = ReviewResult(sql="alter table notes disable  row movement")
+        literal = ReviewResult(sql="update notes set memo='disable row movement'")
+        other = ReviewResult(sql="alter table docs disable row movement")
+        update = (3, 0, "A", "APP", "NOTES")
+        disable_log = (5, 0, None, "APP", "NOTES")
+        disabled = ("YES", "DISABLED")
         plain, moving = ("NO", "DISABLED"), ("YES", "ENABLED")
         self.cursor.connection.version = "19.29.0.0.0"
         for rows, changes, table, expected in [
@@ -416,8 +424,12 @@ class TestOracleLogMinerBackup(SimpleTestCase):
             ([dml, ddl], [(2, 0, "A"), (1, 0, "A")], plain, True),
             ([dml, ddl], [(3, 0, "A")], moving, False),
             ([dml, ddl], [(1, 0, "A")], moving, True),
-            ([dml, disable], [(3, 0, "A")], ("YES", "DISABLED"), False),
-            ([dml, disable], [(1, 0, "A")], ("YES", "DISABLED"), True),
+            # 只拦截同一张表先更新、再关闭行移动的情况。
+            ([dml, disable], [update, disable_log], disabled, False),
+            ([disable, dml], [disable_log, update], disabled, True),
+            ([ddl, literal], [update], plain, True),
+            ([dml, other], [update, (5, 0, None, "APP", "DOCS")], disabled, True),
+            ([dml, disable], [(1, 0, "A"), disable_log], disabled, True),
             # 索引组织表的行共用同一个占位 ROWID，回滚 SQL 按主键定位。
             (
                 [dml, ddl],
@@ -431,7 +443,8 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.cursor.fetchone.return_value = table
                 self.cursor.fetchall.side_effect = [[("online.log", 1)], []]
                 self.cursor.__iter__.return_value = [
-                    (*change, "APP", "NOTES") for change in changes
+                    (*change, "APP", "NOTES") if len(change) == 3 else change
+                    for change in changes
                 ]
                 ok = self.engine.backup(
                     SimpleNamespace(id=7, syntax_type=1),

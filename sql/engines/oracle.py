@@ -1373,7 +1373,7 @@ class OracleEngine(EngineBase):
                 cursor.execute("begin sys.dbms_logmnr.end_logmnr; end;")
 
     # 除增删改外，还需读取 LOB、XML 和 UNSUPPORTED 变更，避免只留下普通表的回滚。
-    SCN_CHANGE_FILTER = " and operation_code in (1, 2, 3, 10, 11, 29, 68, 70, 71, 255)"
+    SCN_CHANGE_FILTER = "operation_code in (1, 2, 3, 10, 11, 29, 68, 70, 71, 255)"
 
     @staticmethod
     def _check_reversible(operation_code, status, row_id, changed_row_ids):
@@ -1422,7 +1422,7 @@ class OracleEngine(EngineBase):
             xid_column = ""
             undo_xids = set()
             if expected_txns is not None:
-                filters += self.SCN_CHANGE_FILTER
+                filters += f" and {self.SCN_CHANGE_FILTER}"
                 xid_column = ", xid, row_id, seg_owner, table_name"
             # 保留 redo 缺口标记，其余记录只读取当前工单会话。
             cursor.execute(
@@ -1593,9 +1593,13 @@ class OracleEngine(EngineBase):
                     )
                     for row in execute_rows
                 ):
-                    check_changes = f"""select operation_code, status, row_id, seg_owner, table_name
+                    # 只从 DDL 日志识别关闭行移动的操作，避免误匹配业务字段值。
+                    check_changes = rf"""select operation_code, status, row_id, seg_owner, table_name
                         from {view}
-                        where operation_code = 34 or ({filters}{self.SCN_CHANGE_FILTER})
+                        where operation_code = 34 or ({filters} and (
+                            {self.SCN_CHANGE_FILTER} or (operation_code = 5 and
+                                regexp_like(sql_redo,
+                                    '^\s*alter\s+table\s+.*\sdisable\s+row\s+movement(\s|;|$)', 'in'))))
                         order by scn, rs_id, ssn, rownum"""
                 filters += " and operation_code in (1, 2, 3)"
             # 缺口记录可能没有会话信息，原 XML 聚合也需保留缺口标记。
@@ -1619,26 +1623,21 @@ class OracleEngine(EngineBase):
                     changed_tables = {}
                     cursor.execute(check_changes)
                     for operation_code, status, row_id, owner, table_name in cursor:
+                        table = (owner, table_name)
+                        # 按日志顺序判断，只有此前更新过同一张表才可能漏掉行移动。
+                        if operation_code == 5:
+                            if changed_tables.get(table):
+                                raise ValueError(
+                                    "Oracle 工单中关闭了行移动，更新后无法可靠回滚"
+                                )
+                            continue
                         self._check_reversible(
                             operation_code, status, row_id, changed_row_ids
                         )
-                        table = (owner, table_name)
                         changed_tables[table] = (
                             changed_tables.get(table, False) or operation_code == 3
                         )
                     self._check_tables(cursor, changed_tables)
-                    # 工单可能临时开启行移动，更新后再关闭，此时表上已看不出来。
-                    if any(changed_tables.values()) and any(
-                        re.search(
-                            r"\bdisable\s+row\s+movement\b",
-                            remove_comments(row.sql, db_type="oracle"),
-                            re.I,
-                        )
-                        for row in execute_rows
-                    ):
-                        raise ValueError(
-                            "Oracle 工单中关闭了行移动，更新后无法可靠回滚"
-                        )
                 cursor.execute(undo_sql)
                 rows = cursor.fetchall()
             if check_rollback and any(row[2] for row in rows):
