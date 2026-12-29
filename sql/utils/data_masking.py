@@ -248,6 +248,49 @@ def contains_union(sql):
     )
 
 
+def _skip_trivia(tokens, index):
+    while index < len(tokens) and (
+        tokens[index][0] in Whitespace or tokens[index][0] in Comment
+    ):
+        index += 1
+    return index
+
+
+def _matching_paren(tokens, open_index):
+    depth = 0
+    for index in range(open_index, len(tokens)):
+        value = tokens[index][1]
+        if value == "(":
+            depth += 1
+        elif value == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _scalar_subquery_outer_alias(tokens, open_index):
+    """括号内是 SELECT 子查询且后面带外层别名时返回该别名, 否则返回 None"""
+    start = _skip_trivia(tokens, open_index + 1)
+    if start >= len(tokens) or tokens[start][1].upper() != "SELECT":
+        return None
+    close_index = _matching_paren(tokens, open_index)
+    if close_index is None:
+        return None
+    index = _skip_trivia(tokens, close_index + 1)
+    if index >= len(tokens):
+        return None
+    if tokens[index][1].upper() == "AS":
+        index = _skip_trivia(tokens, index + 1)
+        if index >= len(tokens) or tokens[index][0] in Keyword:
+            return None
+    elif tokens[index][0] in Keyword or not re.match(
+        r"^[A-Za-z_][\w$]*$", tokens[index][1]
+    ):
+        return None
+    return tokens[index][1].strip('"`[]').lower() or None
+
+
 def _select_list_sql(sql):
     """只保留参与返回结果的 SELECT 输出字段, 避免把表别名或条件子查询里的别名当成字段别名
 
@@ -263,7 +306,8 @@ def _select_list_sql(sql):
     clause, in_result = "query", True
     outer_levels = []
     previous = ""
-    for ttype, value in tokenize(sql):
+    tokens = list(tokenize(sql))
+    for index, (ttype, value) in enumerate(tokens):
         word = " ".join(value.upper().split())
         # 关键字紧跟括号时 sqlparse 会当成普通名称, 如 join(select, 所以不看类型; t.from 是字段
         keyword = word if previous != "." else ""
@@ -288,10 +332,37 @@ def _select_list_sql(sql):
         if value == "(":
             outer_levels.append((clause, in_result))
             # 条件里的子查询, 以及输出字段里的 EXISTS、IN 子查询, 都不会返回其中的字段
+            drop_scalar_subquery = False
+            if clause == "select" and in_result:
+                outer_alias = _scalar_subquery_outer_alias(tokens, index)
+                if outer_alias:
+                    close_index = _matching_paren(tokens, index)
+                    inner_tokens = tokens[index + 1 : close_index]
+                    # 子查询又给了外层别名时, 里面的别名不是外层输出列名; 只有内层
+                    # 也用了同一个别名/名字时才保留, 否则可能误脱敏同名普通字段.
+                    inner_uses_alias = False
+                    for inner_index, (_, inner_value) in enumerate(inner_tokens):
+                        if inner_value.upper() != "AS":
+                            continue
+                        next_index = inner_index + 1
+                        while next_index < len(inner_tokens) and (
+                            inner_tokens[next_index][0] in Whitespace
+                            or inner_tokens[next_index][0] in Comment
+                        ):
+                            next_index += 1
+                        if next_index == len(inner_tokens):
+                            continue
+                        inner_alias = inner_tokens[next_index][1].strip('"`[]').lower()
+                        if inner_alias == outer_alias:
+                            inner_uses_alias = True
+                            break
+                    if not inner_uses_alias:
+                        drop_scalar_subquery = True
             in_result = (
                 in_result
                 and clause not in ("on", "condition")
                 and previous not in ("EXISTS", "IN")
+                and not drop_scalar_subquery
             )
         if ttype not in Whitespace and ttype not in Comment:
             previous = word

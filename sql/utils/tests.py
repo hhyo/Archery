@@ -1114,6 +1114,20 @@ class TestDataMasking(TestCase):
         mask_result_rows = [("188****8888",), ("188****8889",), ("188****8810",)]
         self.assertEqual(r.rows, mask_result_rows)
 
+    def test_simple_column_mask_ignores_scalar_subquery_alias_collision(self):
+        """标量子查询有自己的外层别名时, 内层同名字段别名不能误脱敏外层普通字段"""
+        query_result = ReviewSet(
+            column_list=["x", "y"],
+            rows=((12345678, None),),
+            full_sql=(
+                "select u.x, (select phone as x from contacts where 1 = 0) as y "
+                "from users u"
+            ),
+        )
+        r = simple_column_mask(self.ins, query_result)
+        self.assertIsNone(r.error)
+        self.assertEqual(list(r.rows), [(12345678, None)])
+
     def test_simple_column_mask_duplicate_phone_columns(self):
         """普通重复列: 同名输出列都脱敏"""
         query_result = ReviewSet(
@@ -1203,6 +1217,7 @@ class TestDataMasking(TestCase):
             "select q'[it's from b]' y, phone as m from users",
             "select id y, /* from */ phone as m from users",
             "select id y, -- from\n phone as m from users",
+            "select (select phone as m from users) as m from dual",
         ]
         for sql in cases:
             with self.subTest(sql=sql):
