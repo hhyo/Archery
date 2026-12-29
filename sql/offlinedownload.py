@@ -25,6 +25,7 @@ from sql.models import SqlWorkflow, AuditEntry
 from sql.engines import EngineBase
 from sql.engines.models import ReviewSet, ReviewResult
 from sql.storage import DynamicStorage
+from sql.utils.data_masking import contains_union
 from sql.utils.sql_review import can_view
 from sql.engines import get_engine
 from common.config import SysConfig
@@ -160,9 +161,7 @@ class OffLineDownLoad(EngineBase):
                         raise Exception("数据脱敏不支持 WITH 查询，已阻止本次导出")
                     # UNION 各分支同一位置的字段可能不同，按字段脱敏会漏掉其中的敏感数据；
                     # MSSQL 按内容脱敏，不受影响
-                    if instance.db_type != "mssql" and re.search(
-                        r"\bunion\b", sql, re.I
-                    ):
+                    if instance.db_type != "mssql" and contains_union(sql):
                         raise Exception(
                             "数据脱敏不支持包含 UNION 的查询，已阻止本次导出"
                         )

@@ -938,6 +938,23 @@ class TestOfflineDownload(TestCase):
             json.loads(content), [{"phone": "138****8000", "union_id": "u1"}]
         )
 
+    @patch("sql.utils.data_masking.GoInceptionEngine")
+    def test_union_in_string_is_not_blocked(self, inception):
+        """字符串里的 union 不是组合查询，正常脱敏并导出。"""
+        inception.return_value.query_data_masking.return_value = [
+            {"index": 0, "field": "phone", "table": "users", "schema": "db"},
+        ]
+        result, content = self._export_with_phone_rule(
+            MysqlEngine,
+            "mysql",
+            "SELECT phone FROM users WHERE company = 'Union Bank'",
+            ["phone"],
+            [("13800138000",)],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(json.loads(content), [{"phone": "138****8000"}])
+
     def test_oracle_select_export_is_masked(self):
         result, content = self._export_with_phone_rule(
             OracleEngine,

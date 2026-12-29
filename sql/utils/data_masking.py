@@ -234,32 +234,67 @@ def brute_mask(instance, sql_result):
     return sql_result
 
 
-def _select_list_sql(sql):
-    """只保留各层 SELECT 的输出字段部分, 避免把 FROM 之后的表别名当成字段别名
+def contains_union(sql):
+    """判断 SQL 是否包含 UNION 组合查询, 字符串和带引号的标识符里的 union 不算"""
+    # 1.0union 这样紧跟在数字后面的也是 UNION
+    union = re.compile(r"\b(\d\w*)?union\b", re.I)
+    if re.search(r"[\\#$\[]|--|/\*|\bn?q'", sql, re.I):
+        # 含转义、注释等写法时, 各数据库对字符串边界的解释不同, 按原文判断, 宁可多拦截
+        return bool(union.search(sql))
+    return any(
+        union.search(value)
+        for _, value in tokenize(sql)
+        if not value.startswith(("'", '"'))
+    )
 
-    子查询的输出字段也要保留, 外层可能直接引用里面的字段别名.
+
+def _select_list_sql(sql):
+    """只保留参与返回结果的 SELECT 输出字段, 避免把表别名或条件子查询里的别名当成字段别名
+
+    FROM 和输出字段里的子查询要保留, 外层可能直接引用里面的字段别名.
     """
-    if re.search(r"\bn?q'", sql, re.I):
-        # sqlparse 不能识别 Oracle 的 q'[...]' 字符串, 保留整条 SQL, 宁可多脱敏
+    if re.search(r"\bn?q'|\\'", sql, re.I):
+        # sqlparse 不能识别 Oracle 的 q'[...]' 字符串, 也不能确定 \' 是不是转义,
+        # 保留整条 SQL, 宁可多脱敏
         return sql
     kept = []
-    # 每层括号一个状态, 表示当前位置是否在输出字段里
-    in_select_list = [False]
+    # 每层括号一个状态: (当前子句, 这一层是否参与返回结果)
+    # 子句取值: query 查询开头, select 输出字段, from 表, on 关联条件, condition 其他条件
+    clause, in_result = "query", True
+    outer_levels = []
     previous = ""
     for ttype, value in tokenize(sql):
-        word = value.upper() if ttype in Keyword else ""
-        if word == "SELECT":
-            in_select_list[-1] = True
-        elif word == "FROM" and previous not in ("DISTINCT", "."):
-            # IS [NOT] DISTINCT FROM 是比较运算, t.from 是字段, 都不是 FROM 子句
-            in_select_list[-1] = False
-        elif value == ")" and len(in_select_list) > 1:
-            in_select_list.pop()
-        kept.append(value if in_select_list[-1] else " ")
+        word = " ".join(value.upper().split())
+        # 关键字紧跟括号时 sqlparse 会当成普通名称, 如 join(select, 所以不看类型; t.from 是字段
+        keyword = word if previous != "." else ""
+        if value == ")" and outer_levels:
+            clause, in_result = outer_levels.pop()
+        elif keyword == "SELECT":
+            clause = "select"
+        elif keyword == "FROM" and previous != "DISTINCT":
+            # IS [NOT] DISTINCT FROM 是比较运算, 不是 FROM 子句
+            clause = "from"
+        elif keyword in ("WHERE", "HAVING", "GROUP BY", "ORDER BY"):
+            clause = "condition"
+        elif clause == "from" and keyword in ("ON", "START", "CONNECT"):
+            clause = "on"
+        elif clause == "on" and (word in (",", "APPLY") or keyword.endswith("JOIN")):
+            clause = "from"
+        elif clause != "select" and re.match(
+            r"\d*(UNION|EXCEPT|INTERSECT|MINUS)\b", word
+        ):
+            clause = "query"
+        kept.append(value if in_result and clause == "select" else " ")
         if value == "(":
-            in_select_list.append(in_select_list[-1])
+            outer_levels.append((clause, in_result))
+            # 条件里的子查询, 以及输出字段里的 EXISTS、IN 子查询, 都不会返回其中的字段
+            in_result = (
+                in_result
+                and clause not in ("on", "condition")
+                and previous not in ("EXISTS", "IN")
+            )
         if ttype not in Whitespace and ttype not in Comment:
-            previous = value.upper()
+            previous = word
     return "".join(kept)
 
 

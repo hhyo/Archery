@@ -40,7 +40,12 @@ from sql.utils.sql_utils import *
 from sql.utils.workflow_audit import AuditV2
 from sql.utils.execute_sql import execute, execute_callback
 from sql.utils.tasks import add_sql_schedule, del_schedule, task_info
-from sql.utils.data_masking import data_masking, brute_mask, simple_column_mask
+from sql.utils.data_masking import (
+    brute_mask,
+    contains_union,
+    data_masking,
+    simple_column_mask,
+)
 
 User = Users
 __author__ = "hhyo"
@@ -1208,6 +1213,103 @@ class TestDataMasking(TestCase):
                 r = simple_column_mask(self.ins, query_result)
                 self.assertIsNone(r.error)
                 self.assertEqual(r.rows, [expected])
+
+    def test_simple_column_mask_ignores_alias_in_condition_subquery(self):
+        """条件里的子查询不参与返回结果, 其中的别名不能影响外层普通字段"""
+        value = "13800138000"
+        subquery = "(select phone as x from contacts)"
+        cases = [
+            f"select u.x from users u where exists {subquery}",
+            f"select u.x from users u where not exists {subquery}",
+            f"select u.x from users u where(exists{subquery})",
+            f"select u.x from users u join b on(b.id in{subquery})",
+            f"select u.x from users u where id in {subquery}",
+            f"select u.x from users u where (id = 1 or id = any {subquery})",
+            f"select u.x from users u join b on b.id in {subquery}",
+            f"select u.x from users u group by u.x having max(id) > {subquery}",
+            f"select u.x from users u order by {subquery}",
+            f"select t.x from (select u.x from users u where id in {subquery}) t",
+            f"select case when exists {subquery} then u.x end from users u",
+            f"select u.x from users u start with id = {subquery} connect by prior id = pid",
+            "select u.x from users u where exists "
+            "(select 1 from (select phone as x from contacts) c)",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(
+                    column_list=["x"], rows=((value,),), full_sql=sql
+                )
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(list(r.rows), [(value,)])
+
+        # 有同名列时会检查每一处别名, 条件子查询里的也不能算进去
+        sql = f"select id as x, name as x from customer where exists {subquery}"
+        row = (12345678, value)
+        query_result = ReviewSet(column_list=["x", "x"], rows=(row,), full_sql=sql)
+        r = simple_column_mask(self.ins, query_result)
+        self.assertIsNone(r.error)
+        self.assertEqual(list(r.rows), [row])
+
+    def test_simple_column_mask_keeps_result_subquery_alias(self):
+        """返回结果来自子查询时, 其中的字段别名仍要脱敏"""
+        phone, masked = "18888888888", "188****8888"
+        subquery = "(select phone as m from users)"
+        cases = [
+            f"select {subquery} from dual",
+            f"select coalesce({subquery}, '') from dual",
+            f"select t.m from a join b on a.id = b.id join {subquery} t on 1 = 1",
+            f"select t.m from a join b on a.id = b.id, {subquery} t",
+            f"select t.m from a join b on a.id = b.id cross apply {subquery} t",
+            f"select t.m from a left join lateral {subquery} t on true",
+            f"select t.m from (a join {subquery} t on a.id = t.id)",
+            f"select t.m from {subquery} t where exists (select 1 from a)",
+            "select a.m from a where id in (select id from b) "
+            "union all select phone as m from users",
+            f"select name from a where id = 1 union all {subquery}",
+            # 关键字和括号之间没有空格
+            f"select t.m from a join b on(a.id = b.id) join{subquery} t on(1 = 1)",
+            f"select name from a where(id = 1)union{subquery}",
+            "select(id), phone as m from users",
+            "select distinct on (id) phone as m from users",
+            "select count(id) within group (order by id), phone as m from users",
+            "select count(*) filter (where id > 1), phone as m from users",
+            "select 'a\\', phone as m from users where name = 'b'",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(
+                    column_list=["m"], rows=((phone,),), full_sql=sql
+                )
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(r.rows, [(masked,)])
+
+    def test_contains_union(self):
+        cases = [
+            ("select phone from a union select name from b", True),
+            ("select phone from a UNION ALL (select name from b)", True),
+            ("select t.p from (select phone p from a union select 1) t", True),
+            ("select phone from a where company = 'Union Bank'", False),
+            ("select phone from a where company = 'it''s union'", False),
+            ('select phone as "Union Phone" from a', False),
+            ("select phone, union_id from a", False),
+            ("select 'union' from a union select phone from b", True),
+            ("select phone from a where id = 1.union select phone from b", True),
+            ("select phone from a where id = 1.0union select phone from b", True),
+            ("select phone from a where c = 'd'union(select phone from b)", True),
+            # 下面这些写法可能让字符串边界识别错, 出现 union 就按包含处理
+            ("select 'a\\' union select phone from b where c = 'd'", True),
+            ("select 1 #'\n union select phone from b #'", True),
+            ("select 1 /* /* */ ' */ union select phone from b /* ' */", True),
+            ("select q'[']' from a union select phone from b where c = 'd'", True),
+            ("select $$'$$ union select phone from b where c = 'd'", True),
+            ("select array ['] '] union select phone from b where c = 'd'", True),
+            ("select 1 /*! union select phone from b */", True),
+        ]
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                self.assertIs(contains_union(sql), expected)
 
 
 class TestResourceGroup(TestCase):
