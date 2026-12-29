@@ -234,12 +234,16 @@ def brute_mask(instance, sql_result):
     return sql_result
 
 
+# 含转义、注释等写法时, 各数据库对字符串边界的解释不同, sqlparse 的切分结果不一定可靠
+AMBIGUOUS_STRING = re.compile(r"[\\#$\[]|--|/\*|\bn?q'", re.I)
+
+
 def contains_union(sql):
     """判断 SQL 是否包含 UNION 组合查询, 字符串和带引号的标识符里的 union 不算"""
     # 1.0union 这样紧跟在数字后面的也是 UNION
     union = re.compile(r"\b(\d\w*)?union\b", re.I)
-    if re.search(r"[\\#$\[]|--|/\*|\bn?q'", sql, re.I):
-        # 含转义、注释等写法时, 各数据库对字符串边界的解释不同, 按原文判断, 宁可多拦截
+    if AMBIGUOUS_STRING.search(sql):
+        # 按原文判断, 宁可多拦截
         return bool(union.search(sql))
     return any(
         union.search(value)
@@ -288,6 +292,15 @@ def _scalar_subquery_outer_alias(tokens, open_index):
         r"^[A-Za-z_][\w$]*$", tokens[index][1]
     ):
         return None
+    following = _skip_trivia(tokens, index + 1)
+    if following < len(tokens) and tokens[following][1].upper() not in (
+        ",",
+        ")",
+        ";",
+        "FROM",
+    ):
+        # 别名后面只能是下一个字段或 FROM, 否则是 union(、where( 这类紧跟括号的关键字
+        return None
     return tokens[index][1].strip('"`[]').lower() or None
 
 
@@ -296,10 +309,13 @@ def _select_list_sql(sql):
 
     FROM 和输出字段里的子查询要保留, 外层可能直接引用里面的字段别名.
     """
-    if re.search(r"\bn?q'|\\'", sql, re.I):
-        # sqlparse 不能识别 Oracle 的 q'[...]' 字符串, 也不能确定 \' 是不是转义,
-        # 保留整条 SQL, 宁可多脱敏
+    if re.search(r"\bn?q'|\\'|\bmeasures\b", sql, re.I):
+        # sqlparse 不能识别 Oracle 的 q'[...]' 字符串, 也不能确定 \' 是不是转义;
+        # MATCH_RECOGNIZE、MODEL 的 MEASURES 会在 SELECT 之外定义返回字段.
+        # 这些情况保留整条 SQL, 宁可多脱敏
         return sql
+    # 字符串里的内容不是别名; 不能确定字符串边界时保留原文
+    drop_strings = not AMBIGUOUS_STRING.search(sql)
     kept = []
     # 每层括号一个状态: (当前子句, 这一层是否参与返回结果)
     # 子句取值: query 查询开头, select 输出字段, from 表, on 关联条件, condition 其他条件
@@ -328,6 +344,8 @@ def _select_list_sql(sql):
             r"\d*(UNION|EXCEPT|INTERSECT|MINUS)\b", word
         ):
             clause = "query"
+        if drop_strings and value.startswith("'"):
+            value = "''"
         kept.append(value if in_result and clause == "select" else " ")
         if value == "(":
             outer_levels.append((clause, in_result))
@@ -339,23 +357,11 @@ def _select_list_sql(sql):
                     close_index = _matching_paren(tokens, index)
                     inner_tokens = tokens[index + 1 : close_index]
                     # 子查询又给了外层别名时, 里面的别名不是外层输出列名; 只有内层
-                    # 也用了同一个别名/名字时才保留, 否则可能误脱敏同名普通字段.
-                    inner_uses_alias = False
-                    for inner_index, (_, inner_value) in enumerate(inner_tokens):
-                        if inner_value.upper() != "AS":
-                            continue
-                        next_index = inner_index + 1
-                        while next_index < len(inner_tokens) and (
-                            inner_tokens[next_index][0] in Whitespace
-                            or inner_tokens[next_index][0] in Comment
-                        ):
-                            next_index += 1
-                        if next_index == len(inner_tokens):
-                            continue
-                        inner_alias = inner_tokens[next_index][1].strip('"`[]').lower()
-                        if inner_alias == outer_alias:
-                            inner_uses_alias = True
-                            break
+                    # 也出现了这个名字时才保留(别名可以省略 AS), 否则可能误脱敏普通字段.
+                    inner_uses_alias = any(
+                        inner_value.strip('"`[]').lower() == outer_alias
+                        for _, inner_value in inner_tokens
+                    )
                     if not inner_uses_alias:
                         drop_scalar_subquery = True
             in_result = (

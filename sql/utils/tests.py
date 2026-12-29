@@ -1258,13 +1258,24 @@ class TestDataMasking(TestCase):
                 self.assertIsNone(r.error)
                 self.assertEqual(list(r.rows), [(value,)])
 
-        # 有同名列时会检查每一处别名, 条件子查询里的也不能算进去
-        sql = f"select id as x, name as x from customer where exists {subquery}"
-        row = (12345678, value)
-        query_result = ReviewSet(column_list=["x", "x"], rows=(row,), full_sql=sql)
-        r = simple_column_mask(self.ins, query_result)
-        self.assertIsNone(r.error)
-        self.assertEqual(list(r.rows), [row])
+        # 有同名列时会检查每一处别名, 条件子查询和字符串里的也不能算进去
+        for sql, columns, row in [
+            (
+                f"select id as x, name as x from customer where exists {subquery}",
+                ["x", "x"],
+                (12345678, value),
+            ),
+            (
+                "select id as x, name as x, 'select phone as x' as y from customer",
+                ["x", "x", "y"],
+                (12345678, value, "select phone as x"),
+            ),
+        ]:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(list(r.rows), [row])
 
     def test_simple_column_mask_keeps_result_subquery_alias(self):
         """返回结果来自子查询时, 其中的字段别名仍要脱敏"""
@@ -1286,6 +1297,10 @@ class TestDataMasking(TestCase):
             f"select t.m from a join b on(a.id = b.id) join{subquery} t on(1 = 1)",
             f"select name from a where(id = 1)union{subquery}",
             "select(id), phone as m from users",
+            # 标量子查询里的别名可以省略 AS; 后面紧跟的关键字不是外层别名
+            "select (select phone m from users) as m from dual",
+            "select (select phone as m from users)union(select name from a)",
+            "select (select phone as m from users) where(1 = 1)",
             "select distinct on (id) phone as m from users",
             "select count(id) within group (order by id), phone as m from users",
             "select count(*) filter (where id > 1), phone as m from users",
@@ -1299,6 +1314,20 @@ class TestDataMasking(TestCase):
                 r = simple_column_mask(self.ins, query_result)
                 self.assertIsNone(r.error)
                 self.assertEqual(r.rows, [(masked,)])
+
+    def test_simple_column_mask_keeps_measures_alias(self):
+        """MATCH_RECOGNIZE 的 MEASURES 在 SELECT 之外定义返回字段, 仍要脱敏"""
+        query_result = ReviewSet(
+            column_list=["x"],
+            rows=(("18888888888",),),
+            full_sql=(
+                "select t.x from users match_recognize (order by id "
+                "measures a.phone as x pattern (a) define a as 1 = 1) t"
+            ),
+        )
+        r = simple_column_mask(self.ins, query_result)
+        self.assertIsNone(r.error)
+        self.assertEqual(r.rows, [("188****8888",)])
 
     def test_contains_union(self):
         cases = [
