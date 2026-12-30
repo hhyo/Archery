@@ -12,6 +12,9 @@ from sql.models import Instance, SqlWorkflow, SqlWorkflowContent
 
 
 class TestOracleLogMinerBackup(SimpleTestCase):
+    # LOB、XML 内部操作和不支持的变更不能还原，须随 DML 一起读出才能提示回滚不可用。
+    SCN_CHANGES = "operation_code in (1, 2, 3, 10, 11, 29, 68, 70, 71, 255)"
+
     def setUp(self):
         self.engine = OracleEngine()
         self.cursor = MagicMock()
@@ -223,7 +226,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.assertEqual(start.args[1], {"start_scn": 420, "end_scn": 435})
                 self.assertIn("committed_data_only", start.args[0])
                 self.assertIn("operation_code = 34", read.args[0])
-                self.assertIn("68, 70, 71, 255", read.args[0])
+                self.assertIn(self.SCN_CHANGES, read.args[0])
                 self.assertIn("xid", read.args[0])
                 self.assertIn("thread#", read.args[0])
                 self.assertIn("src_con_id", read.args[0])
@@ -284,6 +287,8 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 ("redo", "undo", 0, 0, 2, "B", 1, b"X2", "SAME", "APP", "NOTES"),
             ],
             [valid, (None, None, 0, 0, 11, "C", 1, b"X2", "R11", "APP", "NOTES")],
+            # DBMS_LOB.ERASE
+            [valid, (None, None, 0, 0, 29, "C", 1, b"X2", "R12", "APP", "NOTES")],
         ]:
             with self.subTest(records=records):
                 self.cursor.fetchall.return_value = [("online.log", 1)]
@@ -398,6 +403,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         self.cursor.fetchone.side_effect = [(420, "YES", 0), (435,)]
         self.check_mixed_workflow_gap(log_files=[("online.log", 1)])
         precheck = self.cursor.execute.call_args_list[-3].args[0]
+        self.assertIn(self.SCN_CHANGES, precheck)
         self.assertIn("operation_code = 5", precheck)
         self.assertIn("regexp_like(sql_redo", precheck)
         query = self.cursor.execute.call_args_list[-2].args[0]
@@ -419,6 +425,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         for rows, changes, table, expected in [
             ([dml, ddl], [(3, 0, "A"), (1, 0, "B")], plain, True),
             ([dml, ddl], [(3, 0, "A"), (10, 0, "B")], plain, False),
+            ([dml, ddl], [(3, 0, "A"), (29, 0, "B")], plain, False),
             ([dml, ddl], [(3, 2, "A")], plain, False),
             ([dml, ddl], [(3, 0, "A"), (2, 0, "A")], plain, False),
             ([dml, ddl], [(2, 0, "A"), (1, 0, "A")], plain, True),
