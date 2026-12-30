@@ -20,6 +20,7 @@ class MssqlEngine(EngineBase):
 
     name = "MsSQL"
     info = "MsSQL engine"
+    support_data_masking = True
 
     def get_connection(self, db_name=None):
         if self.conn:

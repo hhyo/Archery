@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 import logging
 import os
+import re
 import tempfile
 import csv
 import hashlib
@@ -24,6 +25,7 @@ from sql.models import SqlWorkflow, AuditEntry
 from sql.engines import EngineBase
 from sql.engines.models import ReviewSet, ReviewResult
 from sql.storage import DynamicStorage
+from sql.utils.data_masking import contains_union
 from sql.utils.sql_review import can_view
 from sql.engines import get_engine
 from common.config import SysConfig
@@ -64,6 +66,30 @@ def get_single_export_statement(raw_sql, db_type):
     if ";" in sql:
         return [stmt.strip() for stmt in sql.split(";") if stmt.strip()], sql
     return [sql] if sql else [], sql
+
+
+def restore_unmasked_types(original_rows, masked_rows):
+    """还原未命中脱敏规则时被转成字符串的原始值。
+
+    MSSQL 的 brute_mask 会把所有单元格 str() 一遍，导致未命中的数字、NULL
+    在导出（SQL/JSON 等）里变成字符串。未命中时脱敏结果等于 str(原始值)，
+    此时恢复原始值及其类型；命中规则的值仍保留掩码字符串。
+    """
+    if len(original_rows) != len(masked_rows):
+        return masked_rows
+    restored = []
+    for original_row, masked_row in zip(original_rows, masked_rows):
+        if len(original_row) != len(masked_row):
+            restored.append(masked_row)
+            continue
+        row = []
+        for original, masked in zip(original_row, masked_row):
+            if isinstance(masked, str) and masked == str(original):
+                row.append(original)
+            else:
+                row.append(masked)
+        restored.append(tuple(row))
+    return restored
 
 
 class OffLineDownLoad(EngineBase):
@@ -123,6 +149,43 @@ class OffLineDownLoad(EngineBase):
                 )
                 if results.error:
                     raise Exception(results.error)
+
+                # 开启数据脱敏时，对导出结果集执行与在线查询一致的脱敏。
+                # 导出会落地为可下载的文件，因此脱敏失败时必须阻断导出
+                # （fail-closed），避免生成包含明文敏感数据的文件。
+                if config.get("data_masking"):
+                    if getattr(check_engine, "support_data_masking", False) is not True:
+                        raise Exception("当前数据库引擎不支持数据脱敏，已阻止本次导出")
+                    # 各引擎只对 SELECT 开头的语句脱敏，WITH、sp_helptext 等会原样返回明文
+                    if not re.match(r"select\b", sql, re.I):
+                        raise Exception(
+                            "数据脱敏只支持 SELECT 开头的查询，不支持 WITH 等其他语句，"
+                            "已阻止本次导出"
+                        )
+                    # UNION 各分支同一位置的字段可能不同，按字段脱敏会漏掉其中的敏感数据；
+                    # MSSQL 按内容脱敏，不受影响
+                    if instance.db_type != "mssql" and contains_union(sql):
+                        raise Exception(
+                            "数据脱敏不支持包含 UNION 的查询，已阻止本次导出"
+                        )
+                    original_rows = results.rows
+                    masking_sql = sql.rstrip().rstrip(";") + ";"
+                    try:
+                        results = check_engine.query_masking(
+                            db_name=workflow.db_name,
+                            sql=masking_sql,
+                            resultset=results,
+                        )
+                    except Exception as e:
+                        raise Exception(f"数据脱敏失败，已阻止本次导出：{e}") from e
+                    if results is None:
+                        raise Exception("数据脱敏失败，已阻止本次导出：未返回结果集")
+                    if results.error:
+                        raise Exception(
+                            f"数据脱敏失败，已阻止本次导出：{results.error}"
+                        )
+                    results.rows = restore_unmasked_types(original_rows, results.rows)
+
                 if results:
                     columns = results.column_list
                     result = results.rows

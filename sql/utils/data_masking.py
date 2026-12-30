@@ -4,7 +4,8 @@ import math
 
 import sqlparse
 from django.forms import model_to_dict
-from sqlparse.tokens import Keyword
+from sqlparse.lexer import tokenize
+from sqlparse.tokens import Comment, Keyword, Whitespace
 import pandas as pd
 
 from sql.engines.goinception import GoInceptionEngine
@@ -233,6 +234,147 @@ def brute_mask(instance, sql_result):
     return sql_result
 
 
+# 含转义、注释等写法时, 各数据库对字符串边界的解释不同, sqlparse 的切分结果不一定可靠
+AMBIGUOUS_STRING = re.compile(r"[\\#$\[]|--|/\*|\bn?q'", re.I)
+
+
+def contains_union(sql):
+    """判断 SQL 是否包含 UNION 组合查询, 字符串和带引号的标识符里的 union 不算"""
+    # 1.0union 这样紧跟在数字后面的也是 UNION
+    union = re.compile(r"\b(\d\w*)?union\b", re.I)
+    if AMBIGUOUS_STRING.search(sql):
+        # 按原文判断, 宁可多拦截
+        return bool(union.search(sql))
+    return any(
+        union.search(value)
+        for _, value in tokenize(sql)
+        if not value.startswith(("'", '"', "`"))
+    )
+
+
+def _skip_trivia(tokens, index):
+    while index < len(tokens) and (
+        tokens[index][0] in Whitespace or tokens[index][0] in Comment
+    ):
+        index += 1
+    return index
+
+
+def _matching_paren(tokens, open_index):
+    depth = 0
+    for index in range(open_index, len(tokens)):
+        value = tokens[index][1]
+        if value == "(":
+            depth += 1
+        elif value == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _scalar_subquery_outer_alias(tokens, open_index):
+    """括号内是 SELECT 子查询且后面带外层别名时返回该别名, 否则返回 None"""
+    start = _skip_trivia(tokens, open_index + 1)
+    if start >= len(tokens) or tokens[start][1].upper() != "SELECT":
+        return None
+    close_index = _matching_paren(tokens, open_index)
+    if close_index is None:
+        return None
+    index = _skip_trivia(tokens, close_index + 1)
+    if index >= len(tokens):
+        return None
+    if tokens[index][1].upper() == "AS":
+        index = _skip_trivia(tokens, index + 1)
+        if index >= len(tokens) or tokens[index][0] in Keyword:
+            return None
+    elif tokens[index][0] in Keyword or not re.match(
+        r"^[A-Za-z_][\w$]*$", tokens[index][1]
+    ):
+        return None
+    following = _skip_trivia(tokens, index + 1)
+    if following < len(tokens) and tokens[following][1].upper() not in (
+        ",",
+        ")",
+        ";",
+        "FROM",
+    ):
+        # 别名后面只能是下一个字段或 FROM, 否则是 union(、where( 这类紧跟括号的关键字
+        return None
+    return tokens[index][1].strip('"`[]').lower() or None
+
+
+def _select_list_sql(sql):
+    """只保留参与返回结果的 SELECT 输出字段, 避免把表别名或条件子查询里的别名当成字段别名
+
+    FROM 和输出字段里的子查询要保留, 外层可能直接引用里面的字段别名.
+    """
+    if re.search(r"\bn?q'|\\'|\bmeasures\b", sql, re.I):
+        # sqlparse 不能识别 Oracle 的 q'[...]' 字符串, 也不能确定 \' 是不是转义;
+        # MATCH_RECOGNIZE、MODEL 的 MEASURES 会在 SELECT 之外定义返回字段.
+        # 这些情况保留整条 SQL, 宁可多脱敏
+        return sql
+    # 字符串里的内容不是别名; 不能确定字符串边界时保留原文
+    drop_strings = not AMBIGUOUS_STRING.search(sql)
+    kept = []
+    # 每层括号一个状态: (当前子句, 这一层是否参与返回结果)
+    # 子句取值: query 查询开头, select 输出字段, from 表, on 关联条件, condition 其他条件
+    clause, in_result = "query", True
+    outer_levels = []
+    previous = ""
+    tokens = list(tokenize(sql))
+    for index, (ttype, value) in enumerate(tokens):
+        word = " ".join(value.upper().split())
+        # 关键字紧跟括号时 sqlparse 会当成普通名称, 如 join(select, 所以不看类型; t.from 是字段
+        keyword = word if previous != "." else ""
+        if value == ")" and outer_levels:
+            clause, in_result = outer_levels.pop()
+        elif keyword == "SELECT":
+            clause = "select"
+        elif keyword == "FROM" and previous != "DISTINCT":
+            # IS [NOT] DISTINCT FROM 是比较运算, 不是 FROM 子句
+            clause = "from"
+        elif keyword in ("WHERE", "HAVING", "GROUP BY", "ORDER BY"):
+            clause = "condition"
+        elif clause == "from" and keyword in ("ON", "START", "CONNECT"):
+            clause = "on"
+        elif clause == "on" and (word in (",", "APPLY") or keyword.endswith("JOIN")):
+            clause = "from"
+        elif clause != "select" and re.match(
+            r"\d*(UNION|EXCEPT|INTERSECT|MINUS)\b", word
+        ):
+            clause = "query"
+        if drop_strings and value.startswith("'"):
+            value = "''"
+        kept.append(value if in_result and clause == "select" else " ")
+        if value == "(":
+            outer_levels.append((clause, in_result))
+            # 条件里的子查询, 以及输出字段里的 EXISTS、IN 子查询, 都不会返回其中的字段
+            drop_scalar_subquery = False
+            if clause == "select" and in_result:
+                outer_alias = _scalar_subquery_outer_alias(tokens, index)
+                if outer_alias:
+                    close_index = _matching_paren(tokens, index)
+                    inner_tokens = tokens[index + 1 : close_index]
+                    # 子查询又给了外层别名时, 里面的别名不是外层输出列名; 只有内层
+                    # 也出现了这个名字时才保留(别名可以省略 AS), 否则可能误脱敏普通字段.
+                    inner_uses_alias = any(
+                        inner_value.strip('"`[]').lower() == outer_alias
+                        for _, inner_value in inner_tokens
+                    )
+                    if not inner_uses_alias:
+                        drop_scalar_subquery = True
+            in_result = (
+                in_result
+                and clause not in ("on", "condition")
+                and previous not in ("EXISTS", "IN")
+                and not drop_scalar_subquery
+            )
+        if ttype not in Whitespace and ttype not in Comment:
+            previous = word
+    return "".join(kept)
+
+
 def simple_column_mask(instance, sql_result):
     """输入的是一个resultset
     sql_result.full_sql
@@ -246,40 +388,49 @@ def simple_column_mask(instance, sql_result):
     sql_result_column_list = [c.lower() for c in sql_result.column_list]
     if masking_columns:
         try:
+            select_list_sql = _select_list_sql(sql_result.full_sql)
+            # 边收集边去重：每个输出列名只保留一次，位置也不重复，避免宽表重复处理
+            column_positions = {}
+            for index, column_name in enumerate(sql_result_column_list):
+                column_positions.setdefault(column_name, set()).add(index)
             for mc in masking_columns:
                 # 脱敏规则字段名
                 column_name = mc.column_name.lower()
                 # 脱敏规则字段索引信息
-                _masking_column_index = []
-                if column_name in sql_result_column_list:
-                    _masking_column_index.append(
-                        sql_result_column_list.index(column_name)
-                    )
+                masking_column_indexes = set(column_positions.get(column_name, set()))
                 # 别名字段脱敏处理
                 try:
-                    for _c in sql_result_column_list:
+                    for output_column in column_positions:
                         alias_column_regex = (
                             r'"?([^\s"]+)"?\s+(as\s+)?"?({})[",\s+]?'.format(
-                                re.escape(_c)
+                                re.escape(output_column)
                             )
                         )
                         alias_column_r = re.compile(alias_column_regex, re.I)
                         # 解析原SQL查询别名字段
-                        search_data = re.search(alias_column_r, sql_result.full_sql)
-                        # 字段名
-                        _column_name = search_data.group(1).lower()
-                        s_column_name = re.sub(r'^"?\w+"?\."?|\.|"$', "", _column_name)
-                        # 别名
-                        alias_name = search_data.group(3).lower()
-                        # 如果字段名匹配脱敏配置字段,对此字段进行脱敏处理
-                        if s_column_name == column_name:
-                            _masking_column_index.append(
-                                sql_result_column_list.index(alias_name)
+                        if len(column_positions[output_column]) == 1:
+                            search_data = alias_column_r.search(select_list_sql)
+                            alias_matches = [search_data] if search_data else []
+                        else:
+                            # 多列同名时, 同一个别名可能对应不同字段, 需要检查每一处
+                            alias_matches = alias_column_r.finditer(select_list_sql)
+                        for search_data in alias_matches:
+                            # 字段名
+                            _column_name = search_data.group(1).lower()
+                            s_column_name = re.sub(
+                                r'^"?\w+"?\."?|\.|"$', "", _column_name
                             )
+                            # 别名
+                            alias_name = search_data.group(3).lower()
+                            # 如果字段名匹配脱敏配置字段,对此字段进行脱敏处理
+                            if s_column_name == column_name:
+                                masking_column_indexes.update(
+                                    column_positions.get(alias_name, set())
+                                )
                 except:
                     pass
 
-                for masking_column_index in _masking_column_index:
+                for masking_column_index in sorted(masking_column_indexes):
                     # 脱敏规则
                     masking_rule = DataMaskingRules.objects.get(rule_type=mc.rule_type)
                     # 脱敏后替换字符串
