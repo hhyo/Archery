@@ -88,6 +88,12 @@ class TestUser(APITestCase):
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)
 
+    def test_jwt_access_openapi_schema_without_cookie(self):
+        """测试 JWT 认证可直接访问 OpenAPI schema，无需 Cookie"""
+        self.client.cookies.clear()
+        r = self.client.get("/api/schema/")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+
     def test_create_user(self):
         """测试创建用户"""
         json_data = {
@@ -539,6 +545,23 @@ class TestWorkflow(APITestCase):
 
     def test_get_sql_workflow_list(self):
         """测试获取SQL上线工单列表"""
+        r = self.client.get("/api/v1/workflow/", format="json")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.json()["count"], 1)
+
+    def test_get_sql_workflow_list_reviewer(self):
+        """测试非管理员审核用户获取SQL上线工单列表"""
+        self.user.is_superuser = False
+        self.user.save(update_fields=["is_superuser"])
+        r = self.client.get("/api/v1/workflow/", format="json")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.json()["count"], 1)
+
+    def test_get_sql_workflow_list_regular_user(self):
+        """测试普通用户仅能获取自己提交的SQL上线工单"""
+        self.user.is_superuser = False
+        self.user.user_permissions.clear()
+        self.user.save(update_fields=["is_superuser"])
         r = self.client.get("/api/v1/workflow/", format="json")
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)

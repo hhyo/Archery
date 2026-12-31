@@ -19,7 +19,7 @@ IGNORE_URL = [
     "/cas/authenticate/",
 ]
 
-IGNORE_URL_RE = r"/api/(v1|auth)/\w+"
+IGNORE_URL_RE = r"/api/(v1|auth|schema|swagger|redoc)/"
 
 
 class CheckLoginMiddleware(MiddlewareMixin):
