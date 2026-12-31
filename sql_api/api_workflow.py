@@ -103,12 +103,12 @@ class WorkflowList(generics.ListAPIView):
         elif user.has_perm("sql.sql_review") or user.has_perm(
             "sql.sql_execute_for_resource_group"
         ):
-            filter_dict["group_id__in"] = [
+            filter_dict["workflow__group_id__in"] = [
                 group.group_id for group in user_groups(user)
             ]
         # 其他人只能查看自己提交的工单
         else:
-            filter_dict["engineer"] = user.username
+            filter_dict["workflow__engineer"] = user.username
         return (
             SqlWorkflowContent.objects.filter(**filter_dict)
             .select_related("workflow")
