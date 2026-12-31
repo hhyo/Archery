@@ -2,6 +2,7 @@ from unittest.mock import patch, MagicMock, Mock, mock_open
 from django.test import TestCase, Client
 from django.conf import settings
 from django.contrib.auth.models import Permission
+from django.db import transaction
 from django.http import HttpRequest
 from django.utils.translation import override
 from datetime import datetime, date
@@ -26,6 +27,7 @@ from sql.models import (
     SqlWorkflow,
     SqlWorkflowContent,
 )
+from sql.engines.iotdb import IoTDBEngine
 from sql.engines.mongo import MongoEngine
 from sql.engines.mssql import MssqlEngine
 from sql.engines.mysql import MysqlEngine
@@ -818,7 +820,16 @@ class TestOfflineDownload(TestCase):
         self.assertIsInstance(data[1]["quota"], int)
         self.assertEqual(data[1]["quota"], 42)
 
-    def _export_with_phone_rule(self, engine_class, db_type, sql, columns, rows):
+    def _export_with_phone_rule(
+        self,
+        engine_class,
+        db_type,
+        sql,
+        columns,
+        rows,
+        table_schema="*",
+        table_name="*",
+    ):
         """用真实引擎的脱敏逻辑导出合成数据，phone 列配置了脱敏规则。"""
         Config.objects.create(item="data_masking", value="true")
         instance = Instance.objects.create(
@@ -837,8 +848,8 @@ class TestOfflineDownload(TestCase):
             rule_type=1,
             active=True,
             instance=instance,
-            table_schema="*",
-            table_name="*",
+            table_schema=table_schema,
+            table_name=table_name,
             column_name="phone",
         )
         self.sql_content.sql_content = sql
@@ -991,6 +1002,62 @@ class TestOfflineDownload(TestCase):
 
         self.assertIsNone(result.error)
         self.assertEqual(json.loads(content), [{"PHONE": "138****8000"}])
+
+    def test_iotdb_select_export_is_masked(self):
+        """IoTDB 按来源列脱敏，别名和重复列也脱敏；没有配置规则的表和列保持原值。"""
+        columns = ["id", "phone", "contact", "quota"]
+        rows = [(1, "13800138000", "13800138000", None), (2, None, None, 1.5)]
+        for table_name, phone in [
+            ("customer", "138****8000"),
+            ("other", "13800138000"),
+        ]:
+            with self.subTest(table_name=table_name), transaction.atomic():
+                result, content = self._export_with_phone_rule(
+                    IoTDBEngine,
+                    "iotdb",
+                    "SELECT id, phone, phone AS contact, quota FROM customer",
+                    columns,
+                    rows,
+                    table_schema=self.workflow.db_name,
+                    table_name=table_name,
+                )
+
+                self.assertIsNone(result.error)
+                self.assertEqual(
+                    json.loads(content),
+                    [
+                        dict(zip(columns, (1, phone, phone, None))),
+                        dict(zip(columns, (2, None, None, 1.5))),
+                    ],
+                )
+                transaction.set_rollback(True)
+
+    def test_iotdb_wildcard_export_is_masked(self):
+        result, content = self._export_with_phone_rule(
+            IoTDBEngine,
+            "iotdb",
+            "SELECT * FROM customer",
+            ["id", "phone"],
+            [(1, "13800138000")],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(json.loads(content), [{"id": 1, "phone": "138****8000"}])
+
+    def test_iotdb_export_is_blocked_when_result_cannot_be_masked(self):
+        """无法确定脱敏列位置的查询，以及会返回标签值的 SHOW DEVICES，都不生成文件。"""
+        for sql, message in [
+            ("SELECT concat(phone, '') AS c FROM customer", "phone"),
+            ("SHOW DEVICES FROM customer", "SELECT"),
+        ]:
+            with self.subTest(sql=sql), transaction.atomic():
+                result, content = self._export_with_phone_rule(
+                    IoTDBEngine, "iotdb", sql, ["c"], [("13800138000",)]
+                )
+
+                self.assertIsNone(content)
+                self.assertIn(message, result.rows[0].errormessage)
+                transaction.set_rollback(True)
 
     def test_duplicate_columns_are_all_masked_in_export(self):
         """同名列都要脱敏；JSON 里同名的键以最后一列为准，不能是明文。"""
