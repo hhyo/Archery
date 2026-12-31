@@ -88,11 +88,27 @@ class TestUser(APITestCase):
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)
 
+    def test_openapi_docs_requires_authentication(self):
+        """无凭据访问 OpenAPI 文档应被拒绝，文档不能公开"""
+        self.client.credentials()
+        self.client.cookies.clear()
+        for url in ("/api/schema/", "/api/swagger/", "/api/redoc/"):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, status.HTTP_401_UNAUTHORIZED)
+
     def test_jwt_access_openapi_schema_without_cookie(self):
         """测试 JWT 认证可直接访问 OpenAPI schema，无需 Cookie"""
         self.client.cookies.clear()
         r = self.client.get("/api/schema/")
         self.assertEqual(r.status_code, status.HTTP_200_OK)
+
+    def test_session_access_openapi_docs(self):
+        """测试浏览器 session 登录仍可访问 OpenAPI 文档"""
+        self.client.credentials()
+        self.client.force_login(self.user)
+        for url in ("/api/schema/", "/api/swagger/", "/api/redoc/"):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, status.HTTP_200_OK)
 
     def test_create_user(self):
         """测试创建用户"""
@@ -549,22 +565,70 @@ class TestWorkflow(APITestCase):
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)
 
+    def _create_group2_workflow(self):
+        """创建第二个资源组、第二个提交人及其工单，用于列表权限隔离测试"""
+        group2 = Group.objects.create(id=2, name="DBA2")
+        res_group2 = ResourceGroup.objects.create(group_id=2, group_name="test2")
+        user2 = User(username="test_user2", display="测试用户2", is_active=True)
+        user2.set_password("test_password2")
+        user2.save()
+        wf2 = SqlWorkflow.objects.create(
+            workflow_name="other_name",
+            group_id=2,
+            group_name="g2",
+            engineer=user2.username,
+            engineer_display=user2.display,
+            audit_auth_groups="2",
+            create_time=self.now - timedelta(days=1),
+            status="workflow_manreviewing",
+            is_backup=False,
+            instance=self.ins,
+            db_name="other_db",
+            syntax_type=1,
+        )
+        SqlWorkflowContent.objects.create(workflow=wf2, sql_content="other_sql")
+        self.addCleanup(user2.delete)
+        self.addCleanup(res_group2.delete)
+        self.addCleanup(group2.delete)
+        return wf2
+
     def test_get_sql_workflow_list_reviewer(self):
-        """测试非管理员审核用户获取SQL上线工单列表"""
+        """审核用户只能看到自己资源组内的工单，看不到其它资源组的工单"""
+        wf2 = self._create_group2_workflow()
         self.user.is_superuser = False
         self.user.save(update_fields=["is_superuser"])
         r = self.client.get("/api/v1/workflow/", format="json")
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)
+        workflow_ids = [item["workflow"]["id"] for item in r.json()["results"]]
+        self.assertEqual(workflow_ids, [self.wf1.id])
+        self.assertNotIn(wf2.id, workflow_ids)
 
     def test_get_sql_workflow_list_regular_user(self):
-        """测试普通用户仅能获取自己提交的SQL上线工单"""
+        """普通用户仅能获取自己提交的SQL上线工单"""
+        wf2 = self._create_group2_workflow()
         self.user.is_superuser = False
         self.user.user_permissions.clear()
         self.user.save(update_fields=["is_superuser"])
         r = self.client.get("/api/v1/workflow/", format="json")
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)
+        workflow_ids = [item["workflow"]["id"] for item in r.json()["results"]]
+        self.assertEqual(workflow_ids, [self.wf1.id])
+        self.assertNotIn(wf2.id, workflow_ids)
+        # 另一个普通用户只能看到自己提交的工单
+        r = self.client.post(
+            "/api/auth/token/",
+            {"username": "test_user2", "password": "test_password2"},
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer " + r.data["access"])
+        r = self.client.get("/api/v1/workflow/", format="json")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.json()["count"], 1)
+        self.assertEqual(
+            [item["workflow"]["id"] for item in r.json()["results"]], [wf2.id]
+        )
 
     def test_get_audit_list(self):
         """测试获取待审核工单列表"""

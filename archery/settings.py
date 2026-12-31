@@ -317,6 +317,12 @@ SPECTACULAR_SETTINGS = {
     "TITLE": "Archery API",
     "DESCRIPTION": "OpenAPI 3.0",
     "VERSION": "1.0.0",
+    # 文档视图不继承全局 DRF 权限，必须显式要求登录（JWT 或 Session）
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAuthenticated"],
+    "SERVE_AUTHENTICATION": [
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+    ],
 }
 
 # API Authentication
