@@ -1525,12 +1525,13 @@ class OracleEngine(EngineBase):
             if scns is not None:
                 view = "sys.v_$logmnr_contents"
                 # 统一审计会在同一会话写入 AUDSYS 的表，不属于工单的变更。
-                filters = """seg_owner not in ('SYS', 'AUDSYS') and rollback = 0
+                session_filter = """seg_owner not in ('SYS', 'AUDSYS') and rollback = 0
                     and session# = to_number(sys_context('USERENV', 'SID'))
                     and serial# = (select serial# from sys.v_$session
                         where sid = to_number(sys_context('USERENV', 'SID')))
-                    and thread# = (select thread# from sys.v_$instance)
                     and nvl(src_con_id, 0) = to_number(sys_context('USERENV', 'CON_ID'))"""
+                thread_filter = "thread# = (select thread# from sys.v_$instance)"
+                filters = f"{session_filter} and {thread_filter}"
             else:
                 view = "v$logmnr_contents"
                 filters = """seg_owner not in ('SYS')
@@ -1594,10 +1595,12 @@ class OracleEngine(EngineBase):
                     for row in execute_rows
                 ):
                     # 只从 DDL 日志识别关闭行移动的操作，避免误匹配业务字段值。
-                    check_changes = rf"""select operation_code, status, row_id, seg_owner, table_name
+                    # 19c 的 LOB_ERASE 可能记录为线程 0，仅在预检时连同本线程的 LOB 定位记录一起读取。
+                    check_changes = rf"""select operation_code, status, row_id, seg_owner, table_name, xid, thread#
                         from {view}
-                        where operation_code = 34 or ({filters} and (
-                            {self.SCN_CHANGE_FILTER} or (operation_code = 5 and
+                        where operation_code = 34 or ({session_filter}
+                            and ({thread_filter} or (thread# = 0 and operation_code = 29))
+                            and ({self.SCN_CHANGE_FILTER} or operation_code = 9 or (operation_code = 5 and
                                 regexp_like(sql_redo,
                                     '^\s*alter\s+table\s+.*\sdisable\s+row\s+movement(\s|;|$)', 'in'))))
                         order by scn, rs_id, ssn, rownum"""
@@ -1621,9 +1624,21 @@ class OracleEngine(EngineBase):
                 if check_changes:
                     changed_row_ids = set()
                     changed_tables = {}
+                    lob_locators = set()
+                    lob_erases = set()
                     cursor.execute(check_changes)
-                    for operation_code, status, row_id, owner, table_name in cursor:
-                        table = (owner, table_name)
+                    for record in cursor:
+                        operation_code, status, row_id = record[:3]
+                        table = record[3:5]
+                        xid, thread = record[5:]
+                        # 定位记录本身不修改数据。按事务和表匹配，避免误拦其他实例的擦除操作。
+                        if operation_code == 9:
+                            if xid is not None:
+                                lob_locators.add((xid, table))
+                            continue
+                        if operation_code == 29 and thread == 0:
+                            lob_erases.add((xid, table))
+                            continue
                         # 按日志顺序判断，只有此前更新过同一张表才可能漏掉行移动。
                         if operation_code == 5:
                             if changed_tables.get(table):
@@ -1637,6 +1652,8 @@ class OracleEngine(EngineBase):
                         changed_tables[table] = (
                             changed_tables.get(table, False) or operation_code == 3
                         )
+                    if not lob_locators.isdisjoint(lob_erases):
+                        raise ValueError("Oracle 工单擦除了 LOB 内容，无法完整回滚")
                     self._check_tables(cursor, changed_tables)
                 cursor.execute(undo_sql)
                 rows = cursor.fetchall()

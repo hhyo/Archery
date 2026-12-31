@@ -229,6 +229,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.assertIn(self.SCN_CHANGES, read.args[0])
                 self.assertIn("xid", read.args[0])
                 self.assertIn("thread#", read.args[0])
+                self.assertNotIn("thread# = 0", read.args[0])
                 self.assertIn("src_con_id", read.args[0])
                 self.assertIn("'AUDSYS'", read.args[0])
                 # 同一张表只查一次，且不需要额外授权的视图。
@@ -404,11 +405,14 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         self.check_mixed_workflow_gap(log_files=[("online.log", 1)])
         precheck = self.cursor.execute.call_args_list[-3].args[0]
         self.assertIn(self.SCN_CHANGES, precheck)
+        self.assertIn("thread# = 0 and operation_code = 29", precheck)
+        self.assertIn("operation_code = 9", precheck)
         self.assertIn("operation_code = 5", precheck)
         self.assertIn("regexp_like(sql_redo", precheck)
         query = self.cursor.execute.call_args_list[-2].args[0]
         self.assertIn("xmlagg", query)
         self.assertIn("src_con_id", query)
+        self.assertNotIn("thread# = 0", query)
         self.backup_cursor.executemany.assert_not_called()
 
     def test_19c_mixed_workflow_blocks_irreversible_changes(self):
@@ -417,8 +421,11 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         disable = ReviewResult(sql="alter table notes disable  row movement")
         literal = ReviewResult(sql="update notes set memo='disable row movement'")
         other = ReviewResult(sql="alter table docs disable row movement")
-        update = (3, 0, "A", "APP", "NOTES")
-        disable_log = (5, 0, None, "APP", "NOTES")
+        update = (3, 0, "A", "APP", "NOTES", b"X1", 1)
+        disable_log = (5, 0, None, "APP", "NOTES", b"X1", 1)
+        other_log = (5, 0, None, "APP", "DOCS", b"X1", 1)
+        locator = (9, 0, "B", "APP", "NOTES", b"X2", 1)
+        erase = (29, 0, "B", "APP", "NOTES", b"X2", 0)
         disabled = ("YES", "DISABLED")
         plain, moving = ("NO", "DISABLED"), ("YES", "ENABLED")
         self.cursor.connection.version = "19.29.0.0.0"
@@ -426,6 +433,13 @@ class TestOracleLogMinerBackup(SimpleTestCase):
             ([dml, ddl], [(3, 0, "A"), (1, 0, "B")], plain, True),
             ([dml, ddl], [(3, 0, "A"), (10, 0, "B")], plain, False),
             ([dml, ddl], [(3, 0, "A"), (29, 0, "B")], plain, False),
+            # 19.29 的擦除日志可能记录为线程 0，只匹配本线程同一事务、同一张表的定位记录。
+            ([dml, ddl], [update, locator, erase], plain, False),
+            ([dml, ddl], [erase, locator], plain, False),
+            ([dml, ddl], [update, locator], plain, True),
+            ([dml, ddl], [update, erase], plain, True),
+            ([dml, ddl], [locator, (*erase[:5], b"X3", 0)], plain, True),
+            ([dml, ddl], [locator, (*erase[:4], "DOCS", b"X2", 0)], plain, True),
             ([dml, ddl], [(3, 2, "A")], plain, False),
             ([dml, ddl], [(3, 0, "A"), (2, 0, "A")], plain, False),
             ([dml, ddl], [(2, 0, "A"), (1, 0, "A")], plain, True),
@@ -435,7 +449,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
             ([dml, disable], [update, disable_log], disabled, False),
             ([disable, dml], [disable_log, update], disabled, True),
             ([ddl, literal], [update], plain, True),
-            ([dml, other], [update, (5, 0, None, "APP", "DOCS")], disabled, True),
+            ([dml, other], [update, other_log], disabled, True),
             ([dml, disable], [(1, 0, "A"), disable_log], disabled, True),
             # 索引组织表的行共用同一个占位 ROWID，回滚 SQL 按主键定位。
             (
@@ -450,7 +464,7 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.cursor.fetchone.return_value = table
                 self.cursor.fetchall.side_effect = [[("online.log", 1)], []]
                 self.cursor.__iter__.return_value = [
-                    (*change, "APP", "NOTES") if len(change) == 3 else change
+                    (*change, "APP", "NOTES", b"X1", 1) if len(change) == 3 else change
                     for change in changes
                 ]
                 ok = self.engine.backup(
