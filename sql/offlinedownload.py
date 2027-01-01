@@ -14,6 +14,7 @@ import time
 import simplejson as json
 import pandas as pd
 from django.http import JsonResponse, FileResponse
+from django.contrib.auth.decorators import login_required
 
 
 from sql.models import SqlWorkflow, AuditEntry
@@ -21,6 +22,7 @@ from sql.engines import EngineBase
 from sql.engines.models import ReviewSet, ReviewResult
 from sql.storage import DynamicStorage
 from sql.engines import get_engine
+from sql.utils.sql_review import can_view
 from common.config import SysConfig
 
 logger = logging.getLogger("default")
@@ -364,14 +366,25 @@ class StorageFileResponse(FileResponse):
             self.storage.close()
 
 
+@login_required
 def offline_file_download(request):
     """
     下载文件，本地文件和sftp文件使用文件流，云对象存储服务的文件重定向到url。
     :param request:
     :return:
     """
-    file_name = request.GET.get("file_name", " ")
-    workflow_id = request.GET.get("workflow_id", " ")
+    try:
+        workflow_id = int(request.GET.get("workflow_id", ""))
+        workflow = SqlWorkflow.objects.get(id=workflow_id)
+        allowed = can_view(request.user, workflow_id)
+    except (TypeError, ValueError, SqlWorkflow.DoesNotExist):
+        allowed = False
+    if not allowed:
+        return JsonResponse({"error": "权限错误，您没有权限查看该数据！"}, status=403)
+
+    file_name = workflow.file_name
+    if not file_name:
+        return JsonResponse({"error": "该工单未生成下载文件"}, status=404)
     action = "离线下载"
     extra_info = f"工单id：{workflow_id}，文件：{file_name}"
     config = SysConfig()
