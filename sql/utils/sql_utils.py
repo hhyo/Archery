@@ -152,8 +152,7 @@ def get_base_sqlitem_list(full_sql):
 def _protect_oracle_q_literals(sql):
     """Protect Oracle alternative quotes from SQL formatting and PL/SQL splitting."""
     token_re = re.compile(
-        r"(?<![\w$#])n?q'(?P<delimiter>[^ \t\r\n])"
-        r"|--|/\*|'|\"",
+        r"(?<![\w$#])n?q'(?P<delimiter>[^ \t\r\n])" r"|--|/\*|'|\"",
         re.IGNORECASE,
     )
     prefix = "__archery_q_" + uuid.uuid4().hex + "_"
@@ -192,8 +191,8 @@ def _protect_oracle_q_literals(sql):
             break
         pos = end + 2
         marker = f"'{prefix}{len(literals)}'"
-        literals[marker] = sql[match.start():pos]
-        parts.extend((sql[last:match.start()], marker))
+        literals[marker] = sql[match.start() : pos]
+        parts.extend((sql[last : match.start()], marker))
         last = pos
     parts.append(sql[last:])
     return "".join(parts), literals, prefix
