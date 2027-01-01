@@ -1,0 +1,103 @@
+name: Feature release candidate
+on:
+  push:
+    branches: ['release/1.15.0']
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql57:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-password
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: archery
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+      mysql80:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-password
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: archery
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+      redis:
+        image: redis:5
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check source and compose versions
+        run: |
+          expected="${GITHUB_REF_NAME#release/}"
+          EXPECTED_VERSION="$expected" python - <<'PY'
+          import os
+          from pathlib import Path
+          from archery import display_version
+          expected = os.environ["EXPECTED_VERSION"]
+          assert display_version == expected, (display_version, expected)
+          assert f"image: hhyo/archery:v{expected}" in Path("src/docker-compose/docker-compose.yml").read_text()
+          print(f"Source and compose version: {expected}")
+          PY
+      - name: Build and check image version
+        run: |
+          expected="${GITHUB_REF_NAME#release/}"
+          docker build --platform linux/amd64 -f src/docker/Dockerfile --label "org.opencontainers.image.version=$expected" -t archery-release-candidate:ci .
+          docker run --rm --entrypoint /bin/bash archery-release-candidate:ci -ec 'cd /opt/archery; source /opt/venv4archery/bin/activate; python -c "from archery import display_version; print(display_version)"' > image-version.txt
+          test "$(cat image-version.txt)" = "$expected"
+      - name: Check MySQL 5.7 metadata database compatibility
+        run: |
+          if docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3307/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            -e DJANGO_SETTINGS_MODULE=archery.settings \
+            --entrypoint /bin/bash archery-release-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python -c "import django; django.setup(); from django.db import connection; connection.ensure_connection(); print(connection.mysql_version)"
+            ' > mysql57-compat.txt 2>&1; then
+            cat mysql57-compat.txt
+            echo 'MySQL 5.7 metadata connection succeeded.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat mysql57-compat.txt
+            grep -Ei 'MySQL 8\.0(\.11)? or later is required|MySQL 8\.0(\.11)? or higher is required' mysql57-compat.txt
+            echo 'MySQL 5.7 metadata connection is unsupported by the bundled Django version.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Check MySQL 8.0 with Redis 5
+        run: |
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3306/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            --entrypoint /bin/bash archery-release-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python -m pip show Django redis
+              python manage.py check --database default
+              python manage.py makemigrations
+              python manage.py makemigrations sql
+              python manage.py migrate --noinput
+              python manage.py test sql.test_offlinedownload --noinput
+            '
