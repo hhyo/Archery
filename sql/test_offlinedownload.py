@@ -15,7 +15,12 @@ import csv
 import xml.etree.ElementTree as ET
 
 from sql.models import (
-    SqlWorkflow, SqlWorkflowContent, Instance, Config, AuditEntry, ResourceGroup,
+    SqlWorkflow,
+    SqlWorkflowContent,
+    Instance,
+    Config,
+    AuditEntry,
+    ResourceGroup,
 )
 from sql.offlinedownload import (
     OffLineDownLoad,
@@ -572,7 +577,7 @@ class TestOfflineDownload(TestCase):
         self.assertEqual(audit_entry.action, "离线下载")
         self.assertIn(
             f"工单id：{self.workflow.pk}，文件：missing.zip，error:文件不存在",
-            audit_entry.extra_info
+            audit_entry.extra_info,
         )
         self.assertEqual(audit_entry.user_id, self.superuser.id)
 
@@ -655,7 +660,9 @@ class TestStableOfflineDownloadPermissions(TestCase):
         for user in users:
             for method in ("get", "head"):
                 for storage_type in ("local", "s3c"):
-                    with self.subTest(user=user.username, method=method, storage_type=storage_type):
+                    with self.subTest(
+                        user=user.username, method=method, storage_type=storage_type
+                    ):
                         response = self.download(user, method, storage_type)
                         self.assertEqual(response.status_code, 403)
         self.storage.open.assert_not_called()
