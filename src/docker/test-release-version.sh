@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# The test rewrites the version within the same second; do not cache those imports.
+export PYTHONDONTWRITEBYTECODE=1
 check="$PWD/src/docker/check-release-version.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
