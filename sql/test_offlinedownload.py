@@ -643,7 +643,6 @@ class TestStableOfflineDownloadPermissions(TestCase):
                 response = self.download(user)
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(b"".join(response.streaming_content), b"zip-data")
-                response.close()
 
     def test_allowed_cloud_download(self):
         response = self.download(self.submitter, storage_type="s3c")
