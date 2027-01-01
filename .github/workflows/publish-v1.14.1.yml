@@ -1,0 +1,111 @@
+name: Publish v1.14.1
+on:
+  push:
+    branches: ['release/1.14.1']
+    paths: ['.github/workflows/publish-v1.14.1.yml']
+permissions:
+  contents: write
+  packages: write
+jobs:
+  publish:
+    if: github.repository == 'hhyo/Archery' && github.ref == 'refs/heads/release/1.14.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-password
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: archery
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+      redis:
+        image: redis:5
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build candidate from the released image
+        run: |
+          docker build --platform linux/amd64 --file src/docker/stable-patch.Dockerfile --tag archery-stable-candidate:ci .
+      - name: Check and test stable application
+        run: |
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-stable-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3306/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            --entrypoint /bin/bash archery-stable-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python -m pip show redis
+              python manage.py check
+              python manage.py makemigrations
+              python manage.py makemigrations sql
+              python manage.py test sql.test_offlinedownload --noinput
+            '
+      - name: Confirm this version has not been released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view --repo hhyo/Archery --json tagName --jq .tagName)" = "v1.14.0"
+          code=0
+          git ls-remote --exit-code --tags https://github.com/hhyo/Archery.git refs/tags/v1.14.1 || code=$?
+          test "$code" = 2
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the tested image
+        run: |
+          for image in hhyo/archery ghcr.io/hhyo/archery; do
+            if docker manifest inspect "$image:v1.14.1" >/dev/null 2>manifest-error.txt; then
+              echo "Version already exists; stopping: $image:v1.14.1"
+              exit 1
+            fi
+            grep -Eiq 'manifest unknown|no such manifest|not found' manifest-error.txt
+          done
+          for image in hhyo/archery ghcr.io/hhyo/archery; do
+            docker tag archery-stable-candidate:ci "$image:v1.14.1"
+            docker push "$image:v1.14.1"
+          done
+          for image in hhyo/archery ghcr.io/hhyo/archery; do
+            docker tag archery-stable-candidate:ci "$image:latest"
+            docker push "$image:latest"
+          done
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## 安全修复
+
+          - 修复离线导出文件下载的权限校验问题（#3296），感谢 @dalexhu 提交修复及 @HieuPenguinnn 报告问题。
+          - 下载权限与工单查看权限保持一致。
+
+          ## 升级说明
+
+          建议 v1.14.0 用户更新至 v1.14.1。Docker 用户将 Archery 镜像版本改为 `v1.14.1`，拉取新镜像并重新创建 Archery 容器，保留现有配置和数据卷。本次没有数据库表结构、数据库版本要求或 Python 依赖变更。
+
+          已使用 MySQL 5.7、Redis 5 及 v1.14.0 镜像运行相关测试。
+          EOF
+          gh release create v1.14.1 --repo hhyo/Archery --title v1.14.1 --target "$GITHUB_SHA" --notes-file release-notes.md --latest
