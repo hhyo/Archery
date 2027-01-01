@@ -55,9 +55,33 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
+          # A maintenance tag must not replace the current release's latest image.
+          flavor: latest=false
           images: |
             hhyo/archery
             ghcr.io/${{ github.repository }}
+
+      - name: Generate tags for an older maintenance release without publishing
+        if: github.event_name == 'pull_request'
+        id: maintenance_meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          flavor: latest=false
+          images: |
+            hhyo/archery
+            ghcr.io/hhyo/archery
+          tags: type=semver,pattern={{raw}},value=v1.14.2
+
+      - name: Check maintenance tags
+        if: github.event_name == 'pull_request'
+        env:
+          MAINTENANCE_TAGS: ${{ steps.maintenance_meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          expected="$(printf '%s\n' ghcr.io/hhyo/archery:v1.14.2 hhyo/archery:v1.14.2 | sort)"
+          actual="$(printf '%s\n' "$MAINTENANCE_TAGS" | sort)"
+          test "$actual" = "$expected"
+          echo "Maintenance tags contain only v1.14.2, not latest."
 
       - name: Build and push master image
         if: github.ref_type != 'tag' && github.event_name != 'pull_request'
@@ -99,11 +123,11 @@ jobs:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
+          expected="$(printf '%s\n' "ghcr.io/hhyo/archery:$EXPECTED_TAG" "hhyo/archery:$EXPECTED_TAG" | sort)"
+          actual="$(printf '%s\n' "$IMAGE_TAGS" | sort)"
+          test "$actual" = "$expected"
+          # Publish only the version; promoting latest is an explicit release step.
           for repo in hhyo/archery ghcr.io/hhyo/archery; do
-            grep -Fxq "$repo:$EXPECTED_TAG" <<< "$IMAGE_TAGS"
+            docker tag archery-release-candidate:ci "$repo:$EXPECTED_TAG"
+            docker push "$repo:$EXPECTED_TAG"
           done
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            docker tag archery-release-candidate:ci "$tag"
-            docker push "$tag"
-          done <<< "$IMAGE_TAGS"
