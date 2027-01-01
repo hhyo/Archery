@@ -46,7 +46,7 @@ Features
 | RabbitMQ   | × | ×  | √  | × | × | × | × | × | × | × |
 
 
-The interface is available in Simplified Chinese and English. English was added after v1.14.0, so it is on the master branch and will be in the next release. Choose a language on the login page or in the navigation bar, then select Apply. See [Interface language preference](docs/language-preference.rst).
+The interface is available in Simplified Chinese and English as of v1.15.0. Choose a language on the login page or in the navigation bar, then select Apply. See [Interface language preference](docs/language-preference.rst).
 
 > The documentation site and wiki linked below are mostly in Chinese.
 
