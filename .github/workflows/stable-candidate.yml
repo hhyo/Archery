@@ -1,0 +1,59 @@
+name: Stable release candidate
+on:
+  push:
+    branches: ['release/1.14.1']
+permissions:
+  contents: read
+jobs:
+  stable-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-password
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: archery
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+      redis:
+        image: redis:5
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build candidate from the released image
+        run: |
+          docker build --platform linux/amd64 --file - --tag archery-stable-candidate:ci . <<'EOF'
+          FROM ghcr.io/hhyo/archery@sha256:2816f831ecc8f386c82327b3588ecf79bb75ed91fec0c267624759ba993770c4
+          COPY sql/offlinedownload.py /opt/archery/sql/offlinedownload.py
+          COPY sql/test_offlinedownload.py /opt/archery/sql/test_offlinedownload.py
+          EOF
+      - name: Check and test stable application
+        run: |
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-stable-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3306/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            --entrypoint /bin/bash archery-stable-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python -m pip show redis
+              python manage.py check
+              python manage.py makemigrations
+              python manage.py makemigrations sql
+              python manage.py test sql.test_offlinedownload --noinput
+            '
