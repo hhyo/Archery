@@ -1,0 +1,24 @@
+name: Withdraw v1.14.1 release
+on:
+  push:
+    branches: ['release/1.14.1']
+    paths: ['.github/workflows/withdraw-v1.14.1.yml']
+permissions:
+  contents: write
+jobs:
+  withdraw:
+    if: github.repository == 'hhyo/Archery' && github.ref == 'refs/heads/release/1.14.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Return the release to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/hhyo/Archery/git/ref/tags/v1.14.1 --jq '.object.sha')" = "37686fd8edec4492e7155b831c24b8f35d169cba"
+          release_id="$(gh api repos/hhyo/Archery/releases/tags/v1.14.1 --jq '.id')"
+          test -n "$release_id"
+          gh api --method PATCH "repos/hhyo/Archery/releases/$release_id" -F draft=true -f make_latest=false --jq '{tag_name,draft,prerelease}'
+          test "$(gh api "repos/hhyo/Archery/releases/$release_id" --jq '.draft')" = "true"
+          test "$(gh api repos/hhyo/Archery/git/ref/tags/v1.14.1 --jq '.object.sha')" = "37686fd8edec4492e7155b831c24b8f35d169cba"
