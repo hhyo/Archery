@@ -7,6 +7,7 @@
 """
 
 import re
+import uuid
 import xml
 import mybatis_mapper2sql
 import sqlparse
@@ -148,11 +149,63 @@ def get_base_sqlitem_list(full_sql):
     return list
 
 
+def _protect_oracle_q_literals(sql):
+    """Protect Oracle alternative quotes from SQL formatting and PL/SQL splitting."""
+    token_re = re.compile(
+        r"(?<![\w$#])n?q'(?P<delimiter>[^ \t\r\n])"
+        r"|--|/\*|'|\"",
+        re.IGNORECASE,
+    )
+    prefix = "__archery_q_" + uuid.uuid4().hex + "_"
+    while prefix in sql:
+        prefix = "__archery_q_" + uuid.uuid4().hex + "_"
+    literals = {}
+    parts = []
+    pos = last = 0
+    while match := token_re.search(sql, pos):
+        pos = match.end()
+        delimiter = match.group("delimiter")
+        if delimiter is None:
+            token = match.group()
+            if token == "--":
+                line_end = re.compile(r"[\r\n]").search(sql, pos)
+                pos = line_end.end() if line_end else len(sql)
+            elif token == "/*":
+                comment_end = sql.find("*/", pos)
+                pos = comment_end + 2 if comment_end != -1 else len(sql)
+            else:
+                # Ordinary literals and quoted identifiers double their quotes.
+                while pos < len(sql):
+                    quote_end = sql.find(token, pos)
+                    if quote_end == -1:
+                        pos = len(sql)
+                        break
+                    pos = quote_end + 1
+                    if sql[pos : pos + 1] != token:
+                        break
+                    pos += 1
+            continue
+        close = {"[": "]", "{": "}", "(": ")", "<": ">"}.get(delimiter, delimiter)
+        end = sql.find(close + "'", pos)
+        if end == -1:
+            # Invalid input: leave the rest for the existing SQL checks.
+            break
+        pos = end + 2
+        marker = f"'{prefix}{len(literals)}'"
+        literals[marker] = sql[match.start():pos]
+        parts.extend((sql[last:match.start()], marker))
+        last = pos
+    parts.append(sql[last:])
+    return "".join(parts), literals, prefix
+
+
 def get_full_sqlitem_list(full_sql, db_name):
     """获取Sql对应的SqlItem列表, 包括PLSQL部分
     :param full_sql: 全部sql内容
     :return: SqlItem 列表
     """
+
+    full_sql, q_literals, marker_prefix = _protect_oracle_q_literals(full_sql)
 
     """预处理SQL文本，第一步：自动添加PLSQL块结尾标识符
     根据PLSQL书写语法，识别结尾符号，在PLSQL语句结尾添加$$符号（单独一行），作为该平台处理PLSQL块结尾标识符
@@ -359,6 +412,12 @@ def get_full_sqlitem_list(full_sql, db_name):
             sql = sql.replace("/\n$$", "")
             tmp_list = get_base_sqlitem_list(sql)
             list.extend(tmp_list)
+    if q_literals:
+        marker_re = re.compile(r"'" + re.escape(marker_prefix) + r"[0-9]+'")
+        for item in list:
+            item.statement = marker_re.sub(
+                lambda m: q_literals[m.group()], item.statement
+            )
     return list
 
 
