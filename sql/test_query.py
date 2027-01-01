@@ -189,7 +189,7 @@ def test_generate_sql_returns_instance_not_found(monkeypatch):
 
 def test_generate_sql_builds_table_structure_and_calls_openai(monkeypatch):
     captured = {}
-    instance = SimpleNamespace(instance_name="some_ins")
+    instance = SimpleNamespace(instance_name="some_ins", db_type="mysql")
     fake_engine = SimpleNamespace(
         describe_table=lambda db_name, tb_name, schema_name=None: _FakeQueryResult(
             rows=[[tb_name, "ignored", f"create table {tb_name}"]]
@@ -235,6 +235,69 @@ def test_generate_sql_builds_table_structure_and_calls_openai(monkeypatch):
         "table_schema": "create table users\n\ncreate table orders",
         "query_desc": "find users",
     }
+
+
+def test_generate_sql_sends_all_postgresql_columns(monkeypatch):
+    captured = {}
+    columns = [
+        "column_name",
+        "data_type",
+        "character_maximum_length",
+        "numeric_precision",
+        "numeric_scale",
+        "is_nullable",
+        "column_default",
+        "description",
+    ]
+    rows = [
+        ["id", "integer", None, 32, 0, "NO", "nextval('demo')", None],
+        ["tier", "text", None, None, None, "YES", None, "membership"],
+    ]
+
+    class FakeOpenaiClient:
+        def generate_sql_by_openai(self, db_type, table_schema, query_desc):
+            captured["tables"] = [
+                json.loads(table) for table in table_schema.split("\n\n")
+            ]
+            return "select 1"
+
+    monkeypatch.setattr(
+        query_module.Instance.objects,
+        "get",
+        lambda instance_name: SimpleNamespace(db_type="pgsql"),
+    )
+    monkeypatch.setattr(
+        query_module,
+        "get_engine",
+        lambda instance: SimpleNamespace(
+            describe_table=lambda *args, **kwargs: SimpleNamespace(
+                rows=rows, column_list=columns
+            )
+        ),
+    )
+    monkeypatch.setattr(query_module, "OpenaiClient", FakeOpenaiClient)
+    request = _Request(
+        post={
+            "query_desc": "find members",
+            "db_type": "pgsql",
+            "instance_name": "some_ins",
+            "db_name": "demo",
+            "schema_name": "public",
+            "tb_name_list[]": ["customers", "orders"],
+        }
+    )
+
+    response = query_module.generate_sql.__wrapped__(request)
+
+    assert _json_content(response) == {"status": 0, "msg": "ok", "data": "select 1"}
+    assert captured["tables"] == [
+        {
+            "schema": "public",
+            "table": table,
+            "columns": [dict(zip(columns, row)) for row in rows],
+        }
+        for table in ["customers", "orders"]
+    ]
 
 
 def test_generate_sql_returns_exception_message(monkeypatch):
