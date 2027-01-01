@@ -101,3 +101,52 @@ jobs:
               python manage.py migrate --noinput
               python manage.py test sql.test_offlinedownload --noinput
             '
+      - name: Test metadata upgrade from MySQL 5.7 to MySQL 8.0
+        env:
+          MYSQL57_ID: ${{ job.services.mysql57.id }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/archery-upgrade"
+          mkdir -p "$dir/migrations"
+          touch "$dir/migrations/__init__.py"
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3307/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            -v "$dir/migrations:/opt/archery/sql/migrations" \
+            --entrypoint /bin/bash ghcr.io/hhyo/archery@sha256:e045bbd4b6593ae382bce767a865c8e0d4fa3aa5c449c921f9de525ff506f5bb -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python manage.py makemigrations sql --noinput
+              python manage.py migrate --noinput
+              python manage.py shell -c "from sql.models import Users, ResourceGroup, Config; u=Users.objects.create_user(username=\"upgrade_ci\",password=\"ExampleTest123!\",display=\"Upgrade CI\"); g=ResourceGroup.objects.create(group_name=\"upgrade_ci_group\"); u.resource_group.add(g); Config.objects.create(item=\"upgrade_ci_marker\",value=\"preserved\"); assert u.check_password(\"ExampleTest123!\")"
+            '
+          docker exec "$MYSQL57_ID" mysqldump -uroot -pci-only-password --single-transaction --no-tablespaces --set-gtid-purged=OFF archery > "$dir/archery.sql"
+          target=archery-metadata-upgrade-ci
+          trap 'docker rm -f "$target" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$target" -p 127.0.0.1:3308:3306 \
+            -e MYSQL_ROOT_PASSWORD=ci-only-password -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=archery \
+            -v "$PWD/src/docker-compose/mysql/my.cnf:/etc/mysql/my.cnf:ro" mysql:8.0
+          ready=0
+          for i in $(seq 1 60); do
+            if docker exec "$target" mysql -h127.0.0.1 -uroot -pci-only-password -e 'SELECT 1' archery >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" != 1 ]; then docker logs "$target"; exit 1; fi
+          docker exec -i "$target" mysql -uroot -pci-only-password archery < "$dir/archery.sql"
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3308/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            -v "$dir/migrations:/opt/archery/sql/migrations" \
+            --entrypoint /bin/bash archery-release-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python manage.py makemigrations sql --noinput
+              python manage.py migrate --noinput
+              python manage.py check --database default
+              python manage.py shell -c "from sql.models import Users, Config; u=Users.objects.get(username=\"upgrade_ci\"); assert u.check_password(\"ExampleTest123!\"); assert u.resource_group.filter(group_name=\"upgrade_ci_group\").exists(); assert Config.objects.get(item=\"upgrade_ci_marker\").value==\"preserved\"; print(\"Metadata upgrade verified\")"
+            '
