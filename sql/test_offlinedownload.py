@@ -1,5 +1,7 @@
 from unittest.mock import patch, MagicMock, Mock, mock_open
 from django.test import TestCase, Client
+from django.contrib.auth.models import Permission
+from io import BytesIO
 from django.conf import settings
 from django.http import HttpRequest
 from datetime import datetime, date
@@ -12,7 +14,9 @@ import pandas as pd
 import csv
 import xml.etree.ElementTree as ET
 
-from sql.models import SqlWorkflow, SqlWorkflowContent, Instance, Config, AuditEntry
+from sql.models import (
+    SqlWorkflow, SqlWorkflowContent, Instance, Config, AuditEntry, ResourceGroup,
+)
 from sql.offlinedownload import (
     OffLineDownLoad,
     save_to_format_file,
@@ -549,7 +553,9 @@ class TestOfflineDownload(TestCase):
 
         # 创建请求对象
         request = HttpRequest()
-        request.GET = {"file_name": "missing.zip", "workflow_id": "123"}
+        self.workflow.file_name = "missing.zip"
+        self.workflow.save(update_fields=["file_name"])
+        request.GET = {"file_name": "missing.zip", "workflow_id": str(self.workflow.pk)}
         request.method = "GET"
         request.user = self.superuser
 
@@ -565,6 +571,104 @@ class TestOfflineDownload(TestCase):
         self.assertIsNotNone(audit_entry)
         self.assertEqual(audit_entry.action, "离线下载")
         self.assertIn(
-            "工单id：123，文件：missing.zip，error:文件不存在", audit_entry.extra_info
+            f"工单id：{self.workflow.pk}，文件：missing.zip，error:文件不存在",
+            audit_entry.extra_info
         )
         self.assertEqual(audit_entry.user_id, self.superuser.id)
+
+
+class TestStableOfflineDownloadPermissions(TestCase):
+    def setUp(self):
+        self.group = ResourceGroup.objects.create(group_name="download_group")
+        self.other_group = ResourceGroup.objects.create(group_name="other_group")
+        self.submitter = self.make_user("submitter", self.group)
+        instance = Instance.objects.create(
+            instance_name="download_instance", type="master", db_type="mysql"
+        )
+        self.workflow = SqlWorkflow.objects.create(
+            workflow_name="download_workflow",
+            group_id=self.group.group_id,
+            group_name=self.group.group_name,
+            engineer=self.submitter.username,
+            engineer_display="submitter",
+            audit_auth_groups="",
+            status="workflow_finish",
+            is_backup=False,
+            instance=instance,
+            db_name="test_db",
+            syntax_type=3,
+            is_offline_export=1,
+            export_format="csv",
+            file_name="export.zip",
+        )
+        patcher = patch("sql.offlinedownload.DynamicStorage")
+        self.storage = patcher.start().return_value
+        self.addCleanup(patcher.stop)
+        self.storage.exists.return_value = True
+        self.storage.open.side_effect = lambda *args: BytesIO(b"zip-data")
+        self.storage.size.return_value = 8
+        self.storage.url.return_value = "https://example.com/export.zip"
+
+    @staticmethod
+    def make_user(username, group, *codenames):
+        user = User.objects.create(username=username, display=username)
+        user.resource_group.add(group)
+        user.user_permissions.add(*Permission.objects.filter(codename__in=codenames))
+        return user
+
+    def download(self, user, method="get", storage_type="local"):
+        Config.objects.update_or_create(
+            item="storage_type", defaults={"value": storage_type}
+        )
+        self.client.force_login(user)
+        return getattr(self.client, method)(
+            "/downloadfile/",
+            {"workflow_id": self.workflow.pk, "file_name": self.workflow.file_name},
+        )
+
+    def test_allowed_download(self):
+        users = [
+            self.submitter,
+            self.make_user("reviewer", self.group, "sql_review"),
+            self.make_user("executor", self.group, "sql_execute_for_resource_group"),
+            User.objects.create(username="admin", display="admin", is_superuser=True),
+        ]
+        for user in users:
+            with self.subTest(user=user.username):
+                response = self.download(user)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(b"".join(response.streaming_content), b"zip-data")
+                response.close()
+
+    def test_allowed_cloud_download(self):
+        response = self.download(self.submitter, storage_type="s3c")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["type"], "redirect")
+        self.assertEqual(response.json()["url"], "https://example.com/export.zip")
+
+    def test_roles_without_view_permission_are_denied(self):
+        users = [
+            self.make_user("other_user", self.other_group),
+            self.make_user("other_reviewer", self.other_group, "sql_review"),
+            self.make_user("same_group_user", self.group),
+        ]
+        for user in users:
+            for method in ("get", "head"):
+                for storage_type in ("local", "s3c"):
+                    with self.subTest(user=user.username, method=method, storage_type=storage_type):
+                        response = self.download(user, method, storage_type)
+                        self.assertEqual(response.status_code, 403)
+        self.storage.open.assert_not_called()
+        self.storage.url.assert_not_called()
+
+    def test_login_required(self):
+        response = self.client.get("/downloadfile/", {"workflow_id": self.workflow.pk})
+        self.assertEqual(response.status_code, 302)
+        self.storage.open.assert_not_called()
+
+    def test_empty_attachment(self):
+        self.workflow.file_name = ""
+        self.workflow.save(update_fields=["file_name"])
+        response = self.download(self.submitter)
+        self.assertEqual(response.status_code, 404)
+        self.storage.open.assert_not_called()
