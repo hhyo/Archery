@@ -1,0 +1,219 @@
+name: Publish v1.15.0
+on:
+  push:
+    branches: ['release/1.15.0']
+    paths: ['.github/workflows/publish-v1.15.0.yml']
+permissions:
+  contents: write
+  packages: write
+jobs:
+  publish:
+    if: github.repository == 'hhyo/Archery' && github.ref == 'refs/heads/release/1.15.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      mysql57:
+        image: mysql:5.7.44
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-password
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: archery
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+      mysql80:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-password
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: archery
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+      redis:
+        image: redis:5
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check source and compose versions
+        run: |
+          expected="${GITHUB_REF_NAME#release/}"
+          EXPECTED_VERSION="$expected" python - <<'PY'
+          import os
+          from pathlib import Path
+          from archery import display_version
+          expected = os.environ["EXPECTED_VERSION"]
+          assert display_version == expected, (display_version, expected)
+          assert f"image: hhyo/archery:v{expected}" in Path("src/docker-compose/docker-compose.yml").read_text()
+          print(f"Source and compose version: {expected}")
+          PY
+      - name: Build and check image version
+        run: |
+          expected="${GITHUB_REF_NAME#release/}"
+          docker build --platform linux/amd64 -f src/docker/Dockerfile --label "org.opencontainers.image.version=$expected" -t archery-release-candidate:ci .
+          docker run --rm --entrypoint /bin/bash archery-release-candidate:ci -ec 'cd /opt/archery; source /opt/venv4archery/bin/activate; python -c "from archery import display_version; print(display_version)"' > image-version.txt
+          test "$(cat image-version.txt)" = "$expected"
+      - name: Check MySQL 5.7 metadata database compatibility
+        run: |
+          if docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3307/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            -e DJANGO_SETTINGS_MODULE=archery.settings \
+            --entrypoint /bin/bash archery-release-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python -c "import django; django.setup(); from django.db import connection; connection.ensure_connection(); print(connection.mysql_version)"
+            ' > mysql57-compat.txt 2>&1; then
+            cat mysql57-compat.txt
+            echo 'MySQL 5.7 metadata connection succeeded.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat mysql57-compat.txt
+            grep -Ei 'MySQL 8\.0(\.11)? or later is required|MySQL 8\.0(\.11)? or higher is required' mysql57-compat.txt
+            echo 'MySQL 5.7 metadata connection is unsupported by the bundled Django version.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Check MySQL 8.0 with Redis 5
+        run: |
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3306/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            --entrypoint /bin/bash archery-release-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python -m pip show Django redis
+              python manage.py check --database default
+              python manage.py makemigrations
+              python manage.py makemigrations sql
+              python manage.py migrate --noinput
+              python manage.py test sql.test_offlinedownload --noinput
+            '
+      - name: Test metadata upgrade from MySQL 5.7 to MySQL 8.0
+        env:
+          MYSQL57_ID: ${{ job.services.mysql57.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$MYSQL57_ID" mysql -uroot -pci-only-password -e "ALTER DATABASE archery CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"
+          dir="$RUNNER_TEMP/archery-upgrade"
+          mkdir -p "$dir/migrations"
+          touch "$dir/migrations/__init__.py"
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3307/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            -v "$dir/migrations:/opt/archery/sql/migrations" \
+            --entrypoint /bin/bash ghcr.io/hhyo/archery@sha256:e045bbd4b6593ae382bce767a865c8e0d4fa3aa5c449c921f9de525ff506f5bb -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python manage.py makemigrations sql --noinput
+              python manage.py migrate --noinput
+              python manage.py shell -c "from sql.models import Users, ResourceGroup, Config; u=Users.objects.create_user(username=\"upgrade_ci\",password=\"ExampleTest123!\",display=\"Upgrade CI\"); g=ResourceGroup.objects.create(group_name=\"upgrade_ci_group\"); u.resource_group.add(g); Config.objects.create(item=\"upgrade_ci_marker\",value=\"preserved\"); assert u.check_password(\"ExampleTest123!\")"
+            '
+          docker exec "$MYSQL57_ID" mysqldump -uroot -pci-only-password --single-transaction --no-tablespaces --set-gtid-purged=OFF archery > "$dir/archery.sql"
+          target=archery-metadata-upgrade-ci
+          trap 'docker rm -f "$target" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$target" -p 127.0.0.1:3308:3306 \
+            -e MYSQL_ROOT_PASSWORD=ci-only-password -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=archery \
+            -v "$PWD/src/docker-compose/mysql/my.cnf:/etc/mysql/my.cnf:ro" mysql:8.0
+          ready=0
+          for i in $(seq 1 60); do
+            if docker exec "$target" mysql -h127.0.0.1 -uroot -pci-only-password -e 'SELECT 1' archery >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" != 1 ]; then docker logs "$target"; exit 1; fi
+          docker exec -i "$target" mysql -uroot -pci-only-password archery < "$dir/archery.sql"
+          docker run --rm --network host \
+            -e SECRET_KEY=ci-feature-test-only-not-for-production \
+            -e DATABASE_URL=mysql://root:ci-only-password@127.0.0.1:3308/archery \
+            -e CACHE_URL=redis://127.0.0.1:6379/0 \
+            -v "$dir/migrations:/opt/archery/sql/migrations" \
+            --entrypoint /bin/bash archery-release-candidate:ci -ec '
+              cd /opt/archery
+              source /opt/venv4archery/bin/activate
+              python manage.py makemigrations sql --noinput
+              python manage.py migrate --noinput
+              python manage.py check --database default
+              python manage.py shell -c "from sql.models import Users, Config; u=Users.objects.get(username=\"upgrade_ci\"); assert u.check_password(\"ExampleTest123!\"); assert u.resource_group.filter(group_name=\"upgrade_ci_group\").exists(); assert Config.objects.get(item=\"upgrade_ci_marker\").value==\"preserved\"; print(\"Metadata upgrade verified\")"
+            '
+      - name: Confirm release includes the current master and is not yet published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view --repo hhyo/Archery --json tagName --jq .tagName)" = "v1.14.0"
+          test "$(git ls-remote https://github.com/hhyo/Archery.git refs/heads/master | cut -f1)" = "0a78c2b262a72b707b11dfe207604b3a942111a4"
+          code=0
+          git ls-remote --exit-code --tags https://github.com/hhyo/Archery.git refs/tags/v1.15.0 || code=$?
+          test "$code" = 2
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the tested image
+        run: |
+          set -euo pipefail
+          for image in hhyo/archery ghcr.io/hhyo/archery; do
+            if docker manifest inspect "$image:v1.15.0" >/dev/null 2>manifest-error.txt; then
+              echo "Version already exists; stopping: $image:v1.15.0"
+              exit 1
+            fi
+            grep -Eiq 'manifest unknown|no such manifest|not found' manifest-error.txt
+          done
+          for image in hhyo/archery ghcr.io/hhyo/archery; do
+            docker tag archery-release-candidate:ci "$image:v1.15.0"
+            docker push "$image:v1.15.0"
+          done
+          for image in hhyo/archery ghcr.io/hhyo/archery; do
+            docker tag archery-release-candidate:ci "$image:latest"
+            docker push "$image:latest"
+          done
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## 升级前请注意
+
+          - Archery 自身的元数据库要求 MySQL 8.0.11 或更高版本。新安装的 Compose 默认使用 MySQL 8.0；此要求不影响被管理的 MySQL 业务实例。
+          - **已有 MySQL 5.7 元数据库的部署不要直接更换原数据目录对应的数据库镜像。** 请先备份，恢复至独立的 MySQL 8.0 实例，再执行应用数据库迁移。详见 [v1.15.0 升级说明](https://github.com/hhyo/Archery/blob/v1.15.0/docs/upgrade-v1.15.0.md)。
+          - 被管理的 MongoDB 实例最低要求 4.4；手动安装使用 Python 3.11 或更高版本。Redis 5 仍可继续使用。
+          - 不需要修改既有 ClickHouse 原生 TCP 连接配置。
+
+          ## 主要更新
+
+          - 修复离线导出文件的下载权限，支持离线导出数据脱敏；脱敏失败或不支持的查询不会生成未脱敏文件。
+          - 更新 Requests、PyMySQL、PyMongo、JWT 和 SSH 相关依赖。
+          - 新增 IoTDB 2.0 Table 模型查询、脱敏及 SQL 上线能力；完善 Oracle 19c 及以上的 DML 回滚 SQL 生成。
+          - 优化 OpenAPI 登录和工单列表、大量表加载、会话 ID、Excel 和查询结果数值精度。
+          - 支持中英文界面，并包含此前合并的数据库引擎、审核、工单和部署改进。
+
+          完整改动列表见下方。感谢各位贡献者！
+
+          EOF
+          gh release create v1.15.0 --repo hhyo/Archery --title v1.15.0 --target "$GITHUB_SHA" --generate-notes --notes-start-tag v1.14.0 --notes "$(cat release-notes.md)" --latest
