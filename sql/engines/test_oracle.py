@@ -1,14 +1,27 @@
+import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import oracledb
 import sqlparse
+from django.contrib.auth.models import Group
 from django.test import SimpleTestCase, TestCase
 
 from common.config import SysConfig
+from common.utils.const import WorkflowAction, WorkflowStatus, WorkflowType
 from sql.engines.models import ResultSet, ReviewResult, ReviewSet
 from sql.engines.oracle import OracleEngine
-from sql.models import Instance, SqlWorkflow, SqlWorkflowContent
+from sql.models import (
+    Instance,
+    InstanceTag,
+    SqlWorkflow,
+    SqlWorkflowContent,
+    Users,
+    WorkflowAuditSetting,
+)
+from sql.utils import execute_sql
+from sql.utils.workflow_audit import AuditV2
 
 
 class TestOracleLogMinerBackup(SimpleTestCase):
@@ -750,10 +763,6 @@ class TestOracle(TestCase):
             sql=sqlparse.format(
                 sql, strip_comments=True, reindent=True, keyword_case="lower"
             ),
-            stmt_type="SQL",
-            object_owner="",
-            object_type="",
-            object_name="",
         )
         new_engine = OracleEngine(instance=self.ins)
         check_result = new_engine.execute_check(db_name="archery", sql=sql)
@@ -772,10 +781,6 @@ class TestOracle(TestCase):
             sql=sqlparse.format(
                 sql, strip_comments=True, reindent=True, keyword_case="lower"
             ),
-            stmt_type="SQL",
-            object_owner="",
-            object_type="",
-            object_name="",
         )
         new_engine = OracleEngine(instance=self.ins)
         check_result = new_engine.execute_check(db_name="archery", sql=sql)
@@ -889,10 +894,6 @@ end;"""
             sql=sqlparse.format(
                 sql, strip_comments=True, reindent=True, keyword_case="lower"
             ),
-            stmt_type="SQL",
-            object_owner="",
-            object_type="",
-            object_name="",
         )
         new_engine = OracleEngine(instance=self.ins)
         check_result = new_engine.execute_check(db_name="TRADE", sql=sql)
@@ -947,43 +948,6 @@ end;"""
         self.assertIsInstance(execute_result, ReviewSet)
         self.assertEqual(
             execute_result.rows[0].__dict__.keys(), execute_row.__dict__.keys()
-        )
-
-    @patch("oracledb.connect")
-    @patch("sql.engines.oracle.OracleEngine.get_backup_connection")
-    @patch(
-        "sql.engines.oracle.OracleEngine.explain_check",
-        return_value={"msg": "", "rows": 0},
-    )
-    @patch("sql.engines.oracle.OracleEngine.object_name_check", return_value=True)
-    def test_execute_workflow_with_rejected_statement(
-        self, _object_name_check, _explain_check, _backup_conn, _conn
-    ):
-        sql = "drop index idx_a;\ncreate index idx_a on tb (a);"
-        new_engine = OracleEngine(instance=self.ins)
-        check_result = new_engine.execute_check(db_name="TRADE", sql=sql)
-        self.assertEqual([row.errlevel for row in check_result.rows], [1, 2])
-        wf = SqlWorkflow.objects.create(
-            workflow_name="some_name",
-            group_id=1,
-            group_name="g1",
-            engineer_display="",
-            audit_auth_groups="some_group",
-            create_time=datetime.now() - timedelta(days=1),
-            status="workflow_review_pass",
-            is_backup=False,
-            instance=self.ins,
-            db_name="TRADE",
-            syntax_type=check_result.syntax_type,
-        )
-        SqlWorkflowContent.objects.create(
-            workflow=wf, sql_content=sql, review_content=check_result.json()
-        )
-        execute_result = new_engine.execute_workflow(workflow=wf)
-        self.assertIsNone(execute_result.error)
-        self.assertEqual(
-            [row.sql for row in execute_result.rows],
-            ["drop index idx_a", "create index idx_a on tb (a)"],
         )
 
     @patch("oracledb.connect", return_value=RuntimeError)
@@ -1143,3 +1107,170 @@ end;"""
         self.assertIsInstance(result["column_list"], list)
         self.assertIsInstance(result["rows"], list)
         _query.assert_called_once()
+
+
+class TestOracleRejectedStatement(TestCase):
+    """AUTO_REVIEW_WRONG 为 3 时，含驳回语句的工单从检测、审批到执行的过程，只替换数据库驱动"""
+
+    OBJECTS = {"T1", "T2", "IDX_A", "TEST_20240719", "P_CHANNEL_COSTING_RATE"}
+    MISSING_COLUMN = "GUARANTEE_RATE"
+    AUTO_REVIEW = {
+        "auto_review": True,
+        "auto_review_db_type": "oracle",
+        "auto_review_tag": "can_write",
+    }
+    AUTO_DML_LEVEL = {"auto_dml_level": 1}
+
+    def setUp(self):
+        group = Group.objects.create(name="dba")
+        WorkflowAuditSetting.objects.create(
+            group_id=1,
+            group_name="g1",
+            workflow_type=WorkflowType.SQL_REVIEW,
+            audit_auth_groups=str(group.id),
+        )
+        self.reviewer = Users.objects.create(username="reviewer", is_superuser=True)
+        self.ins = Instance.objects.create(
+            instance_name="some_ins",
+            type="master",
+            db_type="oracle",
+            host="some_host",
+            port=1521,
+            user="ins_user",
+            password="some_str",
+            sid="some_id",
+        )
+        self.ins.instance_tag.add(
+            InstanceTag.objects.create(tag_code="can_write", tag_name="支持上线")
+        )
+        self.sent = []
+        self.cursor = MagicMock()
+        self.cursor.execute.side_effect = self.fake_execute
+        self.cursor.fetchone.return_value = (1,)
+        connect = patch("oracledb.connect").start()
+        connect.return_value.cursor.return_value = self.cursor
+        patch("sql.engines.oracle.OracleEngine.get_backup_connection").start()
+        self.addCleanup(patch.stopall)
+
+    def fake_execute(self, sql, parameters=None):
+        self.sent.append(" ".join(sql.split()))
+        if sql.startswith("explain") and self.MISSING_COLUMN in sql:
+            raise oracledb.DatabaseError(
+                f'ORA-00904: "{self.MISSING_COLUMN}": invalid identifier\n'
+                "Help: https://docs.oracle.com/error-help/db/ora-00904/"
+            )
+        exists = parameters and parameters.get("object_name") in self.OBJECTS
+        self.cursor.fetchall.return_value = [("some_object",)] if exists else []
+
+    def submit(self, sql, config):
+        sys_config = SysConfig()
+        sys_config.purge()
+        for key, value in {
+            "auto_review_wrong": "3",
+            "critical_ddl_regex": "^grant",
+            **config,
+        }.items():
+            sys_config.set(key, value)
+        check_result = OracleEngine(instance=self.ins).execute_check("TRADE", sql)
+        workflow = SqlWorkflow.objects.create(
+            workflow_name="some_name",
+            group_id=1,
+            group_name="g1",
+            engineer="submitter",
+            status="workflow_manreviewing",
+            is_backup=False,
+            instance=self.ins,
+            db_name="TRADE",
+            syntax_type=check_result.syntax_type,
+        )
+        SqlWorkflowContent.objects.create(
+            workflow=workflow, sql_content=sql, review_content=check_result.json()
+        )
+        auditor = AuditV2(workflow=workflow)
+        auditor.create_audit()
+        return auditor
+
+    def approve_and_execute(self, auditor):
+        if auditor.audit.current_status == WorkflowStatus.WAITING:
+            auditor.operate(WorkflowAction.PASS, self.reviewer, "ok")
+        self.assertEqual(auditor.audit.current_status, WorkflowStatus.PASSED)
+        auditor.workflow.status = "workflow_queuing"
+        auditor.workflow.save()
+        self.sent.clear()
+        return execute_sql.execute(auditor.workflow.id)
+
+    def test_statement_resolved_by_earlier_statement_is_executed(self):
+        # 影响行数超过 auto_review_max_update_rows 的默认值 50
+        self.cursor.fetchone.return_value = (51,)
+        auto_review = {**self.AUTO_REVIEW, "auto_review_regex": "^rename"}
+        for statements in (
+            # issue 2734
+            [
+                "drop index test_20240719",
+                "create index TEST_20240719 on TEST1 (name)",
+            ],
+            # issue 2676
+            [
+                'alter table "P_CHANNEL_COSTING_RATE" add ("GUARANTEE_RATE" number(16, 9))',
+                "update P_CHANNEL_COSTING_RATE set GUARANTEE_RATE = 0 where ID > 0",
+            ],
+            # 该字段排在带精度的字段之后
+            [
+                "alter table t1 add (c2 number(16, 9), GUARANTEE_RATE number)",
+                "update t1 set GUARANTEE_RATE = 0 where ID > 0",
+            ],
+        ):
+            for config in ({}, self.AUTO_REVIEW, auto_review, self.AUTO_DML_LEVEL):
+                with self.subTest(statements=statements, config=config):
+                    auditor = self.submit(";\n".join(statements) + ";", config)
+                    review = json.loads(
+                        auditor.workflow.sqlworkflowcontent.review_content
+                    )
+                    self.assertEqual([row["errlevel"] for row in review], [1, 2])
+                    # 工单含 DDL 且影响行数超限，开启自动审批后仍需人工审批
+                    self.assertEqual(
+                        auditor.audit.current_status, WorkflowStatus.WAITING
+                    )
+                    result = self.approve_and_execute(auditor)
+                    self.assertIsNone(result.error)
+                    self.assertEqual(
+                        [sql for sql in self.sent if sql in statements], statements
+                    )
+
+    def test_blocked_statement_is_not_executed(self):
+        blocked_dml = [
+            "grant dba to u2;",
+            "delete t1;",
+            "select 1 from dual;",
+            "rollback;",
+            # 工单中没有新增该字段的语句
+            "update t1 set GUARANTEE_RATE = 0 where ID > 0;",
+        ]
+        blocked_ddl = [
+            # 前面的语句处理的是其他索引、其他表或其他字段
+            "drop index other.idx_a;\ncreate index idx_a on t1 (a);",
+            "alter table t2 add GUARANTEE_RATE number;\n"
+            "update t1 set GUARANTEE_RATE = 0 where ID > 0;",
+            "alter table t1 add c2 varchar2(20) default 'GUARANTEE_RATE';\n"
+            "update t1 set GUARANTEE_RATE = 0 where ID > 0;",
+            # 前面的语句在驳回的语句之后才执行，或索引已经重建
+            "create index idx_a on t1 (a);\ndrop index idx_a;",
+            "drop index idx_a;\ncreate index idx_a on t1 (a);\n"
+            "create index idx_a on t1 (b);",
+            # 可以执行的驳回语句与禁止的语句混在一起
+            "drop index idx_a;\ncreate index idx_a on t1 (a);\ngrant dba to u2;",
+        ]
+        # 正则只拦截 rename，使以下工单全部自动通过
+        auto_review = {**self.AUTO_REVIEW, "auto_review_regex": "^rename"}
+        for sqls, config, status in (
+            (blocked_dml + blocked_ddl, {}, WorkflowStatus.WAITING),
+            (blocked_dml + blocked_ddl, auto_review, WorkflowStatus.PASSED),
+            (blocked_dml, self.AUTO_DML_LEVEL, WorkflowStatus.PASSED),
+        ):
+            for sql in sqls:
+                with self.subTest(sql=sql, config=config):
+                    auditor = self.submit(sql, config)
+                    self.assertEqual(auditor.audit.current_status, status)
+                    with self.assertRaisesRegex(Exception, "审核未通过，工单未执行"):
+                        self.approve_and_execute(auditor)
+                    self.assertEqual(self.sent, [])
