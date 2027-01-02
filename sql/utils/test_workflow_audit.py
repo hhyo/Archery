@@ -517,6 +517,57 @@ def test_auto_review_not_applicable(
     assert audit.is_auto_review() is True
 
 
+@pytest.mark.parametrize("is_estimated", [False, True])
+def test_mongo_estimated_count_requires_manual_review(
+    db_instance, sql_workflow, instance_tag, setup_sys_config, is_estimated
+):
+    """预估值即使低于自动审批阈值，也不能自动通过或跳过审批级数。"""
+    setup_sys_config.set("auto_review", True)
+    setup_sys_config.set("auto_review_db_type", "mongo")
+    setup_sys_config.set("auto_review_tag", instance_tag.tag_code)
+    setup_sys_config.set("auto_review_regex", "^select")
+    setup_sys_config.set("auto_review_max_update_rows", 10000000)
+    setup_sys_config.set("auto_dml_level", 1)
+    setup_sys_config.set("auto_dml_max_affected_rows", 10000000)
+    db_instance.db_type = "mongo"
+    db_instance.save()
+    db_instance.instance_tag.add(instance_tag)
+    first_group = Group.objects.create(name="mongo_first_audit_group")
+    second_group = Group.objects.create(name="mongo_second_audit_group")
+    WorkflowAuditSetting.objects.create(
+        group_id=1,
+        group_name="g1",
+        workflow_type=WorkflowType.SQL_REVIEW,
+        audit_auth_groups=f"{first_group.id},{second_group.id}",
+    )
+
+    sql_workflow, sql_content = sql_workflow
+    sql_workflow.syntax_type = 2
+    sql_workflow.save()
+    sql_content.review_content = json.dumps(
+        [
+            {"sql": "db.test.insertOne({'a':1})", "affected_rows": 1, "errlevel": 0},
+            {
+                "sql": "db.test.drop()",
+                "affected_rows": 1000001,
+                "affected_rows_estimated": is_estimated,
+                "errlevel": 0,
+            },
+        ]
+    )
+    sql_content.save()
+
+    audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+    setting = audit.generate_audit_setting()
+    assert setting.auto_pass is not is_estimated
+    assert setting.auto_reject is False
+    assert setting.audit_auth_groups == (
+        [str(first_group.id), str(second_group.id)]
+        if is_estimated
+        else [str(first_group.id)]
+    )
+
+
 @pytest.mark.parametrize(
     "sql_command,expected_result",
     [

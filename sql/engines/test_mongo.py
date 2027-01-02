@@ -913,12 +913,15 @@ class TestExecuteCheck:
         ],
     )
     @pytest.mark.parametrize(
-        "estimated_count, exact_count, errlevel",
+        "estimated_count, exact_count, expected_count, is_estimated, errlevel",
         [
-            (4999999, 6000000, 0),
-            (5000000, 100, 1),
-            (6000000, 5500000, 1),
-            (None, 5000000, 1),
+            (999999, 100, 100, False, 0),
+            (1000000, 101, 101, False, 0),
+            (1000001, None, 1000001, True, 0),
+            (4999999, None, 4999999, True, 0),
+            (5000000, None, 5000000, True, 1),
+            (6000000, None, 6000000, True, 1),
+            (None, 5000000, 5000000, False, 1),
         ],
     )
     @patch("sql.engines.mongo.SysConfig")
@@ -930,6 +933,8 @@ class TestExecuteCheck:
         mongo_engine,
         estimated_count,
         exact_count,
+        expected_count,
+        is_estimated,
         errlevel,
         sql,
     ):
@@ -947,14 +952,22 @@ class TestExecuteCheck:
 
         assert result.error_count == 0
         assert result.warning_count == errlevel
-        assert result.rows[0].errlevel == errlevel
-        assert result.rows[0].affected_rows == exact_count
+        row = result.rows[0]
+        assert row.errlevel == errlevel
+        assert row.affected_rows == expected_count
+        assert row.affected_rows_estimated is is_estimated
+        assert ("预估值" in row.errormessage) is is_estimated
+        assert json.loads(result.json())[0]["affected_rows_estimated"] is is_estimated
         if errlevel:
-            assert result.rows[0].stagestatus == "大表创建索引"
+            assert row.stagestatus == "大表创建索引"
+            assert "业务低谷期" in row.errormessage
         else:
-            assert result.rows[0].stagestatus == "Audit completed"
+            assert row.stagestatus == "Audit completed"
         mock_coll.estimated_document_count.assert_called_once_with()
-        mock_coll.count_documents.assert_called_once_with({})
+        if is_estimated:
+            mock_coll.count_documents.assert_not_called()
+        else:
+            mock_coll.count_documents.assert_called_once_with({})
 
     @pytest.mark.parametrize(
         "sql",
@@ -964,24 +977,48 @@ class TestExecuteCheck:
             "db.test.dropIndexes();",
         ],
     )
+    @pytest.mark.parametrize(
+        "estimated_count, exact_count, expected_count, is_estimated",
+        [
+            (999999, 100, 100, False),
+            (1000000, 100, 100, False),
+            (1000001, None, 1000001, True),
+            (6000000, None, 6000000, True),
+        ],
+    )
     @patch("sql.engines.mongo.SysConfig")
     @patch.object(MongoEngine, "get_all_tables")
-    def test_execute_check_drop_exact_count(
-        self, mock_get_tables, mock_sys_config, mongo_engine, sql
+    def test_execute_check_drop_count(
+        self,
+        mock_get_tables,
+        mock_sys_config,
+        mongo_engine,
+        sql,
+        estimated_count,
+        exact_count,
+        expected_count,
+        is_estimated,
     ):
         mock_get_tables.return_value = MagicMock(rows=["test"])
         mock_sys_config.return_value.get.return_value = False
         _, _, mock_coll = _mock_collection(mongo_engine)
         mongo_engine.get_slave = MagicMock(return_value=True)
-        mock_coll.count_documents.return_value = 6000000
+        mock_coll.estimated_document_count.return_value = estimated_count
+        mock_coll.count_documents.return_value = exact_count
 
         result = mongo_engine.execute_check(db_name="test_db", sql=sql)
 
         assert result.error_count == 0
         assert result.warning_count == 0
-        assert result.rows[0].affected_rows == 6000000
-        mock_coll.count_documents.assert_called_once_with({})
-        mock_coll.estimated_document_count.assert_not_called()
+        row = result.rows[0]
+        assert row.affected_rows == expected_count
+        assert row.affected_rows_estimated is is_estimated
+        assert ("预估值" in row.errormessage) is is_estimated
+        mock_coll.estimated_document_count.assert_called_once_with()
+        if is_estimated:
+            mock_coll.count_documents.assert_not_called()
+        else:
+            mock_coll.count_documents.assert_called_once_with({})
 
     @patch("sql.engines.mongo.SysConfig")
     @patch.object(MongoEngine, "get_all_tables")

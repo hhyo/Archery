@@ -380,7 +380,7 @@ class MongoEngine(EngineBase):
         return conn[db_name][table_name].count_documents({})
 
     def get_table_estimated_count(self, table_name, db_name):
-        """预估集合行数，仅用于大集合提醒。"""
+        """预估集合行数，用于大集合提醒及避免高负载精确计数。"""
         try:
             self.get_slave()
             conn = self.get_connection(db_name)
@@ -979,7 +979,8 @@ class MongoEngine(EngineBase):
                                     id=line,
                                     errlevel=2,
                                     stagestatus="后台创建索引",
-                                    errormessage="创建索引没有加 background:true" + alert,
+                                    errormessage="创建索引没有加 background:true"
+                                    + alert,
                                     sql=check_sql,
                                 )
                             else:
@@ -991,35 +992,43 @@ class MongoEngine(EngineBase):
                                     "createIndexes",
                                     "ensureIndex",
                                 )
-                                estimated_count = None
-                                if is_create_index and is_in:
+                                affected_rows_estimated = False
+                                if methodStr in affected_all_row_method and is_in:
                                     estimated_count = self.get_table_estimated_count(
                                         table_name, db_name
                                     )
-                                if methodStr in affected_all_row_method and is_in:
-                                    try:
-                                        count = self.get_table_count(
-                                            table_name, db_name
-                                        )
-                                    except Exception:
-                                        logger.warning(
-                                            "mongodb统计审核影响行数失败",
-                                            exc_info=True,
-                                        )
-                                        result = ReviewResult(
-                                            id=line,
-                                            errlevel=2,
-                                            stagestatus="影响行数统计失败",
-                                            errormessage="无法获取精确影响行数，请重试！",
-                                            sql=check_sql,
-                                        )
-                                        check_result.rows += [result]
-                                        line += 1
-                                        continue
-                                # 预估失败时，使用已获取的精确值判断是否需要提醒。
-                                if estimated_count is None:
-                                    estimated_count = count
-                                if is_create_index and estimated_count >= 5000000:
+                                    if (
+                                        estimated_count is not None
+                                        and estimated_count > 1000000
+                                    ):
+                                        count = estimated_count
+                                        affected_rows_estimated = True
+                                    else:
+                                        try:
+                                            count = self.get_table_count(
+                                                table_name, db_name
+                                            )
+                                        except Exception:
+                                            logger.warning(
+                                                "mongodb统计审核影响行数失败",
+                                                exc_info=True,
+                                            )
+                                            result = ReviewResult(
+                                                id=line,
+                                                errlevel=2,
+                                                stagestatus="影响行数统计失败",
+                                                errormessage="无法获取精确影响行数，请重试！",
+                                                sql=check_sql,
+                                            )
+                                            check_result.rows += [result]
+                                            line += 1
+                                            continue
+                                count_notice = (
+                                    " 影响行数为预估值，需人工审批。"
+                                    if affected_rows_estimated
+                                    else ""
+                                )
+                                if is_create_index and count >= 5000000:
                                     check_result.warning = (
                                         alert + "大于500万条，请在业务低谷期创建索引"
                                     )
@@ -1027,8 +1036,10 @@ class MongoEngine(EngineBase):
                                         id=line,
                                         errlevel=1,
                                         stagestatus="大表创建索引",
-                                        errormessage="大于500万条，请在业务低谷期创建索引！",
+                                        errormessage="大于500万条，请在业务低谷期创建索引！"
+                                        + count_notice,
                                         affected_rows=count,
+                                        affected_rows_estimated=affected_rows_estimated,
                                         sql=check_sql,
                                     )
                                 else:
@@ -1036,8 +1047,9 @@ class MongoEngine(EngineBase):
                                         id=line,
                                         errlevel=0,
                                         stagestatus="Audit completed",
-                                        errormessage="检测通过",
+                                        errormessage="检测通过" + count_notice,
                                         affected_rows=count,
+                                        affected_rows_estimated=affected_rows_estimated,
                                         sql=check_sql,
                                         execute_time=0,
                                     )

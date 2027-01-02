@@ -272,6 +272,9 @@ class AuditV2:
             if p.match(sql):
                 # 匹配成功, 代表需要人工复核
                 return False
+        # 预估影响行数不能作为自动审批的依据。
+        if self.has_estimated_affected_rows:
+            return False
         # 影响行数加测, 总语句影响行数超过指定数量则需要人工审核
         if self.all_affected_rows > int(
             self.sys_config.get("auto_review_max_update_rows", 50)
@@ -279,6 +282,15 @@ class AuditV2:
             # 影响行数超规模, 需要人工审核
             return False
         return True
+
+    @property
+    def has_estimated_affected_rows(self) -> bool:
+        """工单是否包含预估影响行数，预估结果不得减少人工审批。"""
+        review_content = self.workflow.sqlworkflowcontent.review_content or "[]"
+        return any(
+            row.get("affected_rows_estimated", False)
+            for row in json.loads(review_content)
+        )
 
     @property
     def all_affected_rows(self) -> int:
@@ -313,6 +325,7 @@ class AuditV2:
             getattr(self.workflow, "syntax_type", 0) == 2
             and auto_dml_level > 0
             and self.workflow.instance.db_type != "iotdb"
+            and not self.has_estimated_affected_rows
         ):
             dml_max_rows = int(self.sys_config.get("auto_dml_max_affected_rows", 10000))
             if self.all_affected_rows <= dml_max_rows:
