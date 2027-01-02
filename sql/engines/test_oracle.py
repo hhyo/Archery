@@ -750,6 +750,10 @@ class TestOracle(TestCase):
             sql=sqlparse.format(
                 sql, strip_comments=True, reindent=True, keyword_case="lower"
             ),
+            stmt_type="SQL",
+            object_owner="",
+            object_type="",
+            object_name="",
         )
         new_engine = OracleEngine(instance=self.ins)
         check_result = new_engine.execute_check(db_name="archery", sql=sql)
@@ -768,6 +772,10 @@ class TestOracle(TestCase):
             sql=sqlparse.format(
                 sql, strip_comments=True, reindent=True, keyword_case="lower"
             ),
+            stmt_type="SQL",
+            object_owner="",
+            object_type="",
+            object_name="",
         )
         new_engine = OracleEngine(instance=self.ins)
         check_result = new_engine.execute_check(db_name="archery", sql=sql)
@@ -881,6 +889,10 @@ end;"""
             sql=sqlparse.format(
                 sql, strip_comments=True, reindent=True, keyword_case="lower"
             ),
+            stmt_type="SQL",
+            object_owner="",
+            object_type="",
+            object_name="",
         )
         new_engine = OracleEngine(instance=self.ins)
         check_result = new_engine.execute_check(db_name="TRADE", sql=sql)
@@ -935,6 +947,43 @@ end;"""
         self.assertIsInstance(execute_result, ReviewSet)
         self.assertEqual(
             execute_result.rows[0].__dict__.keys(), execute_row.__dict__.keys()
+        )
+
+    @patch("oracledb.connect")
+    @patch("sql.engines.oracle.OracleEngine.get_backup_connection")
+    @patch(
+        "sql.engines.oracle.OracleEngine.explain_check",
+        return_value={"msg": "", "rows": 0},
+    )
+    @patch("sql.engines.oracle.OracleEngine.object_name_check", return_value=True)
+    def test_execute_workflow_with_rejected_statement(
+        self, _object_name_check, _explain_check, _backup_conn, _conn
+    ):
+        sql = "drop index idx_a;\ncreate index idx_a on tb (a);"
+        new_engine = OracleEngine(instance=self.ins)
+        check_result = new_engine.execute_check(db_name="TRADE", sql=sql)
+        self.assertEqual([row.errlevel for row in check_result.rows], [1, 2])
+        wf = SqlWorkflow.objects.create(
+            workflow_name="some_name",
+            group_id=1,
+            group_name="g1",
+            engineer_display="",
+            audit_auth_groups="some_group",
+            create_time=datetime.now() - timedelta(days=1),
+            status="workflow_review_pass",
+            is_backup=False,
+            instance=self.ins,
+            db_name="TRADE",
+            syntax_type=check_result.syntax_type,
+        )
+        SqlWorkflowContent.objects.create(
+            workflow=wf, sql_content=sql, review_content=check_result.json()
+        )
+        execute_result = new_engine.execute_workflow(workflow=wf)
+        self.assertIsNone(execute_result.error)
+        self.assertEqual(
+            [row.sql for row in execute_result.rows],
+            ["drop index idx_a", "create index idx_a on tb (a)"],
         )
 
     @patch("oracledb.connect", return_value=RuntimeError)

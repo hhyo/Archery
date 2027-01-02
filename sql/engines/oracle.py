@@ -1089,6 +1089,11 @@ class OracleEngine(EngineBase):
                             affected_rows=0,
                             execute_time=0,
                         )
+                # 不自动驳回时，未通过审核的语句也会执行，执行阶段需要这些信息
+                result.stmt_type = sqlitem.stmt_type
+                result.object_owner = sqlitem.object_owner
+                result.object_type = sqlitem.object_type
+                result.object_name = sqlitem.object_name
                 # 判断工单类型
                 if get_syntax_type(sql=sqlitem.statement, db_type="oracle") == "DDL":
                     check_result.syntax_type = 1
