@@ -508,6 +508,10 @@
                 showExport: showExport,                   //是否显示导出按钮
                 exportTypes: ['json', 'sql', 'csv', 'txt', 'xml', 'xlsx'],
                 exportOptions: {
+                    htmlContent: true,
+                    onCellHtmlData: function (cell) {
+                        return cell.text();
+                    },
                     ignoreColumn: [0],  //忽略某些列的索引数组
                     fileName: 'query_log'  //文件名称设置
                 },
@@ -1378,6 +1382,10 @@
                             exportTypes: ['json', 'sql', 'csv', 'txt', 'xml', 'xlsx'],
                             buttons: query_result_build_buttons(showExport, query_result_id),
                             exportOptions: {
+                                htmlContent: true,
+                                onCellHtmlData: function (cell) {
+                                    return cell.text();
+                                },
                                 mso: {xlsx: {formatId: {numbers: query_result_xlsx_format}}},
                                 //ignoreColumn: [0],  //忽略某些列的索引数组
                                 fileName: function () {
