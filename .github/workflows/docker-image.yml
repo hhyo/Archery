@@ -126,6 +126,7 @@ jobs:
           expected="$(printf '%s\n' "ghcr.io/hhyo/archery:$EXPECTED_TAG" "hhyo/archery:$EXPECTED_TAG" | sort)"
           actual="$(printf '%s\n' "$IMAGE_TAGS" | sort)"
           test "$actual" = "$expected"
+          bash src/docker/check-release-version.sh registry "$EXPECTED_TAG"
           # Publish only the version; promoting latest is an explicit release step.
           for repo in hhyo/archery ghcr.io/hhyo/archery; do
             docker tag archery-release-candidate:ci "$repo:$EXPECTED_TAG"

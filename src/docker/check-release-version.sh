@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repository root. No registry credentials or publication.
+# Run from the repository root. Registry checks are read-only; never publish.
 set -euo pipefail
 
 mode="$1"
@@ -32,8 +32,22 @@ case "$mode" in
             exit 1
         fi
         ;;
+    registry)
+        # Stop on any existing numbered tag, including a partial earlier publication.
+        # Only a clear missing-manifest response permits a new push.
+        for repo in hhyo/archery ghcr.io/hhyo/archery; do
+            if output="$(docker manifest inspect "$repo:$tag" 2>&1)"; then
+                echo "Version already exists: $repo:$tag" >&2
+                exit 1
+            fi
+            if ! grep -Eiq 'manifest unknown|no such manifest' <<< "$output"; then
+                echo "Could not confirm version is absent: $repo:$tag" >&2
+                exit 1
+            fi
+        done
+        ;;
     *)
-        echo "Usage: $0 source TAG | image TAG IMAGE" >&2
+        echo "Usage: $0 source TAG | image TAG IMAGE | registry TAG" >&2
         exit 2
         ;;
 esac
