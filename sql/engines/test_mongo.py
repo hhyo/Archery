@@ -904,6 +904,144 @@ class TestExecuteCheck:
         assert result.error_count == 1
         assert result.rows[0].stagestatus == "后台创建索引"
 
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "db.test.createIndex({'name':1},{background:true});",
+            "db.test.createIndexes([{'key':{'name':1},background:true}]);",
+            "db.test.ensureIndex({'name':1},{background:true});",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "estimated_count, exact_count, expected_count, is_estimated, errlevel",
+        [
+            (999999, 100, 100, False, 0),
+            (1000000, 101, 101, False, 0),
+            (1000001, None, 1000001, True, 0),
+            (4999999, None, 4999999, True, 0),
+            (5000000, None, 5000000, True, 1),
+            (6000000, None, 6000000, True, 1),
+            (None, 5000000, 5000000, False, 1),
+        ],
+    )
+    @patch("sql.engines.mongo.SysConfig")
+    @patch.object(MongoEngine, "get_all_tables")
+    def test_execute_check_index_count(
+        self,
+        mock_get_tables,
+        mock_sys_config,
+        mongo_engine,
+        estimated_count,
+        exact_count,
+        expected_count,
+        is_estimated,
+        errlevel,
+        sql,
+    ):
+        mock_get_tables.return_value = MagicMock(rows=["test"])
+        mock_sys_config.return_value.get.return_value = False
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        if estimated_count is None:
+            mock_coll.estimated_document_count.side_effect = Exception("fail")
+        else:
+            mock_coll.estimated_document_count.return_value = estimated_count
+        mock_coll.count_documents.return_value = exact_count
+
+        result = mongo_engine.execute_check(db_name="test_db", sql=sql)
+
+        assert result.error_count == 0
+        assert result.warning_count == errlevel
+        row = result.rows[0]
+        assert row.errlevel == errlevel
+        assert row.affected_rows == expected_count
+        assert row.affected_rows_estimated is is_estimated
+        assert ("预估值" in row.errormessage) is is_estimated
+        assert json.loads(result.json())[0]["affected_rows_estimated"] is is_estimated
+        if errlevel:
+            assert row.stagestatus == "大表创建索引"
+            assert "业务低谷期" in row.errormessage
+        else:
+            assert row.stagestatus == "Audit completed"
+        mock_coll.estimated_document_count.assert_called_once_with()
+        if is_estimated:
+            mock_coll.count_documents.assert_not_called()
+        else:
+            mock_coll.count_documents.assert_called_once_with({})
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "db.test.drop();",
+            "db.test.dropIndex('name_1');",
+            "db.test.dropIndexes();",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "estimated_count, exact_count, expected_count, is_estimated",
+        [
+            (999999, 100, 100, False),
+            (1000000, 100, 100, False),
+            (1000001, None, 1000001, True),
+            (6000000, None, 6000000, True),
+        ],
+    )
+    @patch("sql.engines.mongo.SysConfig")
+    @patch.object(MongoEngine, "get_all_tables")
+    def test_execute_check_drop_count(
+        self,
+        mock_get_tables,
+        mock_sys_config,
+        mongo_engine,
+        sql,
+        estimated_count,
+        exact_count,
+        expected_count,
+        is_estimated,
+    ):
+        mock_get_tables.return_value = MagicMock(rows=["test"])
+        mock_sys_config.return_value.get.return_value = False
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        mock_coll.estimated_document_count.return_value = estimated_count
+        mock_coll.count_documents.return_value = exact_count
+
+        result = mongo_engine.execute_check(db_name="test_db", sql=sql)
+
+        assert result.error_count == 0
+        assert result.warning_count == 0
+        row = result.rows[0]
+        assert row.affected_rows == expected_count
+        assert row.affected_rows_estimated is is_estimated
+        assert ("预估值" in row.errormessage) is is_estimated
+        mock_coll.estimated_document_count.assert_called_once_with()
+        if is_estimated:
+            mock_coll.count_documents.assert_not_called()
+        else:
+            mock_coll.count_documents.assert_called_once_with({})
+
+    @patch("sql.engines.mongo.SysConfig")
+    @patch.object(MongoEngine, "get_all_tables")
+    def test_execute_check_count_failure(
+        self, mock_get_tables, mock_sys_config, mongo_engine
+    ):
+        mock_get_tables.return_value = MagicMock(rows=["test"])
+        mock_sys_config.return_value.get.return_value = False
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        mock_coll.estimated_document_count.return_value = 100
+        mock_coll.count_documents.side_effect = Exception("fail")
+
+        result = mongo_engine.execute_check(
+            db_name="test_db", sql="db.test.createIndex({'name':1},{background:true});"
+        )
+
+        assert result.error_count == 1
+        assert result.rows[0].errlevel == 2
+        assert result.rows[0].stagestatus == "影响行数统计失败"
+        mock_coll.estimated_document_count.assert_called_once_with()
+        mock_coll.count_documents.assert_called_once_with({})
+
     @patch("sql.engines.mongo.SysConfig")
     @patch.object(MongoEngine, "get_all_tables")
     def test_execute_check_syntax_error(
@@ -1012,23 +1150,41 @@ class TestGetAllTables:
 
 class TestGetTableCount:
     def test_get_table_count(self, mongo_engine):
-        mock_conn = MagicMock()
-        mock_db = MagicMock()
-        mock_coll = MagicMock()
+        _, _, mock_coll = _mock_collection(mongo_engine)
         mock_coll.count_documents.return_value = 100
-        mock_db.__getitem__ = MagicMock(return_value=mock_coll)
-        mock_conn.__getitem__ = MagicMock(return_value=mock_db)
-        mongo_engine.get_connection = MagicMock(return_value=mock_conn)
         mongo_engine.get_slave = MagicMock(return_value=True)
 
-        count = mongo_engine.get_table_conut("test", "test_db")
+        count = mongo_engine.get_table_count("test", "test_db")
+
         assert count == 100
+        mock_coll.count_documents.assert_called_once_with({})
+        mock_coll.estimated_document_count.assert_not_called()
+        mongo_engine.get_slave.assert_called_once_with()
 
     def test_get_table_count_exception(self, mongo_engine):
         mongo_engine.get_slave = MagicMock(return_value=True)
         mongo_engine.get_connection = MagicMock(side_effect=Exception("fail"))
-        count = mongo_engine.get_table_conut("test", "test_db")
-        assert count == 0
+
+        with pytest.raises(Exception, match="fail"):
+            mongo_engine.get_table_count("test", "test_db")
+
+    def test_get_table_estimated_count(self, mongo_engine):
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mock_coll.estimated_document_count.return_value = 6000000
+        mongo_engine.get_slave = MagicMock(return_value=True)
+
+        count = mongo_engine.get_table_estimated_count("test", "test_db")
+
+        assert count == 6000000
+        mock_coll.estimated_document_count.assert_called_once_with()
+        mock_coll.count_documents.assert_not_called()
+        mongo_engine.get_slave.assert_called_once_with()
+
+    def test_get_table_estimated_count_exception(self, mongo_engine):
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        mongo_engine.get_connection = MagicMock(side_effect=Exception("fail"))
+
+        assert mongo_engine.get_table_estimated_count("test", "test_db") is None
 
 
 class TestGetAllColumnsByTb:

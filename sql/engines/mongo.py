@@ -373,16 +373,21 @@ class MongoEngine(EngineBase):
             )
             return False
 
-    def get_table_conut(self, table_name, db_name):
+    def get_table_count(self, table_name, db_name):
+        """精确统计集合行数，用于上线审核的影响行数。"""
+        self.get_slave()  # 查询总数据要求在slave节点执行，会更新 self.host/port
+        conn = self.get_connection(db_name)
+        return conn[db_name][table_name].count_documents({})
+
+    def get_table_estimated_count(self, table_name, db_name):
+        """预估集合行数，用于大集合提醒及避免高负载精确计数。"""
         try:
-            self.get_slave()  # 查询总数据要求在slave节点执行，会更新 self.host/port
+            self.get_slave()
             conn = self.get_connection(db_name)
-            db = conn[db_name]
-            count = db[table_name].count_documents({})
-            return count
+            return conn[db_name][table_name].estimated_document_count()
         except Exception as e:
-            logger.debug("get_table_conut:" + str(e))
-            return 0
+            logger.debug("get_table_estimated_count:" + str(e))
+            return None
 
     def __split_args(self, args_str):
         """安全地按逗号分割参数，忽略 {}[]() 和字符串内部的逗号"""
@@ -956,73 +961,98 @@ class MongoEngine(EngineBase):
                             check_result.rows += [result]
                             continue
                         if methodStr in supportMethodList:  # 检查方法是否支持
-                            if (
-                                methodStr == "createIndex"
-                                or methodStr == "createIndexes"
-                                or methodStr == "ensureIndex"
-                            ):  # 判断是否创建索引，如果大于500万，提醒不能在高峰期创建
+                            is_create_index = methodStr in (
+                                "createIndex",
+                                "createIndexes",
+                                "ensureIndex",
+                            )
+                            if is_create_index:
                                 p_back = re.compile(
                                     r"""(['"])(?:(?!\1)background)\1(?:\s*):(?:\s*)true|background\s*:\s*true|(['"])(?:(?!\1)background)\1(?:\s*):(?:\s*)(['"])(?:(?!\2)true)\2""",
                                     re.M,
                                 )
                                 m_back = re.search(p_back, check_sql)
-                                if m_back is None:
-                                    count = 5555555
-                                    check_result.warning = "创建索引请加background:true"
-                                    check_result.warning_count += 1
-                                    result = ReviewResult(
-                                        id=line,
-                                        errlevel=2,
-                                        stagestatus="后台创建索引",
-                                        errormessage="创建索引没有加 background:true"
-                                        + alert,
-                                        sql=check_sql,
-                                    )
-                                elif not is_in:
-                                    count = 0
-                                else:
-                                    count = self.get_table_conut(
-                                        table_name, db_name
-                                    )  # 获得表的总条数
-                                    if count >= 5000000:
-                                        check_result.warning = (
-                                            alert
-                                            + "大于500万条，请在业务低谷期创建索引"
-                                        )
-                                        check_result.warning_count += 1
-                                        result = ReviewResult(
-                                            id=line,
-                                            errlevel=1,
-                                            stagestatus="大表创建索引",
-                                            errormessage="大于500万条，请在业务低谷期创建索引！",
-                                            affected_rows=count,
-                                            sql=check_sql,
-                                        )
-                            if count < 5000000:
-                                # 检测通过
-                                affected_all_row_method = [
+                            if is_create_index and m_back is None:
+                                check_result.warning = "创建索引请加background:true"
+                                check_result.warning_count += 1
+                                result = ReviewResult(
+                                    id=line,
+                                    errlevel=2,
+                                    stagestatus="后台创建索引",
+                                    errormessage="创建索引没有加 background:true"
+                                    + alert,
+                                    sql=check_sql,
+                                )
+                            else:
+                                affected_all_row_method = (
                                     "drop",
                                     "dropIndex",
                                     "dropIndexes",
                                     "createIndex",
                                     "createIndexes",
                                     "ensureIndex",
-                                ]
-                                if methodStr not in affected_all_row_method:
-                                    count = 0
-                                else:
-                                    count = self.get_table_conut(
-                                        table_name, db_name
-                                    )  # 获得表的总条数
-                                result = ReviewResult(
-                                    id=line,
-                                    errlevel=0,
-                                    stagestatus="Audit completed",
-                                    errormessage="检测通过",
-                                    affected_rows=count,
-                                    sql=check_sql,
-                                    execute_time=0,
                                 )
+                                affected_rows_estimated = False
+                                if methodStr in affected_all_row_method and is_in:
+                                    estimated_count = self.get_table_estimated_count(
+                                        table_name, db_name
+                                    )
+                                    if (
+                                        estimated_count is not None
+                                        and estimated_count > 1000000
+                                    ):
+                                        count = estimated_count
+                                        affected_rows_estimated = True
+                                    else:
+                                        try:
+                                            count = self.get_table_count(
+                                                table_name, db_name
+                                            )
+                                        except Exception:
+                                            logger.warning(
+                                                "mongodb统计审核影响行数失败",
+                                                exc_info=True,
+                                            )
+                                            result = ReviewResult(
+                                                id=line,
+                                                errlevel=2,
+                                                stagestatus="影响行数统计失败",
+                                                errormessage="无法获取精确影响行数，请重试！",
+                                                sql=check_sql,
+                                            )
+                                            check_result.rows += [result]
+                                            line += 1
+                                            continue
+                                count_notice = (
+                                    " 影响行数为预估值，需人工审批。"
+                                    if affected_rows_estimated
+                                    else ""
+                                )
+                                if is_create_index and count >= 5000000:
+                                    check_result.warning = (
+                                        alert + "大于500万条，请在业务低谷期创建索引"
+                                    )
+                                    result = ReviewResult(
+                                        id=line,
+                                        errlevel=1,
+                                        stagestatus="大表创建索引",
+                                        errormessage="大于500万条，请在业务低谷期创建索引！"
+                                        + count_notice,
+                                        affected_rows=count,
+                                        affected_rows_estimated=affected_rows_estimated,
+                                        sql=check_sql,
+                                    )
+                                else:
+                                    result = ReviewResult(
+                                        id=line,
+                                        errlevel=0,
+                                        stagestatus="Audit completed",
+                                        errormessage="检测通过" + count_notice,
+                                        affected_rows=count,
+                                        affected_rows_estimated=affected_rows_estimated,
+                                        sql=check_sql,
+                                        execute_time=0,
+                                    )
                             if real_row_count:
                                 if methodStr == "insertOne":
                                     count = 1

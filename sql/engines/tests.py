@@ -1148,12 +1148,16 @@ class MongoTest(TestCase):
         self.assertEqual(columns, ["mongodballdata", "_id", "title", "tags", "likes"])
         self.assertEqual(rows[0], rerows)
 
-    @patch("sql.engines.mongo.MongoEngine.get_table_conut")
+    @patch("sql.engines.mongo.MongoEngine.get_table_count")
+    @patch("sql.engines.mongo.MongoEngine.get_table_estimated_count")
     @patch("sql.engines.mongo.MongoEngine.get_all_tables")
-    def test_execute_check(self, mock_get_all_tables, mock_get_table_conut):
+    def test_execute_check(
+        self, mock_get_all_tables, mock_get_estimated_count, mock_get_table_count
+    ):
         sql = """db.job.createIndex({"skuId":1},{background:true});"""
         mock_get_all_tables.return_value.rows = "job"
-        mock_get_table_conut.return_value = 1000
+        mock_get_estimated_count.return_value = 900
+        mock_get_table_count.return_value = 1000
         row = ReviewResult(
             id=1,
             errlevel=0,
@@ -1167,6 +1171,9 @@ class MongoTest(TestCase):
         self.assertEqual(
             check_result.rows[0].__dict__["errormessage"], row.__dict__["errormessage"]
         )
+        self.assertEqual(check_result.rows[0].affected_rows, row.affected_rows)
+        mock_get_estimated_count.assert_called_once_with("job", "some_db")
+        mock_get_table_count.assert_called_once_with("job", "some_db")
 
     @patch("sql.engines.mongo.MongoEngine.get_all_tables")
     def test_execute_check_include_dot(self, mock_get_all_tables):
