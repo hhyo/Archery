@@ -71,6 +71,11 @@ Manual installation
 ===============
 [Deployment guide](https://github.com/hhyo/archery/wiki/manual)
 
+### ClickHouse engine upgrade notes
+- The ClickHouse engine now uses the HTTP protocol (`clickhouse-connect`). The instance **port must be the ClickHouse HTTP(S) port** (default `8123`, or `8443` for HTTPS), no longer the native TCP port `9000`.
+- Update existing ClickHouse instances configured with port `9000` to their HTTP(S) port. When SSL is enabled use the per-instance HTTPS port; SSH tunnels forward to that instance port.
+- `clickhouse-connect` is pinned to `>=1.14.0,<2.0.0`. Run `pip install -r requirements.txt` after upgrading; `clickhouse-driver` is no longer required.
+
 Running tests
 ===============
 ```
@@ -108,7 +113,7 @@ Dependencies
 - MongoDB connector: [pymongo](https://github.com/mongodb/mongo-python-driver) (requires MongoDB 4.4 or newer)
 - Phoenix connector: [phoenixdb](https://github.com/lalinsky/python-phoenixdb)
 - ODPS connector: [pyodps](https://github.com/aliyun/aliyun-odps-python-sdk)
-- ClickHouse connector: [clickhouse-driver](https://github.com/mymarilyn/clickhouse-driver)
+- ClickHouse connector: [clickhouse-connect](https://github.com/ClickHouse/clickhouse-connect)
 - TDengine connector: [tdengine-driver](https://github.com/taosdata/taos-connector-python)
 - MQTT connector: [paho-mqtt](https://github.com/eclipse/paho.mqtt.python)
 - RabbitMQ connector: [pika](https://github.com/pika/pika)

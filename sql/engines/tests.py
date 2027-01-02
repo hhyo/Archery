@@ -1512,8 +1512,7 @@ class TestClickHouse(TestCase):
         table_engine = new_engine.get_table_engine(table_name)
         self.assertDictEqual(table_engine, {"status": 1, "engine": "MergeTree"})
 
-    @patch("clickhouse_driver.connect")
-    def test_engine_base_info(self, _conn):
+    def test_engine_base_info(self):
         new_engine = ClickHouseEngine(instance=self.ins1)
         self.assertEqual(new_engine.name, "ClickHouse")
         self.assertEqual(new_engine.info, "ClickHouse engine")
@@ -1718,18 +1717,17 @@ class TestClickHouse(TestCase):
         check_result = new_engine.filter_sql(sql=sql_without_limit, limit_num=1)
         self.assertEqual(check_result, "show create table usertable;")
 
-    @patch("clickhouse_driver.connect.cursor.execute")
-    @patch("clickhouse_driver.connect.cursor")
-    @patch("clickhouse_driver.connect")
-    def test_execute(self, _connect, _cursor, _execute):
+    @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+    def test_execute(self, mock_get_client):
         new_engine = ClickHouseEngine(instance=self.ins1)
-        execute_result = new_engine.execute(self.wf)
+        execute_result = new_engine.execute(
+            db_name="some_db", sql="insert into tb_test values('test');"
+        )
         self.assertIsInstance(execute_result, ResultSet)
+        mock_get_client.return_value.command.assert_called_once()
 
-    @patch("clickhouse_driver.connect.cursor.execute")
-    @patch("clickhouse_driver.connect.cursor")
-    @patch("clickhouse_driver.connect")
-    def test_execute_workflow_success(self, _conn, _cursor, _execute):
+    @patch("sql.engines.clickhouse.clickhouse_connect.get_client")
+    def test_execute_workflow_success(self, mock_get_client):
         sql = "insert into tb_test values('test')"
         row = ReviewResult(
             id=1,
