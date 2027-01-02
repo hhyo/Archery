@@ -539,6 +539,49 @@ class TestOfflineDownload(TestCase):
         updated_workflow = SqlWorkflow.objects.get(id=self.workflow.id)
         self.assertEqual(updated_workflow.file_name, "test_file.zip")
 
+    def test_mongo_aggregate_export_checks_current_row_limit(self):
+        Config.objects.filter(item="max_export_rows").update(value="2")
+        self.instance.db_type = "mongo"
+        self.instance.save()
+        self.workflow.instance = self.instance
+        self.workflow.export_format = "json"
+        self.workflow.save()
+        self.sql_content.sql_content = (
+            "db.test.aggregate([{'$group':{'_id':'$name','total':{'$sum':1}}}])"
+        )
+        self.sql_content.save()
+
+        for count in (3, 2):
+            with self.subTest(count=count):
+                engine = MongoEngine(instance=self.instance)
+                connection = MagicMock()
+                collection = connection["test_db"]["test"]
+                collection.aggregate.return_value = [
+                    {"_id": str(i), "total": 1} for i in range(count)
+                ]
+                engine.get_connection = MagicMock(return_value=connection)
+                engine.close = MagicMock()
+                storage = MagicMock()
+                captured = self._capture_zip_save(storage)
+                old_file_name = self.workflow.file_name
+                with patch(
+                    "sql.offlinedownload.get_engine", return_value=engine
+                ), patch("sql.offlinedownload.DynamicStorage", return_value=storage):
+                    result = OffLineDownLoad().execute_offline_download(self.workflow)
+                pipeline = collection.aggregate.call_args.args[0]
+                self.assertEqual(pipeline[-1], {"$limit": 3})
+                self.workflow.refresh_from_db()
+                if count > 2:
+                    self.assertIsNotNone(result.error)
+                    self.assertIn("超过阈值", str(result.error))
+                    storage.save.assert_not_called()
+                    self.assertEqual(self.workflow.file_name, old_file_name)
+                else:
+                    self.assertIsNone(result.error)
+                    self.assertEqual(result.rows[0].affected_rows, 2)
+                    self.assertEqual(len(json.loads(captured["content"])), 2)
+                    storage.save.assert_called_once()
+
     @patch("sql.offlinedownload.get_engine")
     @patch("sql.offlinedownload.DynamicStorage")
     def test_execute_offline_download_error(self, mock_storage, mock_get_engine):
