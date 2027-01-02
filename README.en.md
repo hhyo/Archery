@@ -46,7 +46,7 @@ Features
 | RabbitMQ   | × | ×  | √  | × | × | × | × | × | × | × |
 
 
-The interface is available in Simplified Chinese and English. English was added after v1.14.0, so it is on the master branch and will be in the next release. Choose a language on the login page or in the navigation bar, then select Apply. See [Interface language preference](docs/language-preference.rst).
+The interface is available in Simplified Chinese and English as of v1.15.0. Choose a language on the login page or in the navigation bar, then select Apply. See [Interface language preference](docs/language-preference.rst).
 
 > The documentation site and wiki linked below are mostly in Chinese.
 
@@ -58,6 +58,11 @@ Quick start
 | Username | Password |
 | --- | --- |
 | archer | archer |
+
+### Version requirements
+- Starting with v1.15.0, Archery's own metadata database requires MySQL 8.0.11 or later. This does not change the supported versions of managed MySQL instances.
+- Managed MongoDB instances require 4.4 or later; manual installations require Python 3.11 or later (3.11/3.12 recommended).
+- Existing MySQL 5.7 metadata deployments must read the [upgrade guide](docs/upgrade-v1.15.0.md) before updating; do not simply change the database image while keeping the old data directory.
 
 ### Docker
 See https://github.com/hhyo/archery/wiki/docker

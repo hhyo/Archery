@@ -56,6 +56,11 @@
 | --- | --- |
 | archer | archer |
 
+### 版本要求
+- v1.15.0 起，Archery 自身的元数据库要求 MySQL 8.0.11 或更高版本；这不限制被管理的 MySQL 业务实例版本。
+- MongoDB 实例要求 4.4 或更高版本；手动安装要求 Python 3.11 或更高版本（推荐 3.11/3.12）。
+- 使用 MySQL 5.7 元数据库的现有部署请先阅读[升级说明](docs/upgrade-v1.15.0.md)，不要直接更换旧数据目录对应的数据库镜像。
+
 ### Docker
 参考 https://github.com/hhyo/archery/wiki/docker 
 
