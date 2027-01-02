@@ -6,6 +6,7 @@ from unittest.mock import patch, MagicMock
 from bson.objectid import ObjectId
 from bson.int64 import Int64
 from bson.regex import Regex
+from bson.timestamp import Timestamp
 
 from sql.engines.mongo import MongoEngine, JsonDecoder, mongo_error
 from sql.engines.models import ResultSet
@@ -78,6 +79,23 @@ class TestJsonDecoder:
 
     def test_decode_empty_array(self):
         assert self.de.decode("[]") == []
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('{\n    "id":1,\n    name:"ceshi",\n}', {"id": 1, "name": "ceshi"}),
+            ("[1,2,]", [1, 2]),
+            ("{'a':{'b':2,},'c':[1,{'d':3,},],}", {"a": {"b": 2}, "c": [1, {"d": 3}]}),
+        ],
+    )
+    def test_decode_trailing_comma(self, text, expected):
+        """尾随逗号不应丢弃已解析的内容"""
+        assert self.de.decode(text) == expected
+
+    @pytest.mark.parametrize("text", ["{,}", "[,]", "{'a':1,,}", "[1,,]"])
+    def test_decode_extra_comma(self, text):
+        with pytest.raises(Exception):
+            self.de.decode(text)
 
     def test_decode_none_when_empty_string(self):
         assert self.de.decode("") is None
@@ -301,7 +319,37 @@ class TestExecuteShellSql:
         )
         assert success is True
         assert affected == 3
-        mock_coll.update_many.assert_called_once()
+        # multi 只用于选择方法，pymongo 不接受该参数
+        mock_coll.update_many.assert_called_once_with({"a": 1}, {"$set": {"b": 2}})
+
+    def test_update_with_multi_keeps_other_options(self, mongo_engine):
+        mock_coll = self._mock_collection(mongo_engine)
+        mock_coll.update_many.return_value = MagicMock(
+            acknowledged=True, matched_count=0, modified_count=0
+        )
+
+        success, _, _ = mongo_engine._execute_shell_sql(
+            "db.test.update({'a':1},{'$set':{'b':2}},{'upsert':true,'multi':true})",
+            "test_db",
+        )
+        assert success is True
+        mock_coll.update_many.assert_called_once_with(
+            {"a": 1}, {"$set": {"b": 2}}, upsert=True
+        )
+
+    def test_update_with_multi_false(self, mongo_engine):
+        mock_coll = self._mock_collection(mongo_engine)
+        mock_coll.update_one.return_value = MagicMock(
+            acknowledged=True, matched_count=1, modified_count=1
+        )
+
+        success, _, affected = mongo_engine._execute_shell_sql(
+            "db.test.update({'a':1},{'$set':{'b':2}},{'multi':false})", "test_db"
+        )
+        assert success is True
+        assert affected == 1
+        mock_coll.update_one.assert_called_once_with({"a": 1}, {"$set": {"b": 2}})
+        mock_coll.update_many.assert_not_called()
 
     def test_update_without_multi(self, mongo_engine):
         mock_coll = self._mock_collection(mongo_engine)
@@ -357,6 +405,18 @@ class TestExecuteShellSql:
         )
         assert success is True
         assert affected == 5
+
+    def test_deleteMany_trailing_comma_keeps_filter(self, mongo_engine):
+        mock_coll = self._mock_collection(mongo_engine)
+        mock_coll.delete_many.return_value = MagicMock(
+            acknowledged=True, deleted_count=1
+        )
+
+        success, _, _ = mongo_engine._execute_shell_sql(
+            "db.test.deleteMany({'a':1,})", "test_db"
+        )
+        assert success is True
+        mock_coll.delete_many.assert_called_once_with({"a": 1})
 
     def test_remove_justOne(self, mongo_engine):
         mock_coll = self._mock_collection(mongo_engine)
@@ -490,6 +550,23 @@ class TestExecuteShellSql:
         assert json.loads(result)["ok"] == 1
         mock_db.command.assert_called_once_with("convertToCapped", "test", size=1024)
         assert mock_conn.__getitem__.called
+
+    def test_convertToCapped_on_replica_set(self, mongo_engine):
+        """副本集的返回中带有无法序列化为 JSON 的 Timestamp"""
+        _, mock_db, _ = _mock_collection(mongo_engine)
+        cluster_time = Timestamp(1767225600, 1)
+        mock_db.command.return_value = {
+            "ok": 1.0,
+            "$clusterTime": {"clusterTime": cluster_time},
+            "operationTime": cluster_time,
+        }
+
+        success, result, affected = mongo_engine._execute_shell_sql(
+            "db.test.convertToCapped({'size':1024})", "test_db"
+        )
+        assert success is True
+        assert affected == 0
+        assert json.loads(result) == {"ok": 1}
 
     def test_convertToCapped_with_numeric_size(self, mongo_engine):
         _, mock_db, _ = _mock_collection(mongo_engine)
@@ -827,6 +904,107 @@ class TestExecuteCheck:
         assert result.error_count == 1
         assert result.rows[0].stagestatus == "后台创建索引"
 
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "db.test.createIndex({'name':1},{background:true});",
+            "db.test.createIndexes([{'key':{'name':1},background:true}]);",
+            "db.test.ensureIndex({'name':1},{background:true});",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "estimated_count, exact_count, errlevel",
+        [
+            (4999999, 6000000, 0),
+            (5000000, 100, 1),
+            (6000000, 5500000, 1),
+            (None, 5000000, 1),
+        ],
+    )
+    @patch("sql.engines.mongo.SysConfig")
+    @patch.object(MongoEngine, "get_all_tables")
+    def test_execute_check_index_count(
+        self,
+        mock_get_tables,
+        mock_sys_config,
+        mongo_engine,
+        estimated_count,
+        exact_count,
+        errlevel,
+        sql,
+    ):
+        mock_get_tables.return_value = MagicMock(rows=["test"])
+        mock_sys_config.return_value.get.return_value = False
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        if estimated_count is None:
+            mock_coll.estimated_document_count.side_effect = Exception("fail")
+        else:
+            mock_coll.estimated_document_count.return_value = estimated_count
+        mock_coll.count_documents.return_value = exact_count
+
+        result = mongo_engine.execute_check(db_name="test_db", sql=sql)
+
+        assert result.error_count == 0
+        assert result.warning_count == errlevel
+        assert result.rows[0].errlevel == errlevel
+        assert result.rows[0].affected_rows == exact_count
+        if errlevel:
+            assert result.rows[0].stagestatus == "大表创建索引"
+        else:
+            assert result.rows[0].stagestatus == "Audit completed"
+        mock_coll.estimated_document_count.assert_called_once_with()
+        mock_coll.count_documents.assert_called_once_with({})
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "db.test.drop();",
+            "db.test.dropIndex('name_1');",
+            "db.test.dropIndexes();",
+        ],
+    )
+    @patch("sql.engines.mongo.SysConfig")
+    @patch.object(MongoEngine, "get_all_tables")
+    def test_execute_check_drop_exact_count(
+        self, mock_get_tables, mock_sys_config, mongo_engine, sql
+    ):
+        mock_get_tables.return_value = MagicMock(rows=["test"])
+        mock_sys_config.return_value.get.return_value = False
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        mock_coll.count_documents.return_value = 6000000
+
+        result = mongo_engine.execute_check(db_name="test_db", sql=sql)
+
+        assert result.error_count == 0
+        assert result.warning_count == 0
+        assert result.rows[0].affected_rows == 6000000
+        mock_coll.count_documents.assert_called_once_with({})
+        mock_coll.estimated_document_count.assert_not_called()
+
+    @patch("sql.engines.mongo.SysConfig")
+    @patch.object(MongoEngine, "get_all_tables")
+    def test_execute_check_count_failure(
+        self, mock_get_tables, mock_sys_config, mongo_engine
+    ):
+        mock_get_tables.return_value = MagicMock(rows=["test"])
+        mock_sys_config.return_value.get.return_value = False
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        mock_coll.estimated_document_count.return_value = 100
+        mock_coll.count_documents.side_effect = Exception("fail")
+
+        result = mongo_engine.execute_check(
+            db_name="test_db", sql="db.test.createIndex({'name':1},{background:true});"
+        )
+
+        assert result.error_count == 1
+        assert result.rows[0].errlevel == 2
+        assert result.rows[0].stagestatus == "影响行数统计失败"
+        mock_coll.estimated_document_count.assert_called_once_with()
+        mock_coll.count_documents.assert_called_once_with({})
+
     @patch("sql.engines.mongo.SysConfig")
     @patch.object(MongoEngine, "get_all_tables")
     def test_execute_check_syntax_error(
@@ -935,23 +1113,41 @@ class TestGetAllTables:
 
 class TestGetTableCount:
     def test_get_table_count(self, mongo_engine):
-        mock_conn = MagicMock()
-        mock_db = MagicMock()
-        mock_coll = MagicMock()
+        _, _, mock_coll = _mock_collection(mongo_engine)
         mock_coll.count_documents.return_value = 100
-        mock_db.__getitem__ = MagicMock(return_value=mock_coll)
-        mock_conn.__getitem__ = MagicMock(return_value=mock_db)
-        mongo_engine.get_connection = MagicMock(return_value=mock_conn)
         mongo_engine.get_slave = MagicMock(return_value=True)
 
-        count = mongo_engine.get_table_conut("test", "test_db")
+        count = mongo_engine.get_table_count("test", "test_db")
+
         assert count == 100
+        mock_coll.count_documents.assert_called_once_with({})
+        mock_coll.estimated_document_count.assert_not_called()
+        mongo_engine.get_slave.assert_called_once_with()
 
     def test_get_table_count_exception(self, mongo_engine):
         mongo_engine.get_slave = MagicMock(return_value=True)
         mongo_engine.get_connection = MagicMock(side_effect=Exception("fail"))
-        count = mongo_engine.get_table_conut("test", "test_db")
-        assert count == 0
+
+        with pytest.raises(Exception, match="fail"):
+            mongo_engine.get_table_count("test", "test_db")
+
+    def test_get_table_estimated_count(self, mongo_engine):
+        _, _, mock_coll = _mock_collection(mongo_engine)
+        mock_coll.estimated_document_count.return_value = 6000000
+        mongo_engine.get_slave = MagicMock(return_value=True)
+
+        count = mongo_engine.get_table_estimated_count("test", "test_db")
+
+        assert count == 6000000
+        mock_coll.estimated_document_count.assert_called_once_with()
+        mock_coll.count_documents.assert_not_called()
+        mongo_engine.get_slave.assert_called_once_with()
+
+    def test_get_table_estimated_count_exception(self, mongo_engine):
+        mongo_engine.get_slave = MagicMock(return_value=True)
+        mongo_engine.get_connection = MagicMock(side_effect=Exception("fail"))
+
+        assert mongo_engine.get_table_estimated_count("test", "test_db") is None
 
 
 class TestGetAllColumnsByTb:
@@ -1276,6 +1472,20 @@ class TestQuery:
             filter={"a": 1}, projection={"name": 1}, sort=[("name", 1)], limit=5, skip=2
         )
         mongo_engine.close.assert_not_called()
+
+    def test_query_find_trailing_comma_keeps_filter(self, mongo_engine):
+        _, _, mock_coll = self._mock_query_collection(mongo_engine)
+        mock_coll.find.return_value = [{"id": 1, "name": "ceshi"}]
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql='db.t1.find({\n    "id":1,\n    name:"ceshi",\n}, {name:1})',
+            limit_num=10,
+        )
+        assert result.error is None
+        mock_coll.find.assert_called_once_with(
+            filter={"id": 1, "name": "ceshi"}, projection={"name": 1}, limit=10
+        )
 
     def test_query_explain_filters_server_info_and_ok(self, mongo_engine):
         _, _, mock_coll = self._mock_query_collection(mongo_engine)

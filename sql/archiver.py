@@ -12,6 +12,8 @@ import re
 import traceback
 import time
 
+from django.utils.translation import gettext as _
+
 import simplejson as json
 from django.conf import settings
 from django.contrib.auth.decorators import permission_required
@@ -20,7 +22,6 @@ from django.db.models import Q, Value as V, TextField
 from django.db.models.functions import Concat
 from django.http import HttpResponse, JsonResponse, HttpResponseRedirect
 from django.shortcuts import render
-from django.urls import reverse
 from django_q.tasks import async_task
 
 from common.utils.const import WorkflowStatus, WorkflowType, WorkflowAction
@@ -30,7 +31,7 @@ from sql.engines import get_engine
 from sql.notify import notify_for_audit
 from sql.plugins.pt_archiver import PtArchiver
 from sql.utils.resource_group import user_instances, user_groups
-from sql.models import ArchiveConfig, ArchiveLog, Instance, ResourceGroup
+from sql.models import ArchiveConfig, ArchiveLog, Instance, ResourceGroup, WorkflowAudit
 from sql.utils.workflow_audit import get_auditor, AuditException, Audit
 
 logger = logging.getLogger("default")
@@ -105,6 +106,15 @@ def archive_list(request):
 
     # QuerySet 序列化
     rows = [row for row in lists]
+    audit_by_workflow_id = {
+        audit.workflow_id: audit.audit_id
+        for audit in WorkflowAudit.objects.filter(
+            workflow_type=WorkflowType.ARCHIVE,
+            workflow_id__in=[row["id"] for row in rows],
+        )
+    }
+    for row in rows:
+        row["audit_id"] = audit_by_workflow_id.get(row["id"])
 
     result = {"total": count, "rows": rows}
     # 返回查询结果
@@ -147,10 +157,10 @@ def archive_apply(request):
         )
         or no_delete is None
     ):
-        return JsonResponse({"status": 1, "msg": "请填写完整！", "data": {}})
+        return JsonResponse({"status": 1, "msg": _("请填写完整！"), "data": {}})
     if mode == "dest" and not all([dest_instance_name, dest_db_name, dest_table_name]):
         return JsonResponse(
-            {"status": 1, "msg": "归档到实例时目标实例信息必选！", "data": {}}
+            {"status": 1, "msg": _("归档到实例时目标实例信息必选！"), "data": {}}
         )
 
     # 获取源实例信息
@@ -159,7 +169,9 @@ def archive_apply(request):
             instance_name=src_instance_name
         )
     except Instance.DoesNotExist:
-        return JsonResponse({"status": 1, "msg": "你所在组未关联该实例！", "data": {}})
+        return JsonResponse(
+            {"status": 1, "msg": _("你所在组未关联该实例！"), "data": {}}
+        )
 
     # 获取目标实例信息
     if mode == "dest":
@@ -169,7 +181,7 @@ def archive_apply(request):
             )
         except Instance.DoesNotExist:
             return JsonResponse(
-                {"status": 1, "msg": "你所在组未关联该实例！", "data": {}}
+                {"status": 1, "msg": _("你所在组未关联该实例！"), "data": {}}
             )
     else:
         d_ins = None
@@ -207,9 +219,9 @@ def archive_apply(request):
         try:
             audit_handler.create_audit()
         except AuditException as e:
-            logger.error(f"新建审批流失败: {str(e)}")
+            logger.info("新建审批流失败, reason=%s", e)
             return JsonResponse(
-                {"status": 1, "msg": "新建审批流失败, 请联系管理员", "data": {}}
+                {"status": 1, "msg": _("新建审批流失败, 请联系管理员"), "data": {}}
             )
         audit_handler.workflow.status = audit_handler.audit.current_status
         if audit_handler.audit.current_status == WorkflowStatus.PASSED:
@@ -249,7 +261,12 @@ def archive_audit(request):
         return render(
             request,
             "error.html",
-            {"errMsg": f"数据错误, 不允许的操作, 请检查 audit_status, error: {str(e)}"},
+            {
+                "errMsg": _(
+                    "数据错误, 不允许的操作, 请检查 audit_status, error: %(error)s"
+                )
+                % {"error": str(e)}
+            },
         )
     audit_remark = request.POST.get("audit_remark")
 
@@ -258,7 +275,7 @@ def archive_audit(request):
     try:
         archive_workflow = ArchiveConfig.objects.get(id=archive_id)
     except ArchiveConfig.DoesNotExist:
-        return render(request, "error.html", {"errMsg": "工单不存在"})
+        return render(request, "error.html", {"errMsg": _("工单不存在")})
 
     resource_group = archive_workflow.resource_group
     auditor = get_auditor(workflow=archive_workflow, resource_group=resource_group)
@@ -270,7 +287,11 @@ def archive_audit(request):
                 audit_status, request.user, audit_remark
             )
         except AuditException as e:
-            return render(request, "error.html", {"errMsg": f"审核失败: {str(e)}"})
+            return render(
+                request,
+                "error.html",
+                {"errMsg": _("审核失败: %(error)s") % {"error": e}},
+            )
         auditor.workflow.status = auditor.audit.current_status
         if auditor.audit.current_status == WorkflowStatus.PASSED:
             auditor.workflow.state = True
@@ -283,7 +304,7 @@ def archive_audit(request):
         task_name=f"archive-audit-{archive_id}",
     )
 
-    return HttpResponseRedirect(reverse("sql:archive_detail", args=(archive_id,)))
+    return HttpResponseRedirect(f"/workflow/{auditor.audit.audit_id}/")
 
 
 def add_archive_task(archive_ids=None):
@@ -490,6 +511,7 @@ def archive_log(request):
     count = archive_logs.count()
     lists = archive_logs.order_by("-id")[offset:limit].values(
         "cmd",
+        "statistics",
         "info",
         "condition",
         "mode",

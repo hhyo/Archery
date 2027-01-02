@@ -1,3 +1,4 @@
+from django.utils.translation import gettext as _, pgettext_lazy
 import datetime
 import logging
 import traceback
@@ -26,9 +27,9 @@ from sql.models import (
 from sql.notify import notify_for_audit, notify_for_execute
 from sql.query_privileges import _query_apply_audit_call_back
 from sql.utils.resource_group import user_groups
-from sql.utils.sql_review import can_cancel, can_execute, on_correct_time_period
+from sql.utils.sql_review import can_cancel, on_correct_time_period
 from sql.utils.tasks import del_schedule
-from sql.utils.workflow_audit import Audit, get_auditor, AuditException
+from sql.utils.workflow_audit import Audit, AuditV2, get_auditor, AuditException
 from .filters import WorkflowFilter, WorkflowAuditFilter
 from .pagination import CustomizedPagination
 from .serializers import (
@@ -51,10 +52,10 @@ class ExecuteCheck(views.APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @extend_schema(
-        summary="SQL检查",
+        summary=pgettext_lazy("API documentation", "SQL检查"),
         request=ExecuteCheckSerializer,
         responses={200: ExecuteCheckResultSerializer},
-        description="对提供的SQL进行语法检查",
+        description=pgettext_lazy("API documentation", "对提供的SQL进行语法检查"),
     )
     @method_decorator(permission_required("sql.sql_submit", raise_exception=True))
     def post(self, request):
@@ -64,11 +65,12 @@ class ExecuteCheck(views.APIView):
         instance = serializer.get_instance()
         # 交给engine进行检测
         try:
-            db_name = request.data["db_name"]
+            db_name = serializer.validated_data.get("db_name", "")
             check_engine = get_engine(instance=instance)
             db_name = check_engine.escape_string(db_name)
             check_result = check_engine.execute_check(
-                db_name=db_name, sql=request.data["full_sql"].strip()
+                db_name=db_name,
+                sql=serializer.validated_data["full_sql"].strip(),
             )
         except Exception as e:
             raise serializers.ValidationError({"errors": f"{e}"})
@@ -101,12 +103,12 @@ class WorkflowList(generics.ListAPIView):
         elif user.has_perm("sql.sql_review") or user.has_perm(
             "sql.sql_execute_for_resource_group"
         ):
-            filter_dict["group_id__in"] = [
+            filter_dict["workflow__group_id__in"] = [
                 group.group_id for group in user_groups(user)
             ]
         # 其他人只能查看自己提交的工单
         else:
-            filter_dict["engineer"] = user.username
+            filter_dict["workflow__engineer"] = user.username
         return (
             SqlWorkflowContent.objects.filter(**filter_dict)
             .select_related("workflow")
@@ -114,10 +116,12 @@ class WorkflowList(generics.ListAPIView):
         )
 
     @extend_schema(
-        summary="SQL上线工单清单",
+        summary=pgettext_lazy("API documentation", "SQL上线工单清单"),
         request=WorkflowContentSerializer,
         responses={200: WorkflowContentSerializer},
-        description="列出所有SQL上线工单（过滤，分页）",
+        description=pgettext_lazy(
+            "API documentation", "列出所有SQL上线工单（过滤，分页）"
+        ),
     )
     def get(self, request):
         workflows = self.filter_queryset(self.get_queryset())
@@ -127,10 +131,10 @@ class WorkflowList(generics.ListAPIView):
         return self.get_paginated_response(data)
 
     @extend_schema(
-        summary="提交SQL上线工单",
+        summary=pgettext_lazy("API documentation", "提交SQL上线工单"),
         request=WorkflowContentSerializer,
         responses={201: WorkflowContentSerializer},
-        description="提交一条SQL上线工单",
+        description=pgettext_lazy("API documentation", "提交一条SQL上线工单"),
     )
     @method_decorator(permission_required("sql.sql_submit", raise_exception=True))
     def post(self, request):
@@ -179,10 +183,12 @@ class WorkflowAuditList(generics.ListAPIView):
         return Response({"detail": "方法 “GET” 不被允许。"})
 
     @extend_schema(
-        summary="待审核清单",
+        summary=pgettext_lazy("API documentation", "待审核清单"),
         request=WorkflowAuditSerializer,
         responses={200: WorkflowAuditListSerializer},
-        description="列出指定用户待审核清单（过滤，分页）",
+        description=pgettext_lazy(
+            "API documentation", "列出指定用户待审核清单（过滤，分页）"
+        ),
     )
     def post(self, request):
         # 参数验证
@@ -219,9 +225,9 @@ class AuditWorkflow(views.APIView):
     """
 
     @extend_schema(
-        summary="审核工单",
+        summary=pgettext_lazy("API documentation", "审核工单"),
         request=AuditWorkflowSerializer,
-        description="审核一条工单（通过或终止）",
+        description=pgettext_lazy("API documentation", "审核一条工单（通过或终止）"),
     )
     def post(self, request):
         # 参数验证
@@ -243,13 +249,13 @@ class AuditWorkflow(views.APIView):
         elif serializer.data["audit_type"] == "cancel":
             notify_config_key = "Cancel"
             success_message = "canceled"
-            if auditor.workflow.engineer == serializer.data["engineer"]:
+            if auditor.audit.create_user == serializer.data["engineer"]:
                 action = WorkflowAction.ABORT
             else:
-                raise serializers.ValidationError({"errors": "用户无权操作此工单"})
+                raise serializers.ValidationError({"errors": _("用户无权操作此工单")})
         else:
             raise serializers.ValidationError(
-                {"errors": "audit_type 只能是 pass 或 cancel"}
+                {"errors": _("audit_type 只能是 pass 或 cancel")}
             )
 
         try:
@@ -257,7 +263,9 @@ class AuditWorkflow(views.APIView):
                 action, user, serializer.data["audit_remark"]
             )
         except AuditException as e:
-            raise serializers.ValidationError({"errors": f"操作失败, {str(e)}"})
+            raise serializers.ValidationError(
+                {"errors": _("操作失败, %(error)s") % {"error": e}}
+            )
 
         # 最后处置一下原本工单的状态
         if auditor.workflow_type == WorkflowType.QUERY:
@@ -309,9 +317,9 @@ class ExecuteWorkflow(views.APIView):
     """
 
     @extend_schema(
-        summary="执行工单",
+        summary=pgettext_lazy("API documentation", "执行工单"),
         request=ExecuteWorkflowSerializer,
-        description="执行一条工单",
+        description=pgettext_lazy("API documentation", "执行一条工单"),
     )
     def post(self, request):
         # 参数验证
@@ -328,20 +336,17 @@ class ExecuteWorkflow(views.APIView):
             engineer = request.data["engineer"]
             user = Users.objects.get(username=engineer)
 
-            # 校验多个权限
-            if not (
-                user.has_perm("sql.sql_execute")
-                or user.has_perm("sql.sql_execute_for_resource_group")
-            ):
-                raise serializers.ValidationError({"errors": "你无权执行当前工单！"})
-
-            if can_execute(user, workflow_id) is False:
-                raise serializers.ValidationError({"errors": "你无权执行当前工单！"})
+            workflow = SqlWorkflow.objects.get(pk=workflow_id)
+            audit_handler = AuditV2(workflow=workflow)
+            if not audit_handler.can_execute(user):
+                raise serializers.ValidationError({"errors": _("你无权执行当前工单！")})
 
             if on_correct_time_period(workflow_id) is False:
                 raise serializers.ValidationError(
                     {
-                        "errors": "不在可执行时间范围内，如果需要修改执行时间请重新提交工单!"
+                        "errors": _(
+                            "不在可执行时间范围内，如果需要修改执行时间请重新提交工单!"
+                        )
                     }
                 )
 
@@ -353,10 +358,10 @@ class ExecuteWorkflow(views.APIView):
 
             # 交由系统执行
             if mode == "auto":
-                # 修改工单状态为排队中
-                SqlWorkflow(id=workflow_id, status="workflow_queuing").save(
-                    update_fields=["status"]
-                )
+                # 修改工单状态为排队中, 并清空上次执行的完成时间
+                SqlWorkflow(
+                    id=workflow_id, status="workflow_queuing", finish_time=None
+                ).save(update_fields=["status", "finish_time"])
                 # 删除定时执行任务
                 schedule_name = f"sqlreview-timing-{workflow_id}"
                 del_schedule(schedule_name)
@@ -416,7 +421,7 @@ class ExecuteWorkflow(views.APIView):
                 task_name=f"archive-{workflow_id}",
             )
 
-        return Response({"msg": "开始执行，执行结果请到工单详情页查看"})
+        return Response({"msg": _("开始执行，执行结果请到工单详情页查看")})
 
 
 class WorkflowLogList(generics.ListAPIView):
@@ -433,10 +438,10 @@ class WorkflowLogList(generics.ListAPIView):
         return Response({"detail": "方法 “GET” 不被允许。"})
 
     @extend_schema(
-        summary="工单日志",
+        summary=pgettext_lazy("API documentation", "工单日志"),
         request=WorkflowLogSerializer,
         responses={200: WorkflowLogListSerializer},
-        description="获取某个工单的日志（分页）",
+        description=pgettext_lazy("API documentation", "获取某个工单的日志（分页）"),
     )
     def post(self, request):
         # 参数验证

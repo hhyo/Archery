@@ -13,6 +13,8 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](http://github.com/hhyo/archery/blob/master/LICENSE)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
+简体中文 | [English](README.en.md)
+
 [文档](https://archerydms.com/) | [FAQ](https://github.com/hhyo/archery/wiki/FAQ) | [Releases](https://github.com/hhyo/archery/releases/)
 
 ![](https://github.com/hhyo/Archery/wiki/images/dashboard.png)
@@ -40,7 +42,9 @@
 | OpenSearch | √ | ×  | √  | × | × | × | × | × | × | × |
 | Memcached  | √ | ×  | √  | × | × | × | × | × | × | × |
 | TDengine   | √ | √  | √  | × | × | × | √ | × | × | × |
-
+| MQTT       | √ | ×  | √  | × | × | × | × | × | × | × |
+| RabbitMQ   | × | ×  | √  | × | × | × | × | × | × | × |
+| IoTDB      | √ | √  | √  | × | × | × | × | × | × | × |
 
 
 快速开始
@@ -51,6 +55,11 @@
 | 账号 | 密码 |
 | --- | --- |
 | archer | archer |
+
+### 版本要求
+- v1.15.0 起，Archery 自身的元数据库要求 MySQL 8.0.11 或更高版本；这不限制被管理的 MySQL 业务实例版本。
+- MongoDB 实例要求 4.4 或更高版本；手动安装要求 Python 3.11 或更高版本（推荐 3.11/3.12）。
+- 使用 MySQL 5.7 元数据库的现有部署请先阅读[升级说明](docs/upgrade-v1.15.0.md)，不要直接更换旧数据目录对应的数据库镜像。
 
 ### Docker
 参考 https://github.com/hhyo/archery/wiki/docker 
@@ -93,11 +102,14 @@ pytest -q sql common sql_api
 - Redis Connector [redis-py](https://github.com/andymccurdy/redis-py)
 - PostgreSQL Connector [psycopg2](https://github.com/psycopg/psycopg2)
 - Oracle Connector [cx_Oracle](https://github.com/oracle/python-cx_Oracle)
-- MongoDB Connector [pymongo](https://github.com/mongodb/mongo-python-driver)
+- MongoDB Connector [pymongo](https://github.com/mongodb/mongo-python-driver)（需要 MongoDB 4.4 或更高版本）
 - Phoenix Connector [phoenixdb](https://github.com/lalinsky/python-phoenixdb)
 - ODPS Connector [pyodps](https://github.com/aliyun/aliyun-odps-python-sdk)
 - ClickHouse Connector [clickhouse-driver](https://github.com/mymarilyn/clickhouse-driver)
 - TDengine Connector [tdengine-driver](https://github.com/taosdata/taos-connector-python)
+- MQTT Connector [paho-mqtt](https://github.com/eclipse/paho.mqtt.python)
+- RabbitMQ Connector [pika](https://github.com/pika/pika)
+- IoTDB Connector [apache-iotdb](https://github.com/apache/iotdb/tree/master/iotdb-client/client-py)
 - SQL解析/切分/类型判断 [sqlparse](https://github.com/andialbrecht/sqlparse)
 - MySQL Binlog解析/回滚 [python-mysql-replication](https://github.com/noplay/python-mysql-replication)
 - LDAP [django-auth-ldap](https://github.com/django-auth-ldap/django-auth-ldap)

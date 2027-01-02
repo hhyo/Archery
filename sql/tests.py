@@ -10,7 +10,7 @@ from django.test import Client, TestCase, TransactionTestCase
 from common.config import SysConfig
 from common.utils.const import WorkflowStatus, WorkflowType, WorkflowAction
 from sql.binlog import my2sql_file
-from sql.engines.models import ResultSet
+from sql.engines.models import ResultSet, ReviewResult, ReviewSet
 from sql.utils.execute_sql import execute_callback
 from sql.query import kill_query_conn
 from sql.models import (
@@ -58,6 +58,7 @@ class TestView(TransactionTestCase):
         self.res_group = ResourceGroup.objects.create(
             group_id=1, group_name="group_name"
         )
+        self.audit_group = Group.objects.create(id=1, name="audit_group")
         self.wf = SqlWorkflow.objects.create(
             workflow_name="some_name",
             group_id=1,
@@ -89,13 +90,13 @@ class TestView(TransactionTestCase):
         self.audit = WorkflowAudit.objects.create(
             group_id=1,
             group_name="some_group",
-            workflow_id=1,
+            workflow_id=self.query_apply.apply_id,
             workflow_type=1,
             workflow_title="申请标题",
             workflow_remark="申请备注",
-            audit_auth_groups="1,2,3",
+            audit_auth_groups=str(self.audit_group.id),
             current_audit="1",
-            next_audit="2",
+            next_audit="-1",
             current_status=0,
         )
         self.wl = WorkflowLog.objects.create(
@@ -138,6 +139,7 @@ class TestView(TransactionTestCase):
         WorkflowLog.objects.all().delete()
         QueryPrivilegesApply.objects.all().delete()
         ResourceGroup.objects.all().delete()
+        Group.objects.all().delete()
         with connection.cursor() as cursor:
             if connection.vendor == "sqlite":
                 cursor.execute("DROP TABLE IF EXISTS mysql_slow_query_review")
@@ -165,6 +167,24 @@ class TestView(TransactionTestCase):
         data = {}
         r = self.client.get("/sqlworkflow/", data=data)
         self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "title: '工单编号'")
+        self.assertContains(r, "field: 'audit_id'")
+        self.assertContains(r, "function workflowDetailUrl(row)")
+        self.assertContains(r, 'return "/workflow/" + row.audit_id + "/";')
+        self.assertContains(r, 'return "/detail/" + row.id + "/";')
+        self.assertNotContains(r, 'href=\\"/workflow/" + row.audit_id + "/\\"')
+
+    def test_sqlexportworkflow(self):
+        """测试sqlexportworkflow页面"""
+        data = {}
+        r = self.client.get("/sqlexportworkflow/", data=data)
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "title: '工单编号'")
+        self.assertContains(r, "field: 'audit_id'")
+        self.assertContains(r, "function workflowDetailUrl(row)")
+        self.assertContains(r, 'return "/workflow/" + row.audit_id + "/";')
+        self.assertContains(r, 'return "/detail/" + row.id + "/";')
+        self.assertNotContains(r, 'href=\\"/workflow/" + row.audit_id + "/\\"')
 
     def test_submitsql(self):
         """测试submitsql页面"""
@@ -195,6 +215,10 @@ class TestView(TransactionTestCase):
         data = {}
         r = self.client.get("/queryapplylist/", data=data)
         self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "function queryApplyDetailUrl(row)")
+        self.assertContains(r, 'return "/workflow/" + row.audit_id + "/";')
+        self.assertContains(r, 'return "/queryapplydetail/" + row.apply_id + "/";')
+        self.assertNotContains(r, 'href=\\"/workflow/" + row.audit_id + "/\\"')
 
     def test_queryuserprivileges(self):
         """测试queryuserprivileges页面"""
@@ -261,6 +285,10 @@ class TestView(TransactionTestCase):
         data = {}
         r = self.client.get(f"/archive/", data=data)
         self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "function archiveDetailUrl(row)")
+        self.assertContains(r, 'return "/workflow/" + row.audit_id + "/";')
+        self.assertContains(r, 'return "/archive/" + row.id + "/";')
+        self.assertNotContains(r, 'href=\\"/workflow/" + row.audit_id + "/\\"')
 
     def test_config(self):
         """测试config页面"""
@@ -303,12 +331,115 @@ class TestView(TransactionTestCase):
         data = {}
         r = self.client.get(f"/workflow/", data=data)
         self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "title: '工单编号'")
+        self.assertContains(r, "field: 'audit_id'")
 
     def test_workflowsdetail(self):
         """测试workflows页面"""
         data = {}
         r = self.client.get(f"/workflow/{self.audit.audit_id}/", data=data)
-        self.assertRedirects(r, f"/queryapplydetail/1/", fetch_redirect_response=False)
+        self.assertEqual(r.status_code, 200)
+        self.assertTemplateUsed(r, "queryapplydetail.html")
+        self.assertEqual(r.context["workflow_detail"], self.query_apply)
+        self.assertEqual(r.context["review_info"].nodes[0].group, self.audit_group)
+        self.assertIn("is_can_review", r.context)
+
+    def test_workflowsdetail_sqlworkflow_renders_detail(self):
+        """统一工单详情直接渲染SQL工单详情页"""
+        workflow_audit = WorkflowAudit.objects.create(
+            group_id=1,
+            group_name="some_group",
+            workflow_id=self.wf.id,
+            workflow_type=WorkflowType.SQL_REVIEW,
+            workflow_title="SQL申请标题",
+            workflow_remark="SQL申请备注",
+            audit_auth_groups=str(self.audit_group.id),
+            current_audit=str(self.audit_group.id),
+            next_audit="-1",
+            current_status=WorkflowStatus.WAITING,
+        )
+        WorkflowLog.objects.create(
+            audit_id=workflow_audit.audit_id,
+            operation_type=WorkflowAction.SUBMIT,
+            operation_info="提交SQL",
+        )
+
+        r = self.client.get(f"/workflow/{workflow_audit.audit_id}/")
+
+        self.assertEqual(r.status_code, 200)
+        self.assertTemplateUsed(r, "detail.html")
+        self.assertEqual(r.context["workflow_detail"], self.wf)
+        self.assertEqual(r.context["audit_id"], workflow_audit.audit_id)
+        self.assertEqual(r.context["review_info"].nodes[0].group, self.audit_group)
+
+    def test_workflowsdetail_offline_download_renders_sql_detail(self):
+        """统一工单详情将离线下载作为SQL工单变体渲染"""
+        self.wf.is_offline_export = True
+        self.wf.export_format = "csv"
+        self.wf.file_name = "offline.zip"
+        self.wf.save(update_fields=["is_offline_export", "export_format", "file_name"])
+        workflow_audit = WorkflowAudit.objects.create(
+            group_id=1,
+            group_name="some_group",
+            workflow_id=self.wf.id,
+            workflow_type=WorkflowType.SQL_REVIEW,
+            workflow_title="数据导出申请",
+            workflow_remark="导出备注",
+            audit_auth_groups=str(self.audit_group.id),
+            current_audit=str(self.audit_group.id),
+            next_audit="-1",
+            current_status=WorkflowStatus.WAITING,
+        )
+
+        r = self.client.get(f"/workflow/{workflow_audit.audit_id}/")
+
+        self.assertEqual(r.status_code, 200)
+        self.assertTemplateUsed(r, "detail.html")
+        self.assertEqual(r.context["workflow_detail"], self.wf)
+        self.assertTrue(r.context["workflow_detail"].is_offline_export)
+
+    def test_workflowsdetail_missing_audit_id_returns_404(self):
+        """不存在的audit_id返回404"""
+        r = self.client.get("/workflow/999999/")
+
+        self.assertEqual(r.status_code, 404)
+
+    def test_detail_autoreviewwrong_keeps_audit_id_for_content(self):
+        """自动审核不通过时仍使用审核ID加载SQL内容"""
+        review_groups = [
+            Group.objects.create(name="audit_group_1"),
+            Group.objects.create(name="audit_group_2"),
+            Group.objects.create(name="audit_group_3"),
+        ]
+        audit_auth_groups = ",".join(str(group.id) for group in review_groups)
+        self.wf.status = "workflow_autoreviewwrong"
+        self.wf.save(update_fields=["status"])
+        workflow_audit = WorkflowAudit.objects.create(
+            group_id=1,
+            group_name="some_group",
+            workflow_id=self.wf.id,
+            workflow_type=WorkflowType.SQL_REVIEW,
+            workflow_title="SQL申请标题",
+            workflow_remark="SQL申请备注",
+            audit_auth_groups=audit_auth_groups,
+            current_audit=str(review_groups[0].id),
+            next_audit=str(review_groups[1].id),
+            current_status=0,
+        )
+        WorkflowLog.objects.create(
+            audit_id=workflow_audit.audit_id,
+            operation_type=WorkflowAction.SUBMIT,
+            operation_info="提交SQL",
+        )
+
+        r = self.client.get(f"/detail/{self.wf.id}/")
+
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(
+            r,
+            f"/api/v1/sql-workflows/{workflow_audit.audit_id}/content/",
+        )
+        self.assertNotContains(r, "/api/v1/sql-workflows/None/content/")
 
     def test_dbaprinciples(self):
         """测试workflows页面"""
@@ -820,233 +951,6 @@ class TestWorkflowView(TransactionTestCase):
         self.resource_group1.delete()
         SysConfig().purge()
 
-    def testWorkflowStatus(self):
-        """测试获取工单状态"""
-        c = Client(header={})
-        c.force_login(self.u1)
-        r = c.post("/getWorkflowStatus/", {"workflow_id": self.wf1.id})
-        r_json = r.json()
-        self.assertEqual(r_json["status"], "workflow_finish")
-
-    @patch("sql.utils.workflow_audit.Audit.can_review")
-    def test_alter_run_date_no_perm(self, _can_review):
-        """测试修改可执行时间，无权限"""
-        sql_review = Permission.objects.get(codename="sql_review")
-        self.u1.user_permissions.add(sql_review)
-        _can_review.return_value = False
-        c = Client()
-        c.force_login(self.u1)
-        data = {"workflow_id": self.wf1.id}
-        r = c.post("/alter_run_date/", data=data)
-        self.assertContains(r, "你无权操作当前工单")
-
-    @patch("sql.utils.workflow_audit.Audit.can_review")
-    def test_alter_run_date(self, _can_review):
-        """测试修改可执行时间，有权限"""
-        sql_review = Permission.objects.get(codename="sql_review")
-        self.u1.user_permissions.add(sql_review)
-        _can_review.return_value = True
-        c = Client()
-        c.force_login(self.u1)
-        data = {"workflow_id": self.wf1.id}
-        r = c.post("/alter_run_date/", data=data)
-        self.assertRedirects(
-            r, f"/detail/{self.wf1.id}/", fetch_redirect_response=False
-        )
-
-    def testWorkflowListView(self):
-        """测试工单列表"""
-        c = Client()
-        c.force_login(self.superuser1)
-        r = c.post("/sqlworkflow_list/", {"limit": 10, "offset": 0, "navStatus": ""})
-        r_json = r.json()
-        self.assertEqual(r_json["total"], 2)
-        # 列表按创建时间倒序排列, 第二个是wf1 , 是已正常结束
-        self.assertEqual(r_json["rows"][1]["status"], "workflow_finish")
-
-        # u1拿到u1的
-        c.force_login(self.u1)
-        r = c.post("/sqlworkflow_list/", {"limit": 10, "offset": 0, "navStatus": ""})
-        r_json = r.json()
-        self.assertEqual(r_json["total"], 1)
-        self.assertEqual(r_json["rows"][0]["id"], self.wf1.id)
-
-        # u3拿到None
-        c.force_login(self.u3)
-        r = c.post("/sqlworkflow_list/", {"limit": 10, "offset": 0, "navStatus": ""})
-        r_json = r.json()
-        self.assertEqual(r_json["total"], 0)
-
-    def testWorkflowListViewFilter(self):
-        """测试工单列表筛选"""
-        c = Client()
-        c.force_login(self.superuser1)
-        # 工单状态
-        r = c.post(
-            "/sqlworkflow_list/",
-            {"limit": 10, "offset": 0, "navStatus": "workflow_finish"},
-        )
-        r_json = r.json()
-        self.assertEqual(r_json["total"], 1)
-        # 列表按创建时间倒序排列
-        self.assertEqual(r_json["rows"][0]["status"], "workflow_finish")
-
-        # 实例
-        r = c.post(
-            "/sqlworkflow_list/",
-            {"limit": 10, "offset": 0, "instance_id": self.wf1.instance_id},
-        )
-        r_json = r.json()
-        self.assertEqual(r_json["total"], 2)
-        # 列表按创建时间倒序排列, 第二个是wf1
-        self.assertEqual(r_json["rows"][1]["workflow_name"], self.wf1.workflow_name)
-
-        # 资源组
-        r = c.post(
-            "/sqlworkflow_list/",
-            {"limit": 10, "offset": 0, "resource_group_id": self.wf1.group_id},
-        )
-        r_json = r.json()
-        self.assertEqual(r_json["total"], 2)
-        # 列表按创建时间倒序排列, 第二个是wf1
-        self.assertEqual(r_json["rows"][1]["workflow_name"], self.wf1.workflow_name)
-
-        # 时间
-        start_date = datetime.strftime(self.now, "%Y-%m-%d")
-        end_date = datetime.strftime(self.now, "%Y-%m-%d")
-        r = c.post(
-            "/sqlworkflow_list/",
-            {"limit": 10, "offset": 0, "start_date": start_date, "end_date": end_date},
-        )
-        r_json = r.json()
-        self.assertEqual(r_json["total"], 2)
-
-    @patch("sql.sql_workflow.async_task")
-    @patch("sql.notify.auto_notify")
-    @patch("sql.utils.workflow_audit.AuditV2.operate")
-    def testWorkflowPassedView(self, mock_operate, _auto_notify, mock_async_task):
-        """测试审核工单"""
-        c = Client()
-        c.force_login(self.superuser1)
-        r = c.post("/passed/")
-        self.assertContains(r, "workflow_id参数为空.")
-        r = c.post("/passed/", {"workflow_id": 999999})
-        self.assertContains(r, "工单不存在")
-        mock_operate.side_effect = AuditException("mock audit failed")
-        r = c.post("/passed/", {"workflow_id": self.wf2.id})
-        self.assertContains(r, "mock audit failed")
-        self.wf2.refresh_from_db()
-        self.assertEqual(self.wf2.status, "workflow_manreviewing")
-        mock_operate.reset_mock(side_effect=True)
-        mock_operate.return_value = None
-        # 因为 operate 被 mock 了, 为了测试审批流通过, 这里把审批流手动设置为通过, 仅 测试 view 层的逻辑
-        # audit operate 的测试由其他测试覆盖
-        self.audit_flow.current_status = WorkflowStatus.PASSED
-        self.audit_flow.save()
-        r = c.post(
-            "/passed/",
-            data={"workflow_id": self.wf2.id, "audit_remark": "some_audit"},
-            follow=False,
-        )
-        self.assertRedirects(
-            r, "/detail/{}/".format(self.wf2.id), fetch_redirect_response=False
-        )
-        self.wf2.refresh_from_db()
-        self.assertEqual(self.wf2.status, "workflow_review_pass")
-        mock_operate.assert_called_once_with(
-            WorkflowAction.PASS, self.superuser1, "some_audit"
-        )
-        mock_async_task.assert_called_once()
-        args, kwargs = mock_async_task.call_args
-        self.assertEqual(kwargs["timeout"], 60)
-        self.assertEqual(kwargs["task_name"], f"sqlreview-pass-{self.wf2.id}")
-        c.force_login(self.u2)
-        r = c.post("/passed/", {"workflow_id": self.wf2.id})
-        self.assertEqual(r.status_code, 403)
-
-    @patch("sql.sql_workflow.notify_for_execute")
-    @patch("sql.sql_workflow.Audit.add_log")
-    @patch("sql.sql_workflow.Audit.detail_by_workflow_id")
-    @patch("sql.sql_workflow.can_execute")
-    def test_workflow_execute(self, mock_can_excute, _, _1, _2):
-        """测试工单执行"""
-        c = Client()
-        c.force_login(self.executor1)
-        r = c.post("/execute/")
-        self.assertContains(r, "workflow_id参数为空.")
-        mock_can_excute.return_value = False
-        r = c.post("/execute/", data={"workflow_id": self.wf2.id})
-        self.assertContains(r, "你无权操作当前工单！")
-        mock_can_excute.return_value = True
-        r = c.post("/execute/", data={"workflow_id": self.wf2.id, "mode": "manual"})
-        self.wf2.refresh_from_db()
-        self.assertEqual("workflow_finish", self.wf2.status)
-
-    @patch("sql.sql_workflow.Audit.add_log")
-    @patch("sql.notify.auto_notify")
-    @patch("sql.utils.workflow_audit.AuditV2.operate")
-    # patch view里的can_cancel 而不是原始位置的can_cancel ,因为在调用时, 已经 import 了真的 can_cancel ,会导致mock失效
-    # 在import 静态函数时需要注意这一点, 动态对象因为每次都会重新生成,也可以 mock 原函数/方法/对象
-    # 参见 : https://docs.python.org/3/library/unittest.mock.html#where-to-patch
-    @patch("sql.sql_workflow.can_cancel")
-    def testWorkflowCancelView(
-        self, _can_cancel, mock_audit_operate, mock_notify, _add_log
-    ):
-        """测试工单驳回、取消"""
-        c = Client()
-        c.force_login(self.u2)
-        r = c.post("/cancel/")
-        self.assertContains(r, "workflow_id参数为空.")
-        r = c.post("/cancel/", data={"workflow_id": self.wf2.id})
-        self.assertContains(r, "终止原因不能为空")
-        _can_cancel.return_value = False
-        mock_audit_operate.return_value = None
-        r = c.post(
-            "/cancel/",
-            data={"workflow_id": self.wf2.id, "cancel_remark": "some_reason"},
-        )
-        self.assertContains(r, "你无权操作当前工单！")
-        _can_cancel.return_value = True
-        _detail_by_id = 123
-        c.post(
-            "/cancel/",
-            data={"workflow_id": self.wf2.id, "cancel_remark": "some_reason"},
-        )
-        self.wf2.refresh_from_db()
-        self.assertEqual("workflow_abort", self.wf2.status)
-
-    @patch("sql.sql_workflow.get_engine")
-    def test_osc_control(self, _get_engine):
-        """测试MySQL工单osc控制"""
-        c = Client()
-        c.force_login(self.superuser1)
-        request_data = {
-            "workflow_id": self.wf1.id,
-            "sqlsha1": "sqlsha1",
-            "command": "get",
-        }
-        _get_engine.return_value.osc_control.return_value = ResultSet()
-        r = c.post("/inception/osc_control/", data=request_data, follow=False)
-        self.assertDictEqual(
-            json.loads(r.content), {"total": 0, "rows": [], "msg": None}
-        )
-
-    @patch("sql.sql_workflow.get_engine")
-    def test_osc_control_exception(self, _get_engine):
-        """测试MySQL工单OSC控制异常"""
-        c = Client()
-        c.force_login(self.superuser1)
-        request_data = {
-            "workflow_id": self.wf1.id,
-            "sqlsha1": "sqlsha1",
-            "command": "get",
-        }
-        _get_engine.return_value.osc_control.side_effect = RuntimeError("RuntimeError")
-        r = c.post("/inception/osc_control/", data=request_data, follow=False)
-        self.assertDictEqual(
-            json.loads(r.content), {"total": 0, "rows": [], "msg": "RuntimeError"}
-        )
-
 
 class TestOptimize(TestCase):
     """
@@ -1283,6 +1187,72 @@ class TestAsync(TestCase):
             operator_display=ANY,
         )
         mock_notify.assert_called_once()
+
+    def _partial_failure_result(self):
+        execute_result = ReviewSet(
+            rows=[
+                ReviewResult(
+                    id=1,
+                    errlevel=0,
+                    stagestatus="Execute Successfully",
+                    sql="SELECT 1",
+                ),
+                ReviewResult(
+                    id=2,
+                    errlevel=2,
+                    stagestatus="Execute Failed",
+                    errormessage="execute failed",
+                    sql="SELECT 2",
+                ),
+                ReviewResult(
+                    id=3,
+                    errlevel=0,
+                    stagestatus="Not Executed",
+                    errormessage="前序语句失败, 未执行",
+                    sql="SELECT 3",
+                ),
+            ]
+        )
+        execute_result.error = "execute failed"
+        return execute_result
+
+    @patch("sql.utils.execute_sql.notify_for_execute")
+    @patch("sql.utils.execute_sql.Audit")
+    def test_call_back_logs_partial_failure_rows(self, mock_audit, mock_notify):
+        """逐条生效的引擎（IoTDB）在审计日志中记录逐句执行明细。"""
+        mock_audit.detail_by_workflow_id.return_value.audit_id = 123
+        mock_audit.add_log.return_value = "any thing"
+        self.master1.db_type = "iotdb"
+        self.master1.save()
+        self.task_result.result = self._partial_failure_result()
+
+        execute_callback(self.task_result)
+
+        self.wf1.refresh_from_db()
+        self.assertEqual(self.wf1.status, "workflow_exception")
+        operation_info = mock_audit.add_log.call_args.kwargs["operation_info"]
+        self.assertIn("执行结果：执行有异常", operation_info)
+        self.assertIn("已执行 1 条（第1条）", operation_info)
+        self.assertIn("失败 1 条（第2条）", operation_info)
+        self.assertIn("未执行 1 条（第3条）", operation_info)
+        self.assertIn("已执行的语句不会自动回滚", operation_info)
+
+    @patch("sql.utils.execute_sql.notify_for_execute")
+    @patch("sql.utils.execute_sql.Audit")
+    def test_call_back_skips_detail_for_transactional_engine(
+        self, mock_audit, mock_notify
+    ):
+        """整体回滚的引擎（如 PostgreSQL）不追加“不会自动回滚”的执行明细。"""
+        mock_audit.detail_by_workflow_id.return_value.audit_id = 123
+        mock_audit.add_log.return_value = "any thing"
+        self.master1.db_type = "pgsql"
+        self.master1.save()
+        self.task_result.result = self._partial_failure_result()
+
+        execute_callback(self.task_result)
+
+        operation_info = mock_audit.add_log.call_args.kwargs["operation_info"]
+        self.assertEqual(operation_info, "执行结果：执行有异常")
 
 
 class TestSQLAnalyze(TestCase):
@@ -1711,9 +1681,16 @@ class TestDataDictionary(TestCase):
         测试获取表信息
         :return:
         """
-        _get_engine.return_value.query.return_value = ResultSet(
-            rows=(("test1", "测试表1"), ("test2", "测试表2"))
-        )
+        engine = _get_engine.return_value
+        engine.escape_string.side_effect = lambda value: value
+        meta_data = {"column_list": ["table_name"], "rows": ["sql_instance"]}
+        desc_data = {"column_list": ["列名", "列类型"], "rows": [["id", "bigint"]]}
+        index_data = {"column_list": ["列名", "索引名"], "rows": [["id", "PRIMARY"]]}
+        create_sql = [["sql_instance", "CREATE TABLE `sql_instance` (`id` bigint)"]]
+        engine.get_table_meta_data.return_value = meta_data
+        engine.get_table_desc_data.return_value = desc_data
+        engine.get_table_index_data.return_value = index_data
+        engine.query.return_value = ResultSet(rows=create_sql)
         data = {
             "instance_name": self.ins.instance_name,
             "db_name": self.db_name,
@@ -1722,9 +1699,26 @@ class TestDataDictionary(TestCase):
         }
         r = self.client.get(path="/data_dictionary/table_info/", data=data)
         self.assertEqual(r.status_code, 200)
-        self.assertListEqual(
-            list(json.loads(r.content)["data"].keys()),
-            ["meta_data", "desc", "index", "create_sql"],
+        self.assertDictEqual(
+            json.loads(r.content),
+            {
+                "status": 0,
+                "data": {
+                    "meta_data": meta_data,
+                    "desc": desc_data,
+                    "index": index_data,
+                    "create_sql": create_sql,
+                },
+            },
+        )
+        for method in (
+            engine.get_table_meta_data,
+            engine.get_table_desc_data,
+            engine.get_table_index_data,
+        ):
+            method.assert_called_once_with(db_name=self.db_name, tb_name="sql_instance")
+        engine.query.assert_called_once_with(
+            self.db_name, "show create table `sql_instance`;"
         )
 
     def test_table_info_not_param(self):

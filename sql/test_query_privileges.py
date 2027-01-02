@@ -142,7 +142,8 @@ class TestQueryPrivilegesApply(TestCase):
         self.client.force_login(self.superuser)
         r = self.client.post(path="/query/applylist/", data=data)
         self.assertEqual(json.loads(r.content)["total"], 1)
-        keys = list(json.loads(r.content)["rows"][0].keys())
+        row = json.loads(r.content)["rows"][0]
+        keys = list(row.keys())
         self.assertListEqual(
             keys,
             [
@@ -158,8 +159,10 @@ class TestQueryPrivilegesApply(TestCase):
                 "status",
                 "create_time",
                 "group_name",
+                "audit_id",
             ],
         )
+        self.assertIsNone(row["audit_id"])
 
     def test_query_priv_apply_rejects_table_priv_for_gaussdb(self):
         """测试 GaussDB 实例不允许绕过页面直接申请表级权限"""
@@ -211,7 +214,8 @@ class TestQueryPrivilegesApply(TestCase):
         self.client.force_login(self.user)
         r = self.client.post(path="/query/applylist/", data=data)
         self.assertEqual(json.loads(r.content)["total"], 1)
-        keys = list(json.loads(r.content)["rows"][0].keys())
+        row = json.loads(r.content)["rows"][0]
+        keys = list(row.keys())
         self.assertListEqual(
             keys,
             [
@@ -227,8 +231,10 @@ class TestQueryPrivilegesApply(TestCase):
                 "status",
                 "create_time",
                 "group_name",
+                "audit_id",
             ],
         )
+        self.assertIsNone(row["audit_id"])
 
     def test_query_priv_apply_list_no_query_review_perm(self):
         """
@@ -931,7 +937,34 @@ def test_query_privilege_audit(
     assertRedirects(
         response,
         fetch_redirect_response=False,
-        expected_url=f"/queryapplydetail/{sql_query_apply.apply_id}/",
+        expected_url=f"/workflow/{auditor.audit.audit_id}/",
     )
     sql_query_apply.refresh_from_db()
     assert sql_query_apply.status == WorkflowStatus.PASSED
+
+
+@patch("sql.query_privileges.extract_tables")
+@patch("sql.query_privileges._db_priv", return_value=False)
+def test_query_priv_check_mqtt_uses_db_name_only(
+    __db_priv, __extract_tables, normal_user
+):
+    """mqtt 仅校验当前选择的库，不走 extract_tables。"""
+    mqtt_instance = Instance(
+        instance_name="mqtt_priv",
+        type="slave",
+        db_type="mqtt",
+        host="some_host",
+        port=1883,
+        user="",
+        password="",
+    )
+    r = sql.query_privileges.query_priv_check(
+        user=normal_user,
+        instance=mqtt_instance,
+        db_name="vhost1",
+        sql_content="sub -t should/not/parse",
+        limit_num=100,
+    )
+    __db_priv.assert_called_with(normal_user, mqtt_instance, "vhost1")
+    __extract_tables.assert_not_called()
+    assert r["status"] == 2

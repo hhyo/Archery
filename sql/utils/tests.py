@@ -16,6 +16,7 @@ from django.test import TestCase, Client
 from django_q.models import Schedule
 
 from common.config import SysConfig
+from common.utils.const import WorkflowStatus
 from sql.engines.models import ReviewResult, ReviewSet
 from sql.models import (
     Users,
@@ -23,6 +24,7 @@ from sql.models import (
     SqlWorkflowContent,
     Instance,
     ResourceGroup,
+    WorkflowAudit,
     WorkflowLog,
     DataMaskingRules,
     DataMaskingColumns,
@@ -30,15 +32,20 @@ from sql.models import (
 )
 from sql.utils.resource_group import user_groups, user_instances, auth_group_users
 from sql.utils.sql_review import (
-    can_execute,
     can_timingtask,
     can_cancel,
     on_correct_time_period,
 )
 from sql.utils.sql_utils import *
+from sql.utils.workflow_audit import AuditV2
 from sql.utils.execute_sql import execute, execute_callback
 from sql.utils.tasks import add_sql_schedule, del_schedule, task_info
-from sql.utils.data_masking import data_masking, brute_mask, simple_column_mask
+from sql.utils.data_masking import (
+    brute_mask,
+    contains_union,
+    data_masking,
+    simple_column_mask,
+)
 
 User = Users
 __author__ = "hhyo"
@@ -80,6 +87,12 @@ class TestSQLReview(TestCase):
             db_name="db_name",
             syntax_type=1,
         )
+        self.audit = WorkflowAudit.objects.create(
+            workflow_id=self.wf1.pk,
+            workflow_type=self.wf1.workflow_type,
+            group_id=self.group.pk,
+            current_status=WorkflowStatus.PASSED,
+        )
         self.wfc1 = SqlWorkflowContent.objects.create(
             workflow=self.wf1, sql_content="some_sql", execute_result=""
         )
@@ -107,7 +120,7 @@ class TestSQLReview(TestCase):
         )
         self.user.user_permissions.add(sql_execute_for_resource_group)
         self.user.resource_group.add(self.group)
-        r = can_execute(user=self.user, workflow_id=self.wfc1.workflow_id)
+        r = AuditV2(workflow=self.wf1).can_execute(self.user)
         self.assertTrue(r)
 
     def test_can_execute_true(
@@ -123,7 +136,7 @@ class TestSQLReview(TestCase):
         self.wf1.save(update_fields=("status", "engineer"))
         sql_execute = Permission.objects.get(codename="sql_execute")
         self.user.user_permissions.add(sql_execute)
-        r = can_execute(user=self.user, workflow_id=self.wfc1.workflow_id)
+        r = AuditV2(workflow=self.wf1).can_execute(self.user)
         self.assertTrue(r)
 
     def test_can_execute_workflow_timing_task(
@@ -139,7 +152,7 @@ class TestSQLReview(TestCase):
         self.wf1.save(update_fields=("status", "engineer"))
         sql_execute = Permission.objects.get(codename="sql_execute")
         self.user.user_permissions.add(sql_execute)
-        r = can_execute(user=self.user, workflow_id=self.wfc1.workflow_id)
+        r = AuditV2(workflow=self.wf1).can_execute(self.user)
         self.assertTrue(r)
 
     def test_can_execute_false_no_permission(
@@ -153,7 +166,7 @@ class TestSQLReview(TestCase):
         self.wf1.status = "workflow_timingtask"
         self.wf1.engineer = self.user.username
         self.wf1.save(update_fields=("status", "engineer"))
-        r = can_execute(user=self.user, workflow_id=self.wfc1.workflow_id)
+        r = AuditV2(workflow=self.wf1).can_execute(self.user)
         self.assertFalse(r)
 
     def test_can_execute_false_not_in_group(
@@ -170,7 +183,7 @@ class TestSQLReview(TestCase):
             codename="sql_execute_for_resource_group"
         )
         self.user.user_permissions.add(sql_execute_for_resource_group)
-        r = can_execute(user=self.user, workflow_id=self.wfc1.workflow_id)
+        r = AuditV2(workflow=self.wf1).can_execute(self.user)
         self.assertFalse(r)
 
     def test_can_execute_false_wrong_status(
@@ -186,8 +199,21 @@ class TestSQLReview(TestCase):
         self.wf1.save(update_fields=("status", "engineer"))
         sql_execute = Permission.objects.get(codename="sql_execute")
         self.user.user_permissions.add(sql_execute)
-        r = can_execute(user=self.user, workflow_id=self.wfc1.workflow_id)
+        r = AuditV2(workflow=self.wf1).can_execute(self.user)
         self.assertFalse(r)
+
+    def test_can_execute_requires_passed_audit(self):
+        handler = AuditV2(workflow=self.wf1)
+        self.assertTrue(handler.can_execute(self.superuser))
+        for status in (
+            WorkflowStatus.WAITING,
+            WorkflowStatus.REJECTED,
+            WorkflowStatus.ABORTED,
+        ):
+            handler.audit.current_status = status
+            self.assertFalse(handler.can_execute(self.superuser))
+        self.audit.delete()
+        self.assertFalse(AuditV2(workflow=self.wf1).can_execute(self.superuser))
 
     def test_can_timingtask_true(
         self,
@@ -221,8 +247,7 @@ class TestSQLReview(TestCase):
         r = can_timingtask(user=self.user, workflow_id=self.wfc1.workflow_id)
         self.assertFalse(r)
 
-    @patch("sql.utils.workflow_audit.Audit.can_review")
-    def test_can_cancel_true_for_apply_user(self, _can_review):
+    def test_can_cancel_true_for_apply_user(self):
         """
         测试是否能取消，审核中的工单，提交人可终止
         :return:
@@ -231,49 +256,49 @@ class TestSQLReview(TestCase):
         self.wf1.status = "workflow_manreviewing"
         self.wf1.engineer = self.user.username
         self.wf1.save(update_fields=("status", "engineer"))
-        _can_review.return_value = False
         r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
         self.assertTrue(r)
 
-    @patch("sql.utils.workflow_audit.Audit.can_review")
-    def test_can_cancel_true_for_audit_user(self, _can_review):
+    def test_can_cancel_follows_reject_permission(self):
         """
-        测试是否能取消，审核中的工单，审核人可终止
+        测试是否能取消，非提交人是否可终止与实际终止时的校验一致
         :return:
         """
-        # 修改工单为workflow_review_pass，当前登录用户为提交人
-        self.wf1.status = "workflow_manreviewing"
         self.wf1.engineer = self.superuser.username
-        self.wf1.save(update_fields=("status", "engineer"))
-        _can_review.return_value = True
-        r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
-        self.assertTrue(r)
+        for status in (
+            "workflow_manreviewing",
+            "workflow_review_pass",
+            "workflow_timingtask",
+        ):
+            self.wf1.status = status
+            self.wf1.save(update_fields=("status", "engineer"))
+            for allowed in (True, False):
+                with self.subTest(status=status, allowed=allowed), patch.object(
+                    AuditV2, "can_operate", return_value=allowed
+                ):
+                    self.assertIs(can_cancel(self.user, self.wf1.id), allowed)
 
-    @patch("sql.utils.sql_review.can_execute")
-    def test_can_cancel_true_for_execute_user(self, _can_execute):
+    def test_can_cancel_false_after_execution(self):
         """
-        测试是否能取消，审核通过但未执行的工单，有执行权限的用户终止
+        测试是否能取消，已开始执行的工单，任何人都不可终止
         :return:
         """
-        # 修改工单为workflow_review_pass，当前登录用户为提交人
-        self.wf1.status = "workflow_review_pass"
         self.wf1.engineer = self.user.username
-        self.wf1.save(update_fields=("status", "engineer"))
-        _can_execute.return_value = True
-        r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
-        self.assertTrue(r)
+        for status in ("workflow_executing", "workflow_finish", "workflow_exception"):
+            self.wf1.status = status
+            self.wf1.save(update_fields=("status", "engineer"))
+            with self.subTest(status=status):
+                self.assertFalse(can_cancel(self.user, self.wf1.id))
+                self.assertFalse(can_cancel(self.superuser, self.wf1.id))
 
-    @patch("sql.utils.sql_review.can_execute")
-    def test_can_cancel_true_for_submit_user(self, _can_execute):
+    def test_can_cancel_true_for_submit_user(self):
         """
         测试是否能取消，审核通过但未执行的工单，提交人可终止
         :return:
         """
-        # 修改工单为workflow_review_pass，当前登录用户为提交人
         self.wf1.status = "workflow_review_pass"
         self.wf1.engineer = self.user.username
         self.wf1.save(update_fields=("status", "engineer"))
-        _can_execute.return_value = True
         r = can_cancel(user=self.user, workflow_id=self.wfc1.workflow_id)
         self.assertTrue(r)
 
@@ -1088,6 +1113,249 @@ class TestDataMasking(TestCase):
         r = simple_column_mask(self.ins, query_result)
         mask_result_rows = [("188****8888",), ("188****8889",), ("188****8810",)]
         self.assertEqual(r.rows, mask_result_rows)
+
+    def test_simple_column_mask_ignores_scalar_subquery_alias_collision(self):
+        """标量子查询有自己的外层别名时, 内层同名字段别名不能误脱敏外层普通字段"""
+        query_result = ReviewSet(
+            column_list=["x", "y"],
+            rows=((12345678, None),),
+            full_sql=(
+                "select u.x, (select phone as x from contacts where 1 = 0) as y "
+                "from users u"
+            ),
+        )
+        r = simple_column_mask(self.ins, query_result)
+        self.assertIsNone(r.error)
+        self.assertEqual(list(r.rows), [(12345678, None)])
+
+    def test_simple_column_mask_duplicate_phone_columns(self):
+        """普通重复列: 同名输出列都脱敏"""
+        query_result = ReviewSet(
+            column_list=["phone", "phone"],
+            rows=(("18888888888", "18888888888"),),
+            full_sql="select phone, phone from users",
+        )
+        r = simple_column_mask(self.ins, query_result)
+        self.assertIsNone(r.error)
+        self.assertEqual(r.rows, [("188****8888", "188****8888")])
+
+    def test_simple_column_mask_duplicate_columns(self):
+        """结果里有同名列时, 每一列都要脱敏"""
+        phone, masked = "18888888888", "188****8888"
+        cases = [
+            (
+                "select id, phone, phone from users",
+                ["id", "phone", "phone"],
+                (1, phone, phone),
+                (1, masked, masked),
+            ),
+            (
+                "select phone as a, phone as a from users",
+                ["A", "A"],
+                (phone, phone),
+                (masked, masked),
+            ),
+            # 同一个别名对应不同字段, 敏感字段不在第一个; 无法区分时同名列都脱敏
+            (
+                "select name as a, phone as a from users",
+                ["a", "a"],
+                ("synthetic", phone),
+                ("syn****etic", masked),
+            ),
+        ]
+        for sql, columns, row, expected in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(r.rows, [expected])
+
+    def test_simple_column_mask_ignores_table_alias(self):
+        """表别名与输出字段同名时, 普通字段保持原值"""
+        value = "13800138000"
+        cases = [
+            ("select id,x from phone x", ["id", "x"], (1, value)),
+            ("select x.x from phone as x", ["x"], (value,)),
+            ("select u.x from users u join phone x on x.id = u.id", ["x"], (value,)),
+            ("select t.x from (select x.x from phone x) t", ["x"], (value,)),
+            (
+                "select x from users where id in (select id from phone x)",
+                ["x"],
+                (value,),
+            ),
+            ("select x from users union select x.x from phone x", ["x"], (value,)),
+            # 有同名列时会检查每一处别名, 表别名也不能算进去
+            (
+                "select a.name x, b.name x from phone x, users b",
+                ["x", "x"],
+                (value, value),
+            ),
+        ]
+        for sql, columns, row in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(list(r.rows), [row])
+
+    def test_simple_column_mask_keeps_field_alias(self):
+        """只看输出字段后, 原来能识别的字段别名仍要脱敏"""
+        phone, masked = "18888888888", "188****8888"
+        cases = [
+            "select phone as m from users p",
+            "SELECT u.phone M FROM users u",
+            'select "phone" as "m" from users',
+            "with t as (select phone as m from users) select m from t",
+            "select t.* from (select phone as m from users) t",
+            "select phone m from users union all select name from users",
+            # 输出字段里的 FROM 不是 FROM 子句
+            "select extract(year from now()) y, phone as m from users",
+            "select id is distinct from 1 y, phone as m from users",
+            "select id is not distinct /* x */ from 1 y, phone as m from users",
+            "select 'a from b' y, phone as m from users",
+            "select u.FROM y, phone as m from users u",
+            "select q'[it's from b]' y, phone as m from users",
+            "select id y, /* from */ phone as m from users",
+            "select id y, -- from\n phone as m from users",
+            "select (select phone as m from users) as m from dual",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql):
+                columns, row, expected = ["m"], (phone,), (masked,)
+                if " y, " in sql:
+                    columns, row, expected = ["y", "m"], (1, phone), (1, masked)
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(r.rows, [expected])
+
+    def test_simple_column_mask_ignores_alias_in_condition_subquery(self):
+        """条件里的子查询不参与返回结果, 其中的别名不能影响外层普通字段"""
+        value = "13800138000"
+        subquery = "(select phone as x from contacts)"
+        cases = [
+            f"select u.x from users u where exists {subquery}",
+            f"select u.x from users u where not exists {subquery}",
+            f"select u.x from users u where(exists{subquery})",
+            f"select u.x from users u join b on(b.id in{subquery})",
+            f"select u.x from users u where id in {subquery}",
+            f"select u.x from users u where (id = 1 or id = any {subquery})",
+            f"select u.x from users u join b on b.id in {subquery}",
+            f"select u.x from users u group by u.x having max(id) > {subquery}",
+            f"select u.x from users u order by {subquery}",
+            f"select t.x from (select u.x from users u where id in {subquery}) t",
+            f"select case when exists {subquery} then u.x end from users u",
+            f"select u.x from users u start with id = {subquery} connect by prior id = pid",
+            "select u.x from users u where exists "
+            "(select 1 from (select phone as x from contacts) c)",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(
+                    column_list=["x"], rows=((value,),), full_sql=sql
+                )
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(list(r.rows), [(value,)])
+
+        # 有同名列时会检查每一处别名, 条件子查询和字符串里的也不能算进去
+        for sql, columns, row in [
+            (
+                f"select id as x, name as x from customer where exists {subquery}",
+                ["x", "x"],
+                (12345678, value),
+            ),
+            (
+                "select id as x, name as x, 'select phone as x' as y from customer",
+                ["x", "x", "y"],
+                (12345678, value, "select phone as x"),
+            ),
+        ]:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(column_list=columns, rows=(row,), full_sql=sql)
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(list(r.rows), [row])
+
+    def test_simple_column_mask_keeps_result_subquery_alias(self):
+        """返回结果来自子查询时, 其中的字段别名仍要脱敏"""
+        phone, masked = "18888888888", "188****8888"
+        subquery = "(select phone as m from users)"
+        cases = [
+            f"select {subquery} from dual",
+            f"select coalesce({subquery}, '') from dual",
+            f"select t.m from a join b on a.id = b.id join {subquery} t on 1 = 1",
+            f"select t.m from a join b on a.id = b.id, {subquery} t",
+            f"select t.m from a join b on a.id = b.id cross apply {subquery} t",
+            f"select t.m from a left join lateral {subquery} t on true",
+            f"select t.m from (a join {subquery} t on a.id = t.id)",
+            f"select t.m from {subquery} t where exists (select 1 from a)",
+            "select a.m from a where id in (select id from b) "
+            "union all select phone as m from users",
+            f"select name from a where id = 1 union all {subquery}",
+            # 关键字和括号之间没有空格
+            f"select t.m from a join b on(a.id = b.id) join{subquery} t on(1 = 1)",
+            f"select name from a where(id = 1)union{subquery}",
+            "select(id), phone as m from users",
+            # 标量子查询里的别名可以省略 AS; 后面紧跟的关键字不是外层别名
+            "select (select phone m from users) as m from dual",
+            "select (select phone as m from users)union(select name from a)",
+            "select (select phone as m from users) where(1 = 1)",
+            "select distinct on (id) phone as m from users",
+            "select count(id) within group (order by id), phone as m from users",
+            "select count(*) filter (where id > 1), phone as m from users",
+            "select 'a\\', phone as m from users where name = 'b'",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql):
+                query_result = ReviewSet(
+                    column_list=["m"], rows=((phone,),), full_sql=sql
+                )
+                r = simple_column_mask(self.ins, query_result)
+                self.assertIsNone(r.error)
+                self.assertEqual(r.rows, [(masked,)])
+
+    def test_simple_column_mask_keeps_measures_alias(self):
+        """MATCH_RECOGNIZE 的 MEASURES 在 SELECT 之外定义返回字段, 仍要脱敏"""
+        query_result = ReviewSet(
+            column_list=["x"],
+            rows=(("18888888888",),),
+            full_sql=(
+                "select t.x from users match_recognize (order by id "
+                "measures a.phone as x pattern (a) define a as 1 = 1) t"
+            ),
+        )
+        r = simple_column_mask(self.ins, query_result)
+        self.assertIsNone(r.error)
+        self.assertEqual(r.rows, [("188****8888",)])
+
+    def test_contains_union(self):
+        cases = [
+            ("select phone from a union select name from b", True),
+            ("select phone from a UNION ALL (select name from b)", True),
+            ("select t.p from (select phone p from a union select 1) t", True),
+            ("select phone from a where company = 'Union Bank'", False),
+            ("select phone from a where company = 'it''s union'", False),
+            ('select phone as "Union Phone" from a', False),
+            ("select phone as `union` from a", False),
+            ("select phone as `it's` from a union select name from b", True),
+            ("select phone, union_id from a", False),
+            ("select 'union' from a union select phone from b", True),
+            ("select phone from a where id = 1.union select phone from b", True),
+            ("select phone from a where id = 1.0union select phone from b", True),
+            ("select phone from a where c = 'd'union(select phone from b)", True),
+            # 下面这些写法可能让字符串边界识别错, 出现 union 就按包含处理
+            ("select 'a\\' union select phone from b where c = 'd'", True),
+            ("select 1 #'\n union select phone from b #'", True),
+            ("select 1 /* /* */ ' */ union select phone from b /* ' */", True),
+            ("select q'[']' from a union select phone from b where c = 'd'", True),
+            ("select $$'$$ union select phone from b where c = 'd'", True),
+            ("select array ['] '] union select phone from b where c = 'd'", True),
+            ("select 1 /*! union select phone from b */", True),
+        ]
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                self.assertIs(contains_union(sql), expected)
 
 
 class TestResourceGroup(TestCase):

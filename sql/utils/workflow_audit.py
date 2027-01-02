@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partialmethod
 from typing import Union, Optional, List
 import logging
 
@@ -33,7 +34,7 @@ logger = logging.getLogger("default")
 
 
 class AuditException(Exception):
-    pass
+    """审核流程中的业务异常，异常消息会直接展示给终端用户。"""
 
 
 class ReviewNodeType(Enum):
@@ -232,6 +233,15 @@ class AuditV2:
         if self.workflow.is_offline_export:
             # 数据导出工单, 不要自动审核
             return False
+        # 首发不把 MQ 写工单交给面向 SQL 的自动审批。影响行数是占位 0，
+        # 正则也说明不了一条 MQ 命令是否安全。实例即使开了自动审批，
+        # MQTT / RabbitMQ 上线仍等人审；SQL 工单继续走下面的规则。
+        if self.workflow.instance.db_type in ("mqtt", "rabbitmq"):
+            return False
+        # IoTDB 写入预检返回的 affected_rows 固定是 0，不是真实影响行数估计。
+        # 首版 IoTDB 写入仍走人工审批，不按 SQL 工单规则自动通过。
+        if self.workflow.instance.db_type == "iotdb":
+            return False
         auto_review_enabled = self.sys_config.get("auto_review", False)
         if not auto_review_enabled:
             return False
@@ -298,7 +308,12 @@ class AuditV2:
         # dml免审批的级数
         auto_dml_level = int(self.sys_config.get("auto_dml_level", 0))
         # 只对DML处理免审批级数
-        if getattr(self.workflow, "syntax_type", 0) == 2 and auto_dml_level > 0:
+        # IoTDB 的预检影响行数是占位 0，不能据其跳过人工审批级数。
+        if (
+            getattr(self.workflow, "syntax_type", 0) == 2
+            and auto_dml_level > 0
+            and self.workflow.instance.db_type != "iotdb"
+        ):
             dml_max_rows = int(self.sys_config.get("auto_dml_max_affected_rows", 10000))
             if self.all_affected_rows <= dml_max_rows:
                 n = auto_dml_level
@@ -413,8 +428,25 @@ class AuditV2:
         audit_log.save()
         return "工单已正常提交"
 
-    def can_operate(self, action: WorkflowAction, actor: Users):
-        """检查用户是否有权限做相关操作, 如有权限问题, raise AuditException, 无问题返回 True"""
+    def can_operate(
+        self, action: WorkflowAction, actor: Users, *, raise_exception: bool = True
+    ) -> bool:
+        """校验操作；默认抛出拒绝原因，权限查询可选择返回 False。"""
+        try:
+            self._validate_operation(action, actor)
+        except AuditException:
+            if raise_exception:
+                raise
+            return False
+        return True
+
+    can_execute = partialmethod(
+        can_operate, WorkflowAction.EXECUTE_START, raise_exception=False
+    )
+
+    def _validate_operation(self, action: WorkflowAction, actor: Users) -> None:
+        if not self.audit:
+            raise AuditException("给定工单未绑定审批信息, 无法进行操作")
         # 首先检查工单状态和相关操作是否匹配, 如已通过的工单不能再通过
         allowed_actions = SUPPORTED_OPERATION_GRID.get(self.audit.current_status)
         if not allowed_actions:
@@ -437,12 +469,12 @@ class AuditV2:
         if action == WorkflowAction.ABORT:
             if actor.username != self.audit.create_user:
                 raise AuditException(f"只有工单提交者可以撤回工单")
-            return True
+            return
         if action in [WorkflowAction.PASS, WorkflowAction.REJECT]:
             # 需要检查权限
             # 超级用户可以审批所有工单
             if actor.is_superuser:
-                return True
+                return
             # 看是否本人审核
             if actor.username == self.audit.create_user and self.sys_config.get(
                 "ban_self_audit"
@@ -451,6 +483,16 @@ class AuditV2:
             # 确认用户权限
             if not actor.has_perm(need_user_permission):
                 raise AuditException("用户无相关审批权限, 请合理配置权限")
+
+            if (
+                action == WorkflowAction.REJECT
+                and self.workflow_type == WorkflowType.SQL_REVIEW
+            ):
+                if not self._is_terminable_by_reviewer(actor):
+                    raise AuditException(
+                        "工单执行前, 仅已经过的和当前的审批节点可以终止工单, 且需在工单所属资源组内"
+                    )
+                return
 
             # 确认权限, 是否在当前权限组内
             try:
@@ -463,23 +505,59 @@ class AuditV2:
                 raise AuditException("用户不在流程相关资源组内, 无权限审核")
             if not actor.groups.filter(id=self.audit.current_audit).exists():
                 raise AuditException("用户不在当前节点的审核组内, 无权限审核")
-            return True
+            return
+        if action == WorkflowAction.EXECUTE_START:
+            if self.workflow_type != WorkflowType.SQL_REVIEW:
+                raise AuditException("只有 SQL 上线工单支持开始执行")
+            if self.workflow.status not in (
+                "workflow_review_pass",
+                "workflow_timingtask",
+                "workflow_exception",
+            ):
+                raise AuditException("当前 SQL 工单状态不允许执行")
+            if self.workflow.engineer == actor.username and actor.has_perm(
+                "sql.sql_execute"
+            ):
+                return
+            if actor.has_perm("sql.sql_execute_for_resource_group") and any(
+                group.group_id == self.resource_group_id for group in user_groups(actor)
+            ):
+                return
+            raise AuditException("用户无权执行当前 SQL 工单")
         if action in [
-            WorkflowAction.EXECUTE_START,
             WorkflowAction.EXECUTE_END,
             WorkflowAction.EXECUTE_SET_TIME,
         ]:
             # 一般是系统自动流转, 自动通过
-            return True
+            return
 
         raise AuditException(f"不支持的操作, 无法判断权限")
+
+    def _is_terminable_by_reviewer(self, actor: Users) -> bool:
+        """SQL 上线工单执行前, 已经过的和当前的审批节点均可终止工单"""
+        nodes = self.audit.audit_auth_groups.split(",")
+        if self.audit.current_status == WorkflowStatus.WAITING:
+            current = str(self.audit.current_audit)
+            if current not in nodes:
+                return False
+            nodes = nodes[: nodes.index(current) + 1]
+        elif self.workflow.status not in (
+            "workflow_review_pass",
+            "workflow_timingtask",
+        ):
+            return False
+        group_ids = [int(node) for node in nodes if node.isdecimal()]
+        return (
+            actor.groups.filter(id__in=group_ids).exists()
+            and actor.resource_group.filter(
+                group_id=self.resource_group_id, is_deleted=0
+            ).exists()
+        )
 
     def operate(
         self, action: WorkflowAction, actor: Users, remark: str
     ) -> WorkflowAuditDetail:
         """操作已提交的工单"""
-        if not self.audit:
-            raise AuditException(f"给定工单未绑定审批信息, 无法进行操作")
         self.can_operate(action, actor)
 
         if action == WorkflowAction.PASS:

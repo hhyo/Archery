@@ -16,14 +16,21 @@ from django.contrib.auth.decorators import permission_required
 from django.db import transaction
 from django.db.models import Q
 from django.http import HttpResponse, HttpResponseRedirect
+from django.utils.translation import gettext as _
 from django.shortcuts import render
-from django.urls import reverse
 from django_q.tasks import async_task
 
 from common.config import SysConfig
 from common.utils.const import WorkflowStatus, WorkflowType, WorkflowAction
 from common.utils.extend_json_encoder import ExtendJSONEncoder
-from sql.models import QueryPrivilegesApply, QueryPrivileges, Instance, ResourceGroup
+from sql.engines import get_engine
+from sql.models import (
+    QueryPrivilegesApply,
+    QueryPrivileges,
+    Instance,
+    ResourceGroup,
+    WorkflowAudit,
+)
 from sql.notify import notify_for_audit
 from sql.utils.resource_group import user_groups, user_instances
 from sql.utils.workflow_audit import Audit, AuditException, get_auditor
@@ -79,9 +86,9 @@ def query_priv_check(user, instance, db_name, sql_content, limit_num):
                 ):
                     # 没有库表查询权限时的staus为2
                     result["status"] = 2
-                    result["msg"] = (
-                        f"你无{table['schema']}.{table['name']}表的查询权限！请先到查询权限管理进行申请"
-                    )
+                    result["msg"] = _(
+                        "你无%(database)s.%(table)s表的查询权限！请先到查询权限管理进行申请"
+                    ) % {"database": table["schema"], "table": table["name"]}
                     return result
             # 获取查询涉及库/表权限的最小limit限制，和前端传参作对比，取最小值
             for table in table_ref:
@@ -95,12 +102,43 @@ def query_priv_check(user, instance, db_name, sql_content, limit_num):
                 f"无法校验查询语句权限，{instance.instance_name}，{sql_content}，{traceback.format_exc()}"
             )
             result["status"] = 1
-            result["msg"] = f"无法校验查询语句权限，请联系管理员，错误信息：{msg}"
+            result["msg"] = _(
+                "无法校验查询语句权限，请联系管理员，错误信息：%(error)s"
+            ) % {"error": msg}
     # 其他类型实例仅校验库权限
     else:
-        # 先获取查询语句涉及的库，redis、mssql、pgsql/gaussdb特殊处理，仅校验当前选择的库
-        if instance.db_type in ["redis", "mssql", "pgsql", "gaussdb"]:
+        # 先获取查询语句涉及的库，redis、mssql、pgsql/gaussdb、mqtt/rabbitmq特殊处理，仅校验当前选择的库
+        if instance.db_type in [
+            "redis",
+            "mssql",
+            "pgsql",
+            "gaussdb",
+            "mqtt",
+            "rabbitmq",
+        ]:
             dbs = [db_name]
+        elif instance.db_type == "iotdb":
+            # IoTDB 只开放能确定来源的查询写法，由引擎收集 FROM/JOIN 和 WHERE
+            # 子查询中直接引用的全部库，不在白名单内的写法拒绝执行。
+            try:
+                dbs = get_engine(instance=instance).query_databases(
+                    db_name, sql_content
+                )
+            except Exception as msg:
+                result["status"] = 1
+                result["msg"] = _(
+                    "无法校验查询语句权限，请联系管理员，错误信息：%(error)s"
+                ) % {"error": msg}
+                return result
+            # SHOW DATABASES 会列出实例的全部库名，只对拥有全部库权限的用户开放。
+            if dbs is None:
+                if not _db_priv(user, instance, "*"):
+                    result["status"] = 2
+                    result["msg"] = _(
+                        "SHOW DATABASES 需要该实例全部库（*）的查询权限！请先到查询权限管理进行申请"
+                    )
+                    return result
+                dbs = ["*"]
         else:
             dbs = [
                 i["schema"].strip("`")
@@ -117,9 +155,9 @@ def query_priv_check(user, instance, db_name, sql_content, limit_num):
             if not _db_priv(user, instance, db_name):
                 # 没有库表查询权限时的staus为2
                 result["status"] = 2
-                result["msg"] = (
-                    f"你无{db_name}数据库的查询权限！请先到查询权限管理进行申请"
-                )
+                result["msg"] = _(
+                    "你无%(database)s数据库的查询权限！请先到查询权限管理进行申请"
+                ) % {"database": db_name}
                 return result
         # 有所有库权限则获取最小limit值
         for db_name in dbs:
@@ -179,6 +217,15 @@ def query_priv_apply_list(request):
 
     # QuerySet 序列化
     rows = [row for row in lists]
+    audit_by_workflow_id = {
+        audit.workflow_id: audit.audit_id
+        for audit in WorkflowAudit.objects.filter(
+            workflow_type=WorkflowType.QUERY,
+            workflow_id__in=[row["apply_id"] for row in rows],
+        )
+    }
+    for row in rows:
+        row["audit_id"] = audit_by_workflow_id.get(row["apply_id"])
 
     result = {"total": count, "rows": rows}
     # 返回查询结果
@@ -214,7 +261,7 @@ def query_priv_apply(request):
     if int(priv_type) == 1:
         if not (title and instance_name and db_list and valid_date and limit_num):
             result["status"] = 1
-            result["msg"] = "请填写完整"
+            result["msg"] = _("请填写完整")
             return HttpResponse(json.dumps(result), content_type="application/json")
     elif int(priv_type) == 2:
         if not (
@@ -226,7 +273,7 @@ def query_priv_apply(request):
             and limit_num
         ):
             result["status"] = 1
-            result["msg"] = "请填写完整"
+            result["msg"] = _("请填写完整")
             return HttpResponse(json.dumps(result), content_type="application/json")
     try:
         user_instances(request.user, tag_codes=["can_read"]).get(
@@ -234,14 +281,14 @@ def query_priv_apply(request):
         )
     except Instance.DoesNotExist:
         result["status"] = 1
-        result["msg"] = "你所在组未关联该实例！"
+        result["msg"] = _("你所在组未关联该实例！")
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     # 库权限
     ins = Instance.objects.get(instance_name=instance_name)
     if int(priv_type) == 2 and ins.db_type != "mysql":
         result["status"] = 1
-        result["msg"] = "仅 MySQL 支持表级查询权限申请"
+        result["msg"] = _("仅 MySQL 支持表级查询权限申请")
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     if int(priv_type) == 1:
@@ -249,9 +296,9 @@ def query_priv_apply(request):
         for db_name in db_list:
             if _db_priv(user, ins, db_name):
                 result["status"] = 1
-                result["msg"] = (
-                    f"你已拥有{instance_name}实例{db_name}库权限，不能重复申请"
-                )
+                result["msg"] = _(
+                    "你已拥有%(instance)s实例%(db)s库权限，不能重复申请"
+                ) % {"instance": instance_name, "db": db_name}
                 return HttpResponse(json.dumps(result), content_type="application/json")
 
     # 表权限
@@ -259,17 +306,17 @@ def query_priv_apply(request):
         # 先检查是否拥有库权限
         if _db_priv(user, ins, db_name):
             result["status"] = 1
-            result["msg"] = (
-                f"你已拥有{instance_name}实例{db_name}库的全部权限，不能重复申请"
-            )
+            result["msg"] = _(
+                "你已拥有%(instance)s实例%(db)s库的全部权限，不能重复申请"
+            ) % {"instance": instance_name, "db": db_name}
             return HttpResponse(json.dumps(result), content_type="application/json")
         # 检查申请账号是否已拥有该表的查询权限
         for tb_name in table_list:
             if _tb_priv(user, ins, db_name, tb_name):
                 result["status"] = 1
-                result["msg"] = (
-                    f"你已拥有{instance_name}实例{db_name}.{tb_name}表的查询权限，不能重复申请"
-                )
+                result["msg"] = _(
+                    "你已拥有%(instance)s实例%(db)s.%(table)s表的查询权限，不能重复申请"
+                ) % {"instance": instance_name, "db": db_name, "table": tb_name}
                 return HttpResponse(json.dumps(result), content_type="application/json")
 
     apply_info = QueryPrivilegesApply(
@@ -298,9 +345,9 @@ def query_priv_apply(request):
         with transaction.atomic():
             audit_handler.create_audit()
     except AuditException as e:
-        logger.error(f"新建审批流失败, {str(e)}")
+        logger.info("新建审批流失败, reason=%s", e)
         result["status"] = 1
-        result["msg"] = "新建审批流失败, 请联系管理员"
+        result["msg"] = _("新建审批流失败, 请联系管理员")
         return HttpResponse(json.dumps(result), content_type="application/json")
     _query_apply_audit_call_back(
         audit_handler.workflow.apply_id, audit_handler.audit.current_status
@@ -402,24 +449,24 @@ def query_priv_modify(request):
         try:
             id_list = [int(i) for i in privilege_ids_str.split(",") if i.strip()]
         except ValueError:
-            result["msg"] = "privilege_ids 参数格式错误"
+            result["msg"] = _("privilege_ids 参数格式错误")
             result["status"] = 1
             return HttpResponse(json.dumps(result), content_type="application/json")
     elif privilege_id:
         try:
             id_list = [int(privilege_id)]
         except ValueError:
-            result["msg"] = "privilege_id 参数格式错误"
+            result["msg"] = _("privilege_id 参数格式错误")
             result["status"] = 1
             return HttpResponse(json.dumps(result), content_type="application/json")
     else:
-        result["msg"] = "请传入 privilege_id 或 privilege_ids"
+        result["msg"] = _("请传入 privilege_id 或 privilege_ids")
         result["status"] = 1
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     privileges = QueryPrivileges.objects.filter(privilege_id__in=id_list)
     if not privileges.exists():
-        result["msg"] = "待操作权限不存在"
+        result["msg"] = _("待操作权限不存在")
         result["status"] = 1
         return HttpResponse(json.dumps(result), content_type="application/json")
 
@@ -449,7 +496,9 @@ def query_priv_audit(request):
         audit_status = WorkflowAction(int(request.POST["audit_status"]))
     except ValueError as e:
         return render(
-            request, "error.html", {"errMsg": f"audit_status 参数错误, {str(e)}"}
+            request,
+            "error.html",
+            {"errMsg": _("audit_status 参数错误, %(error)s") % {"error": str(e)}},
         )
     audit_remark = request.POST.get("audit_remark")
 
@@ -459,7 +508,7 @@ def query_priv_audit(request):
     try:
         sql_query_apply = QueryPrivilegesApply.objects.get(apply_id=apply_id)
     except QueryPrivilegesApply.DoesNotExist:
-        return render(request, "error.html", {"errMsg": "工单不存在"})
+        return render(request, "error.html", {"errMsg": _("工单不存在")})
     auditor = get_auditor(workflow=sql_query_apply)
     # 使用事务保持数据一致性
     with transaction.atomic():
@@ -468,7 +517,11 @@ def query_priv_audit(request):
                 audit_status, request.user, audit_remark
             )
         except AuditException as e:
-            return render(request, "error.html", {"errMsg": f"审核失败: {str(e)}"})
+            return render(
+                request,
+                "error.html",
+                {"errMsg": _("审核失败: %(error)s") % {"error": str(e)}},
+            )
         # 统一 call back, 内部做授权和更新数据库内容
         _query_apply_audit_call_back(
             auditor.audit.workflow_id, auditor.audit.current_status
@@ -483,7 +536,7 @@ def query_priv_audit(request):
         task_name=f"query-priv-audit-{apply_id}",
     )
 
-    return HttpResponseRedirect(reverse("sql:queryapplydetail", args=(apply_id,)))
+    return HttpResponseRedirect(f"/workflow/{auditor.audit.audit_id}/")
 
 
 def _table_ref(sql_content, instance, db_name):

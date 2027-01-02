@@ -1,10 +1,11 @@
 # -*- coding: UTF-8 -*-
+from django.utils.translation import gettext as _
 import logging
 import traceback
 import MySQLdb
 import MySQLdb.cursors
 import MySQLdb.converters
-import pymysql
+from pymysql.converters import escape_string
 import re
 import regex as safe_regex
 from enum import Enum
@@ -94,6 +95,7 @@ class MysqlForkType(Enum):
 class MysqlEngine(EngineBase):
     name = "MySQL"
     info = "MySQL engine"
+    support_data_masking = True
     test_query = "SELECT 1"
     _server_version = None
     _server_fork_type = None
@@ -195,7 +197,7 @@ class MysqlEngine(EngineBase):
         value = str(value)
         if "\x00" in value:
             raise ValueError("参数值不合法")
-        return f"'{pymysql.escape_string(value)}'"
+        return f"'{escape_string(value)}'"
 
     @staticmethod
     def _quote_account_part(value):
@@ -361,7 +363,7 @@ class MysqlEngine(EngineBase):
 
     def escape_string(self, value: str) -> str:
         """字符串参数转义"""
-        return pymysql.escape_string(value)
+        return escape_string(value)
 
     @property
     def auto_backup(self):
@@ -1246,18 +1248,18 @@ class MysqlEngine(EngineBase):
             result["filtered_sql"] = sql.strip()
         except IndexError:
             result["bad_query"] = True
-            result["msg"] = "没有有效的SQL语句"
+            result["msg"] = _("没有有效的SQL语句")
         if re.match(r"^select|^show|^explain", sql, re.I) is None:
             result["bad_query"] = True
-            result["msg"] = "不支持的查询语法类型!"
+            result["msg"] = _("不支持的查询语法类型!")
         if "*" in sql:
             result["has_star"] = True
-            result["msg"] = "SQL语句中含有 * "
+            result["msg"] = _("SQL语句中含有 * ")
         if self._sql_is_forbidden_account_statement(
             sql
         ) or self._sql_references_forbidden_privilege_object(db_name, sql):
             result["bad_query"] = True
-            result["msg"] = "您无权查看该表"
+            result["msg"] = _("您无权查看该表")
             return result
         # select语句先使用Explain判断语法是否正确
         if re.match(r"^select", sql, re.I):

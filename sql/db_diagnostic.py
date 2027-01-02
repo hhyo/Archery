@@ -1,4 +1,5 @@
 import logging
+import re
 import traceback
 import MySQLdb
 
@@ -7,6 +8,7 @@ import json
 from django.contrib.auth.decorators import permission_required
 
 from django.http import HttpResponse
+from django.utils.translation import gettext as _
 
 from sql.engines import get_engine
 from common.utils.extend_json_encoder import ExtendJSONEncoder, ExtendJSONEncoderBytes
@@ -14,6 +16,24 @@ from sql.utils.resource_group import user_instances
 from .models import Instance
 
 logger = logging.getLogger("default")
+
+
+def stringify_big_thread_ids(rows):
+    """TiDB的会话id有19位，超过js的安全整数范围，以数字返回时前端会丢失精度，改为字符串返回"""
+    for row in rows:
+        if isinstance(row.get("id"), int) and row["id"] >= 2**53:
+            row["id"] = str(row["id"])
+
+
+def load_thread_ids(instance, thread_ids):
+    """解析前端传入的会话id，只还原stringify_big_thread_ids转出的字符串，其他内容交由引擎校验"""
+    thread_ids = json.loads(thread_ids)
+    if instance.db_type in ["mysql", "doris"] and isinstance(thread_ids, list):
+        for n, text in enumerate(thread_ids):
+            is_id = isinstance(text, str) and re.fullmatch("[1-9][0-9]{15,19}", text)
+            if is_id and int(text) >= 2**53:
+                thread_ids[n] = int(text)
+    return thread_ids
 
 
 # 问题诊断--进程列表
@@ -28,7 +48,7 @@ def process(request):
     try:
         instance = user_instances(request.user).get(instance_name=instance_name)
     except Instance.DoesNotExist:
-        result = {"status": 1, "msg": "你所在组未关联该实例", "data": []}
+        result = {"status": 1, "msg": _("你所在组未关联该实例"), "data": []}
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     query_engine = get_engine(instance=instance)
@@ -38,6 +58,8 @@ def process(request):
     if query_result:
         if not query_result.error:
             processlist = query_result.to_dict()
+            if instance.db_type in ["mysql", "doris"]:
+                stringify_big_thread_ids(processlist)
             result = {"status": 0, "msg": "ok", "rows": processlist}
         else:
             result = {"status": 1, "msg": query_result.error}
@@ -58,17 +80,20 @@ def create_kill_session(request):
     try:
         instance = user_instances(request.user).get(instance_name=instance_name)
     except Instance.DoesNotExist:
-        result = {"status": 1, "msg": "你所在组未关联该实例", "data": []}
+        result = {"status": 1, "msg": _("你所在组未关联该实例"), "data": []}
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     result = {"status": 0, "msg": "ok", "data": []}
     query_engine = get_engine(instance=instance)
     try:
-        result["data"] = query_engine.get_kill_command(json.loads(thread_ids))
+        result["data"] = query_engine.get_kill_command(
+            load_thread_ids(instance, thread_ids)
+        )
     except AttributeError:
         result = {
             "status": 1,
-            "msg": "暂时不支持{}类型数据库通过进程id构建请求".format(instance.db_type),
+            "msg": _("暂时不支持%(db_type)s类型数据库通过进程id构建请求")
+            % {"db_type": instance.db_type},
             "data": [],
         }
         return HttpResponse(json.dumps(result), content_type="application/json")
@@ -89,13 +114,13 @@ def kill_session(request):
     try:
         instance = user_instances(request.user).get(instance_name=instance_name)
     except Instance.DoesNotExist:
-        result = {"status": 1, "msg": "你所在组未关联该实例", "data": []}
+        result = {"status": 1, "msg": _("你所在组未关联该实例"), "data": []}
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     engine = get_engine(instance=instance)
     r = None
     if instance.db_type in ["mysql", "doris", "clickhouse", "gaussdb"]:
-        r = engine.kill(json.loads(thread_ids))
+        r = engine.kill(load_thread_ids(instance, thread_ids))
     elif instance.db_type == "mongo":
         r = engine.kill_op(json.loads(thread_ids))
     elif instance.db_type == "oracle":
@@ -105,7 +130,8 @@ def kill_session(request):
     else:
         result = {
             "status": 1,
-            "msg": "暂时不支持{}类型数据库终止会话".format(instance.db_type),
+            "msg": _("暂时不支持%(db_type)s类型数据库终止会话")
+            % {"db_type": instance.db_type},
             "data": [],
         }
         return HttpResponse(json.dumps(result), content_type="application/json")
@@ -129,7 +155,7 @@ def tablespace(request):
     try:
         instance = user_instances(request.user).get(instance_name=instance_name)
     except Instance.DoesNotExist:
-        result = {"status": 1, "msg": "你所在组未关联该实例", "data": []}
+        result = {"status": 1, "msg": _("你所在组未关联该实例"), "data": []}
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     query_engine = get_engine(instance=instance)
@@ -137,7 +163,8 @@ def tablespace(request):
     if not query_result.rows and not query_result.error:
         result = {
             "status": 1,
-            "msg": "暂时不支持{}类型数据库的表空间信息查询".format(instance.db_type),
+            "msg": _("暂时不支持%(db_type)s类型数据库的表空间信息查询")
+            % {"db_type": instance.db_type},
             "data": [],
         }
         return HttpResponse(json.dumps(result), content_type="application/json")
@@ -164,7 +191,7 @@ def trxandlocks(request):
     try:
         instance = user_instances(request.user).get(instance_name=instance_name)
     except Instance.DoesNotExist:
-        result = {"status": 1, "msg": "你所在组未关联该实例", "data": []}
+        result = {"status": 1, "msg": _("你所在组未关联该实例"), "data": []}
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     query_engine = get_engine(instance=instance)
@@ -175,7 +202,8 @@ def trxandlocks(request):
     else:
         result = {
             "status": 1,
-            "msg": "暂时不支持{}类型数据库的锁等待查询".format(instance.db_type),
+            "msg": _("暂时不支持%(db_type)s类型数据库的锁等待查询")
+            % {"db_type": instance.db_type},
             "data": [],
         }
         return HttpResponse(json.dumps(result), content_type="application/json")
@@ -201,7 +229,7 @@ def innodb_trx(request):
     try:
         instance = user_instances(request.user).get(instance_name=instance_name)
     except Instance.DoesNotExist:
-        result = {"status": 1, "msg": "你所在组未关联该实例", "data": []}
+        result = {"status": 1, "msg": _("你所在组未关联该实例"), "data": []}
         return HttpResponse(json.dumps(result), content_type="application/json")
 
     query_engine = get_engine(instance=instance)
@@ -210,7 +238,8 @@ def innodb_trx(request):
     except AttributeError:
         result = {
             "status": 1,
-            "msg": "暂时不支持{}类型数据库的长事务查询".format(instance.db_type),
+            "msg": _("暂时不支持%(db_type)s类型数据库的长事务查询")
+            % {"db_type": instance.db_type},
             "data": [],
         }
         return HttpResponse(json.dumps(result), content_type="application/json")

@@ -11,7 +11,7 @@ class OpenaiClient:
         all_config = SysConfig()
         self.base_url = all_config.get("openai_base_url", "")
         self.api_key = all_config.get("openai_api_key", "")
-        self.default_chat_model = all_config.get("default_chat_model", "gpt-3.5-turbo")
+        self.default_chat_model = all_config.get("default_chat_model", "gpt-5.6-terra")
         self.default_query_template = all_config.get(
             "default_query_template",
             "你是一个熟悉 {{db_type}} 的工程师, 我会给你一些基本信息和要求, 你会生成一个查询语句给我使用, 不要返回任何注释和序号, 仅返回查询语句：{{table_schema}} \n {{user_input}}",

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% load format_tags %}
+{% load format_tags i18n %}
 
 {% block title %}{{ workflow_detail.workflow_name }}-{{ block.super }}{% endblock %}
 {% block content %}
@@ -7,14 +7,15 @@
         <h4 style="display: inline;">
             <a target="_blank"
                href="{{ workflow_detail.demand_url }}">{{ workflow_detail.workflow_name }}</a>
+            {% if audit_id %}<small>#{{ audit_id }}</small>{% endif %}
         </h4>
         <!--只允许发起人提交其他实例-->
         {% if user.username == workflow_detail.engineer and not workflow_detail.is_offline_export %}
-            <a type='button' id="btnSubmitOtherCluster" class='btn btn-warning' href="/submitotherinstance/">上线其他实例</a>
+            <a type='button' id="btnSubmitOtherCluster" class='btn btn-warning' href="/submitotherinstance/">{% translate "上线其他实例" %}</a>
         {% endif %}
         {% if is_can_review or is_can_execute or is_can_rollback or user.is_superuser %}
             {% if not workflow_detail.is_offline_export %}
-                <a type='button' id="btnViewSql" class='btn btn-default' onclick="loading(this)" href="/editsql/">查看提交信息</a>
+                <a type='button' id="btnViewSql" class='btn btn-default' onclick="loading(this)" href="/editsql/">{% translate "查看提交信息" %}</a>
             {% endif %}
         {% endif %}
     </div>
@@ -22,47 +23,49 @@
     <input type="hidden" id="editSqlContent" value="{{ workflow_detail.sqlworkflowcontent.sql_content }}"/>
     <hr>
     <h4>
-        审批流
+        {% translate "审批流" %}
     </h4>
     <h5>
     {% include "workflow_display.html" %}
+    </h5>
     <h4>
-        其他信息
+        {% if workflow_detail.is_offline_export %}{% translate "申请信息" %}{% else %}{% translate "其他信息" %}{% endif %}
     </h4>
     <table data-toggle="table" class="table table-striped table-hover"
-           style="table-layout:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+           style="{% if workflow_detail.is_offline_export %}table-layout:fixed;white-space:normal;overflow-wrap:anywhere;{% else %}table-layout:inherit;white-space:nowrap;{% endif %}overflow:hidden;text-overflow:ellipsis;">
         <thead>
         <tr>
             <th>
-                发起人
+                {% translate "发起人" %}
             </th>
             <th>
-                目标实例
+                {% translate "目标实例" %}
             </th>
             <th>
-                数据库
+                {% translate "数据库" %}
             </th>
             <th>
-                发起时间
+                {% translate "发起时间" %}
             </th>
             <th>
-                可执行时间范围
+                {% translate "可执行时间范围" %}
             </th>
             <th>
-                结束时间
+                {% translate "结束时间" %}
             </th>
             <th>
-                备份
+                {% translate "备份" %}
             </th>
             <th>
-                当前状态
+                {% translate "当前状态" %}
             </th>
             <th>
-                组
+                {% translate "组" %}
             </th>
             <th>
-                类型
+                {% translate "类型" %}
             </th>
+
         </tr>
         </thead>
         <tbody>
@@ -83,17 +86,17 @@
                 {% if workflow_detail.run_date_start and workflow_detail.run_date_end %}
                     {{ workflow_detail.run_date_start }} / {{ workflow_detail.run_date_end }}
                 {% else %}
-                    无限制
+                    {% translate "无限制" %}
                 {% endif %}
             </td>
             <td>
-                {{ workflow_detail.finish_time }}
+                {{ workflow_detail.finish_time|default_if_none:"—" }}
             </td>
             <td>
                 {% if workflow_detail.is_backup %}
-                    是
+                    {% translate "是" %}
                 {% else %}
-                    否
+                    {% translate "否" %}
                 {% endif %}
             </td>
             <td>
@@ -102,27 +105,39 @@
                 {% else %}
                     <font color="red">
                 {% endif %}
-                <B id="workflow_detail_disaply">{{ workflow_detail.get_status_display }}</B></font>
+                <B id="workflow_detail_disaply">{% translate workflow_detail.status %}</B></font>
                 <span hidden="hidden" id="workflow_detail_status">{{ workflow_detail.status }}</span>
             </td>
             <td>
                 {{ workflow_detail.group_name }}
             </td>
             <td>
-                {{ workflow_detail.get_syntax_type_display }}
+                {% translate workflow_detail.get_syntax_type_display %}
             </td>
+
         </tr>
         </tbody>
     </table>
+    {% if workflow_detail.is_offline_export %}
+        <table class="table table-striped table-hover">
+            <thead><tr><th>{% translate "导出格式" %}</th><th>{% translate "导出文件" %}</th></tr></thead>
+            <tbody><tr>
+                <td id="export-format-display">
+                    {% if workflow_detail.export_format == "xlsx" %}Excel{% elif workflow_detail.export_format == "csv" %}CSV{% elif workflow_detail.export_format == "sql" %}SQL{% elif workflow_detail.export_format == "json" %}JSON{% elif workflow_detail.export_format == "xml" %}XML{% else %}{{ workflow_detail.export_format }}{% endif %}
+                </td>
+                <td style="overflow-wrap:anywhere;">{{ workflow_detail.file_name|default:_("尚未生成文件") }}</td>
+            </tr></tbody>
+        </table>
+    {% endif %}
     <br>
 
     <!-- Nav tabs -->
     <ul id="nav-tabs" class="nav nav-tabs" role="tablist">
         <li id="detail_tab" class="active">
-            <a href="#detail" role="tab" data-toggle="tab">工单详情</a>
+            <a href="#detail" role="tab" data-toggle="tab">{% translate "工单详情" %}</a>
         </li>
         <li id="logs_tab">
-            <a href="#logs" role="tab" data-toggle="tab">工单日志</a>
+            <a href="#logs" role="tab" data-toggle="tab">{% translate "工单日志" %}</a>
         </li>
     </ul>
     <!-- Tab panes -->
@@ -131,7 +146,7 @@
         <div id="detail" role="tabpanel" class="tab-pane fade in active table-responsive">
             <!-- 自定义操作按钮-->
             <div id="detail-toolbar" class="btn-group right">
-                <button id="expandAllRows" class="btn btn-default navbar-btn" type="button">展开全部</button>
+                <button id="expandAllRows" class="btn btn-default navbar-btn" type="button">{% translate "展开全部" %}</button>
             </div>
             <table id="tb-detail" data-toggle="table" class="table table-condensed"
                    style="table-layout:inherit;word-break:break-word;overflow:hidden;text-overflow:ellipsis;"></table>
@@ -142,7 +157,7 @@
                     <thead>
                     <tr>
                         <th>
-                            操作信息
+                            {% translate "操作信息" %}
                         </th>
                     </tr>
                     </thead>
@@ -168,70 +183,77 @@
 
     <!--审核备注输入框-->
     {% if is_can_review or is_can_cancel %}
-        <textarea id="remark" name="remark" class="form-control" data-name="审核备注"
-                  placeholder="请填写审核备注/终止原因" rows=3></textarea>
+        <textarea id="remark" name="remark" class="form-control" data-name="{% translate "审核备注" %}"
+                  placeholder="{% translate "请填写审核备注/终止原因" %}" rows=3></textarea>
         <br>
     {% endif %}
     <!--审核人修改可执行时间按钮-->
     {% if is_can_review %}
-        <form id="from-passed" action="/passed/" method="post" style="display:inline-block;">
+        <form id="form-execution-window" action="/api/v1/sql-workflows/{{ audit_id }}/execution-window/" method="post" style="display:inline-block;">
             {% csrf_token %}
             <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
-            <input type="hidden" id="audit_remark" name="audit_remark" value="">
             <input type="button" class="btn btn-info" data-toggle="modal" data-target="#Executabletime"
-                   value="可执行时间变更"/>
+                   value="{% translate "可执行时间变更" %}"/>
         </form>
     {% endif %}
     <!--审核通过按钮-->
     {% if is_can_review %}
-        <form id="from-passed" action="/passed/" method="post" style="display:inline-block;">
+        <form id="form-approval" action="/api/v1/sql-workflows/{{ audit_id }}/approval/" method="post" style="display:inline-block;">
             {% csrf_token %}
             <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
             <input type="hidden" id="audit_remark" name="audit_remark" value="">
-            <input type="button" id="btnPass" class="btn btn-success" value="审核通过"/>
+            <input type="button" id="btnPass" class="btn btn-success" value="{% translate "审核通过" context "workflow action" %}"/>
         </form>
     {% endif %}
     <!--立即执行按钮-->
     {% if is_can_execute %}
-        <form id="from-execute" action="/execute/" method="post" style="display:inline-block;">
+        <form id="from-execute" action="/api/v1/sql-workflows/{{ audit_id }}/execution/" method="post" style="display:inline-block;">
             {% csrf_token %}
             <input type="hidden" name="mode" value="auto">
             <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
             <input type="button" id="btnExecuteOnly" class="btn btn-danger"
-                   value="立即执行"/>
+                   value="{% if workflow_detail.status == 'workflow_exception' %}{% translate "重新执行" %}{% else %}{% translate "立即执行" %}{% endif %}"/>
         </form>
         {% if manual %}
-            <form id="from-execute-manual" action="/execute/" method="post" style="display:inline-block;">
+            <form id="from-execute-manual" action="/api/v1/sql-workflows/{{ audit_id }}/execution/" method="post" style="display:inline-block;">
                 {% csrf_token %}
                 <input type="hidden" name="mode" value="manual">
                 <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
                 <input type="button" id="btnExecuteOnly-manual" class="btn btn-warning"
-                       value="已手动完成"/>
+                       value="{% translate "已手动完成" %}"/>
             </form>
         {% endif %}
     {% endif %}
     <!--定时执行按钮-->
     {% if is_can_timingtask %}
         {% if workflow_detail.status == 'workflow_review_pass' %}
-            <input type="button" class="btn btn-info" data-toggle="modal" data-target="#cronComfirm" value="定时执行"/>
+            <input type="button" class="btn btn-info" data-toggle="modal" data-target="#cronComfirm" value="{% translate "定时执行" %}"/>
         {% elif workflow_detail.status == 'workflow_timingtask' %}
-            <input type="button" class="btn btn-info" data-toggle="modal" data-target="#cronComfirm" value="执行时间变更"/>
+            <input type="button" class="btn btn-info" data-toggle="modal" data-target="#cronComfirm" value="{% translate "执行时间变更" %}"/>
         {% endif %}
     {% endif %}
+    <!--审核拒绝按钮-->
+    {% if is_can_review %}
+        <form id="form-reject" action="/api/v1/sql-workflows/{{ audit_id }}/rejection/" method="post" style="display:inline-block;">
+            {% csrf_token %}
+            <input type="hidden" id="reject_remark" name="reject_remark" value="">
+            <input type="button" id="btnReject" class="btn btn-default" value="{% translate "审核拒绝" %}"/>
+        </form>
+    {% endif %}
     <!--终止执行按钮-->
-    {% if is_can_review or is_can_cancel %}
-        <form id="form-cancel" action="/cancel/" method="post" style="display:inline-block;">
+    {% if is_can_cancel %}
+        <form id="form-cancel" action="/api/v1/sql-workflows/{{ audit_id }}/cancellation/" method="post" style="display:inline-block;">
             {% csrf_token %}
             <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
             <input type="hidden" id="cancel_remark" name="cancel_remark" value="">
-            <input type="button" id="btnCancel" class="btn btn-default" value="终止流程"/>
+            <input type="button" id="btnCancel" class="btn btn-default" value="{% translate "终止流程" %}"/>
         </form>
     {% endif %}
     {% if workflow_detail.status == 'workflow_finish' and workflow_detail.is_offline_export %}
         <form id="form-download" class="form-horizontal">
-            <button type="button" id="btnDownload" data-loading-text="下载中..."
+            <button type="button" id="btnDownload" data-loading-text="{% translate "下载中..." %}"
                      class="btn btn-info">
-                下载文件
+                {% translate "下载文件" %}
             </button>
         </form>
     {% endif %}
@@ -242,14 +264,14 @@
                 {% csrf_token %}
                 <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
                 <input type="submit" id="btnRollback" onclick="loading(this)" class="btn btn-default"
-                       value="查看回滚SQL"/>
+                       value="{% translate "查看回滚SQL" %}"/>
             </form>
             <form action="/rollback/" method="get" style="display:inline-block;">
                 {% csrf_token %}
                 <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
                 <input type="hidden" name="download" value="true">
                 <input type="submit" id="btnRollback" onclick="loading(this)" class="btn btn-info"
-                       value="下载回滚SQL"/>
+                       value="{% translate "下载回滚SQL" %}"/>
             </form>
         {% endif %}
     {% endif %}
@@ -261,24 +283,24 @@
             {% if workflow_detail.is_offline_export %}
                 <!-- 离线导出工单跳转到导出提交页 -->
                 <a type='button' id="btnEditSql" onclick="loading(this)" class='btn btn-default'
-                   href="/sqlexportsubmit/?source=resubmit">重新修改</a>
+                   href="/sqlexportsubmit/?source=resubmit">{% translate "重新修改" %}</a>
             {% else %}
                 <!-- 非离线导出工单跳转到上线变更提交页 -->
                 <a type='button' id="btnEditSql" onclick="loading(this)" class='btn btn-default'
-                   href="/editsql/">重新修改</a>
+                   href="/editsql/">{% translate "重新修改" %}</a>
             {% endif %}
         {% endif %}
     {% endif %}
 
     <!-- 定时执行弹出框 -->
-    <form id="from-addsqlcronjob" action="/timingtask/" method="post" style="display:inline-block;">
+    <form id="from-addsqlcronjob" action="/api/v1/sql-workflows/{{ audit_id }}/schedule/" method="post" style="display:inline-block;">
         <div class="modal fade" id="cronComfirm" tabindex="-1" role="dialog" aria-labelledby="myModalLabel">
             <div class="modal-dialog" role="document">
                 <div class="modal-content">
                     <div class="modal-header ">
                         <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span
                                 aria-hidden="true">×</span></button>
-                        <h4 class="modal-title text-danger">定时执行SQL</h4>
+                        <h4 class="modal-title text-danger">{% translate "定时执行SQL" %}</h4>
                     </div>
                     {% csrf_token %}
                     <div class="modal-body">
@@ -286,16 +308,17 @@
                             <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
                             <div class='input-group date' id='datetimepicker'>
                                 <input id="run_date" name="run_date" type='text' autocomplete="off" class="form-control"
-                                       placeholder="请选择执行时间"/>
+                                       placeholder="{% translate "请选择执行时间" %}"/>
                                 <span class="input-group-addon"><span class="glyphicon glyphicon-time"></span></span>
                             </div>
+                            {% include "server_time_hint.html" with hint_id="run_date_hint" %}
                         </div>
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-info" data-dismiss="modal">取消</button>
+                        <button type="button" class="btn btn-info" data-dismiss="modal">{% translate "取消" %}</button>
 
                         <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
-                        <input type="button" id="btnAddsqlcronjob" class="btn btn-danger" value="确认提交"/>
+                        <input type="button" id="btnAddsqlcronjob" class="btn btn-danger" value="{% translate "确认提交" %}"/>
                     </div>
 
                 </div>
@@ -306,9 +329,9 @@
     <!-- 执行进度弹出框-->
     <!-- 自定义操作按钮-->
     <div id="osc-toolbar" class="btn-group left" style="display:none;">
-        <button id="pause_osc" class="btn btn-warning" type="button">暂停</button>
-        <button id="resume_osc" class="btn btn-success" type="button">恢复</button>
-        <button id="kill_osc" class="btn btn-danger" type="button">终止</button>
+        <button id="pause_osc" class="btn btn-warning" type="button">{% translate "暂停" %}</button>
+        <button id="resume_osc" class="btn btn-success" type="button">{% translate "恢复" %}</button>
+        <button id="kill_osc" class="btn btn-danger" type="button">{% translate "终止" %}</button>
     </div>
     <div class="modal fade" id="osc_percent">
         <div class="modal-dialog modal-lg">
@@ -316,7 +339,7 @@
                 <div class="modal-header">
                     <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span
                             aria-hidden="true">×</span></button>
-                    <h4 class="modal-title text-danger">执行进度</h4>
+                    <h4 class="modal-title text-danger">{% translate "执行进度" %}</h4>
                 </div>
                 <div class="modal-body">
                     <div class="table-responsive">
@@ -331,14 +354,14 @@
         </div>
     </div>
     <!-- 修改可执行时间弹出框 -->
-    <form id="from-alterexecutabletime" action="/alter_run_date/" method="post" style="display:inline-block;">
+    <form id="from-alterexecutabletime" action="/api/v1/sql-workflows/{{ audit_id }}/execution-window/" method="post" style="display:inline-block;">
         <div class="modal fade" id="Executabletime" tabindex="-1" role="dialog" aria-labelledby="myModalLabel">
             <div class="modal-dialog" role="document">
                 <div class="modal-content">
                     <div class="modal-header ">
                         <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span
                                 aria-hidden="true">×</span></button>
-                        <h4 class="modal-title text-danger">修改可执行时间</h4>
+                        <h4 class="modal-title text-danger">{% translate "修改可执行时间" %}</h4>
                     </div>
                     {% csrf_token %}
                     <div class="modal-body">
@@ -347,17 +370,18 @@
                             <input type="hidden" id="run_date_start" name="run_date_start">
                             <input type="hidden" id="run_date_end" name="run_date_end">
                             <input type="text" id="run_date_range" readonly
-                                   value="请选择可执行时间范围"
+                                   value="{% translate "请选择可执行时间范围" %}"
                                    style="background-color: #fff;color: #999 "
                                    class="form-control "/>
                             <span class="input-group-addon"><span class="fa fa-calendar"></span></span>
                         </div>
+                        {% include "server_time_hint.html" with hint_id="run_date_range_hint" %}
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-info" data-dismiss="modal">取消</button>
+                        <button type="button" class="btn btn-info" data-dismiss="modal">{% translate "取消" %}</button>
 
                         <input type="hidden" name="workflow_id" value="{{ workflow_detail.id }}">
-                        <input type="button" id="btnalterExecutabletime" class="btn btn-danger" value="确认提交"/>
+                        <input type="button" id="btnalterExecutabletime" class="btn btn-danger" value="{% translate "确认提交" %}"/>
                     </div>
 
                 </div>
@@ -368,10 +392,19 @@
 {% endblock content %}
 
 {% block js %}
+    <script>
+        function detailLoadError(status, jqXHR) {
+            if (jqXHR && (jqXHR.statusText === 'abort' || jqXHR.statusText === 'canceled')) return;
+            alert(status === 403
+                ? '{% translate "权限错误，您没有权限查看该数据！"|escapejs %}'
+                : '{% translate "未知错误，请联系管理员处理！"|escapejs %}');
+        }
+    </script>
     {% load static %}
     <link href="{% static 'datetimepicker/css/bootstrap-datetimepicker.css' %}" rel="stylesheet" type="text/css"/>
     <link href="{% static 'daterangepicker/css/daterangepicker.css' %}" rel="stylesheet" type="text/css"/>
     <script src="{% static 'daterangepicker/js/moment.min.js' %}"></script>
+    <script src="{% static 'dist/js/server-time.js' %}"></script>
     <script src="{% static 'datetimepicker/js/bootstrap-datetimepicker.js' %}"></script>
     <script src="{% static 'datetimepicker/js/bootstrap-datetimepicker.zh-CN.js' %}"></script>
     <script src="{% static 'daterangepicker/js/daterangepicker.js' %}"></script>
@@ -379,20 +412,32 @@
     <script src="{% static 'bootstrap-table/js/tableExport.min.js' %}"></script>
     <!--初始化时间控件 -->
     <script>
-        var date = new Date();
+        var scheduleServerTime = new ServerTime('#run_date_hint');
         $("#datetimepicker").datetimepicker({
             format: "yyyy-mm-dd hh:ii",
             autoclose: true,
             todayBtn: true,
             pickerPosition: "bottom-left",
-            language: 'zh-CN',//中文，需要引用zh-CN.js包
+            language: '{% if LANGUAGE_CODE == "en" %}en{% else %}zh-CN{% endif %}' ,//中文，需要引用zh-CN.js包
             startView: 1,//天视图
             minView: 0,//分钟
-            startDate: date,
+            startDate: scheduleServerTime.now(),
+            initialDate: scheduleServerTime.now(),
             inline: true,
             sideBySide: true,
             minuteStep: 5,
+        }).on('changeDate hide input', function () {
+            // The time can also be typed; the picker normalizes it when it closes.
+            scheduleServerTime.showLocal($("#run_date").val());
         });
+        // The picker's own "today" button uses the browser's clock.
+        $("#datetimepicker").data('datetimepicker').picker.find('tfoot th.today').on('click', function (ev) {
+            ev.stopPropagation();
+            var now = scheduleServerTime.now();
+            $("#datetimepicker").datetimepicker('update', now).datetimepicker('hide');
+            scheduleServerTime.showLocal(now);
+        });
+        var windowServerTime = new ServerTime('#run_date_range_hint');
         $("#run_date_range").daterangepicker({
             timePicker: true,
             timePicker24Hour: true,
@@ -400,24 +445,28 @@
             autoUpdateInput: false,
             opens: "left",
             drops: "down",
-            minDate: moment().startOf('minutes'),
-            startDate: moment().startOf('hour'),
-            endDate: moment().startOf('hour'),
+            minDate: moment(windowServerTime.now()),
+            startDate: moment(windowServerTime.now()).startOf('hour'),
+            endDate: moment(windowServerTime.now()).startOf('hour'),
             locale: {
-                "applyLabel": "确定",
-                "cancelLabel": "清空",
-                "daysOfWeek": ["日", "一", "二", "三", "四", "五", "六"],
-                "monthNames": ["一月", "二月", "三月", "四月", "五月", "六", "七月", "八月", "九月", "十月", "十一月", "十二月"],
+                "applyLabel": "{% translate "确定"|escapejs %}",
+                "cancelLabel": "{% translate "清空"|escapejs %}",
+                "daysOfWeek": ["{% translate "日"|escapejs %}", "{% translate "一"|escapejs %}", "{% translate "二"|escapejs %}", "{% translate "三"|escapejs %}", "{% translate "四"|escapejs %}", "{% translate "五"|escapejs %}", "{% translate "六"|escapejs %}"],
+                "monthNames": ["{% translate "一月"|escapejs %}", "{% translate "二月"|escapejs %}", "{% translate "三月"|escapejs %}", "{% translate "四月"|escapejs %}", "{% translate "五月"|escapejs %}", "{% translate "六月"|escapejs %}", "{% translate "七月"|escapejs %}", "{% translate "八月"|escapejs %}", "{% translate "九月"|escapejs %}", "{% translate "十月"|escapejs %}", "{% translate "十一月"|escapejs %}", "{% translate "十二月"|escapejs %}"],
                 "firstDay": 1
             },
         }).on('apply.daterangepicker', function (ev, picker) {
             $(this).css("color", "#333");
             $("#run_date_start").val(picker.startDate.format('YYYY-MM-DD HH:mm'));
             $("#run_date_end").val(picker.endDate.format('YYYY-MM-DD HH:mm'));
+            windowServerTime.showLocal($("#run_date_start").val(), $("#run_date_end").val());
             $(this).val(picker.startDate.format('YYYY-MM-DD HH:mm') + ' / ' + picker.endDate.format('YYYY-MM-DD HH:mm'));
         }).on('cancel.daterangepicker', function (ev, picker) {
             $(this).css("color", "#999");
-            $(this).val('请选择可执行时间范围');
+            $(this).val('{% translate "请选择可执行时间范围"|escapejs %}');
+            windowServerTime.showLocal();
+            $("#run_date_start").val('');
+            $("#run_date_end").val('');
         });
     </script>
 
@@ -435,14 +484,14 @@
         // 表格展开折叠全部行
         $("#expandAllRows").click(function () {
             $(this).trigger("blur");
-            if ($(this).text() === '展开全部') {
+            if ($(this).text() === '{% translate "展开全部"|escapejs %}') {
                 $('#tb-detail').bootstrapTable('hideColumn', 'sql');
                 $('#tb-detail').bootstrapTable('expandAllRows');
-                $(this).text('折叠全部')
-            } else if ($(this).text() === '折叠全部') {
+                $(this).text('{% translate "折叠全部"|escapejs %}')
+            } else if ($(this).text() === '{% translate "折叠全部"|escapejs %}') {
                 $('#tb-detail').bootstrapTable('showColumn', 'sql');
                 $('#tb-detail').bootstrapTable('collapseAllRows');
-                $(this).text('展开全部')
+                $(this).text('{% translate "展开全部"|escapejs %}')
             }
         });
 
@@ -475,25 +524,25 @@
 
         // 执行确认
         $("#btnExecuteOnly").click(function () {
-            if ("{{ workflow_detail.is_backup }}" === 'False' &&
+            if ("{{ workflow_detail.status }}" === "workflow_exception") {
+                var isContinue = confirm("{% translate "重新执行将整单重跑，并覆盖数据库中已保存的历史执行结果与错误信息（不可恢复）。"|escapejs %}\n{% translate "若工单因系统原因从未执行，可重新执行；若已有部分成功，建议重新提交新工单，以免丢失信息。确认重试？"|escapejs %}");
+            } else if ("{{ workflow_detail.is_backup }}" === 'False' &&
             "{{workflow_detail.is_offline_export}}" === 0) {
-                var isContinue = confirm("该工单未选择备份，将不会自动备份数据，请确认是否立即执行？");
+                var isContinue = confirm("{% translate "该工单未选择备份，将不会自动备份数据，请确认是否立即执行？"|escapejs %}");
             } else {
-                var isContinue = confirm("请确认是否立即执行？");
+                var isContinue = confirm("{% translate "请确认是否立即执行？"|escapejs %}");
             }
-            var formExecuteOnly = $("#from-execute");
             if (isContinue) {
-                formExecuteOnly.submit();
+                postWorkflowForm($("#from-execute"));
                 loading(this)
             }
         });
 
         // 执行确认手工执行
         $("#btnExecuteOnly-manual").click(function () {
-            var isContinue = confirm("请确认是否已经手工执行结束？");
-            var formExecuteOnly = $("#from-execute-manual");
+            var isContinue = confirm("{% translate "请确认是否已经手工执行结束？"|escapejs %}");
             if (isContinue) {
-                formExecuteOnly.submit();
+                postWorkflowForm($("#from-execute-manual"));
                 loading(this)
             }
         });
@@ -502,21 +551,32 @@
         $("#btnPass").click(function () {
             //获取form对象，判断输入，通过则提交
             $("#audit_remark").val($("#remark").val());
-            var formPassed = $("#from-passed");
             loading(this);
-            formPassed.submit();
+            postWorkflowForm($("#form-approval"));
         });
 
-        // 审核不通过
+        // 审核拒绝
+        $("#btnReject").click(function () {
+            $("#reject_remark").val($("#remark").val());
+            var formReject = $("#form-reject");
+            if ($("#reject_remark").val()) {
+                loading(this);
+                postWorkflowForm(formReject);
+            } else {
+                alert('{% translate "请填写拒绝原因"|escapejs %}')
+            }
+        });
+
+        // 终止流程
         $("#btnCancel").click(function () {
             //获取form对象，判断输入，通过则提交
             $("#cancel_remark").val($("#remark").val());
             var formCancel = $("#form-cancel");
             if ($("#cancel_remark").val()) {
                 loading(this);
-                formCancel.submit();
+                postWorkflowForm(formCancel);
             } else {
-                alert('请填写终止原因')
+                alert('{% translate "请填写终止原因"|escapejs %}')
             }
         });
 
@@ -526,9 +586,9 @@
             var formAddsqlcronjo = $("#from-addsqlcronjob");
             if ($("#run_date").val()) {
                 loading(this);
-                formAddsqlcronjo.submit();
+                postWorkflowForm(formAddsqlcronjo);
             } else {
-                alert('请填写定时执行时间')
+                alert('{% translate "请填写定时执行时间"|escapejs %}')
             }
         });
 
@@ -537,8 +597,84 @@
             //获取form对象，判断输入，通过则提交
             var formAlterexecutabletime = $("#from-alterexecutabletime");
             loading(this);
-            formAlterexecutabletime.submit();
+            postWorkflowForm(formAlterexecutabletime);
         });
+
+        function formatApiError(xhr) {
+            const response = xhr && xhr.responseJSON ? xhr.responseJSON : null;
+            if (!response) {
+                return "{% translate "操作失败"|escapejs %}";
+            }
+
+            const messages = [];
+            const pushMessage = function (value, label) {
+                if (Array.isArray(value)) {
+                    value.forEach(function (item) {
+                        pushMessage(item, label);
+                    });
+                    return;
+                }
+                if (value === null || value === undefined) {
+                    return;
+                }
+                if (typeof value === "string" && value.trim()) {
+                    if (label) {
+                        messages.push(label + ": " + value.trim());
+                    } else {
+                        messages.push(value.trim());
+                    }
+                    return;
+                }
+                if (typeof value === "object") {
+                    Object.keys(value).forEach(function (key) {
+                        pushMessage(value[key], key);
+                    });
+                }
+            };
+
+            pushMessage(response.detail);
+            pushMessage(response.non_field_errors, "non_field_errors");
+            Object.keys(response).forEach(function (key) {
+                if (key !== "detail" && key !== "non_field_errors") {
+                    pushMessage(response[key], key);
+                }
+            });
+
+            if (messages.length > 0) {
+                return messages.join("；");
+            }
+            return "{% translate "操作失败"|escapejs %}";
+        }
+
+        function postWorkflowForm(form) {
+            const data = Object.fromEntries(
+                form.serializeArray()
+                    .filter(function (item) { return item.name !== "workflow_id"; })
+                    .map(function (item) {
+                        if ((item.name === "run_date_start" || item.name === "run_date_end") && item.value === "") {
+                            return [item.name, null];
+                        }
+                        return [item.name, item.value];
+                    })
+            );
+            $.ajax({
+                type: form.attr("action").indexOf("execution-window") !== -1 ? "PATCH" : "POST",
+                url: form.attr("action"),
+                dataType: "json",
+                contentType: "application/json",
+                data: JSON.stringify(data),
+                success: function (data) {
+                    if (data.status === 0 && data.data.redirect_url) {
+                        window.location.href = data.data.redirect_url;
+                    } else {
+                        alert(data.msg || "{% translate "操作失败"|escapejs %}");
+                    }
+                },
+                error: function (xhr) {
+                    alert(formatApiError(xhr));
+                }
+            });
+        }
 
         // 按钮禁用
         function loading(obj) {
@@ -556,7 +692,7 @@
                 escape: true,
                 method: 'get',
                 contentType: "application/x-www-form-urlencoded",
-                url: "/sqlworkflow/detail_content/",
+                url: "/api/v1/sql-workflows/{{ audit_id }}/content/",
                 striped: true,                      //是否显示行间隔色
                 cache: true,                       //是否使用缓存，默认为true，所以一般情况下需要设置一下这个属性（*）
                 pagination: true,                   //是否显示分页（*）
@@ -608,21 +744,19 @@
                 //请求服务数据时所传参数
                 queryParams:
                     function (params) {
-                        return {
-                            workflow_id: "{{ workflow_detail.id }}",
-                        }
+                        return {}
                     },
-                locale: 'zh-CN',                    //本地化
+                locale: '{% if LANGUAGE_CODE == "en" %}en-US{% else %}zh-CN{% endif %}' ,                    //本地化
                 columns: [{
                     title: 'ID',
                     field: 'id',
                     sortable: true
                 }, {
-                    title: '完整SQL内容',
+                    title: '{% translate "完整SQL内容"|escapejs %}',
                     field: 'sql',
                     visible: false // 默认不显示
                 }, {
-                    title: 'SQL内容',
+                    title: '{% translate "SQL内容"|escapejs %}',
                     field: 'sql',
                     formatter: function (value, row, index) {
                         var sql=row.sql;
@@ -634,7 +768,7 @@
                     },
                     sortable: false
                 }, {
-                    title: '审核/执行状态',
+                    title: '{% translate "审核/执行状态"|escapejs %}',
                     field: 'errlevel',
                     formatter: function (value, row, index) {
                         if (String(value) === '0') {
@@ -647,33 +781,33 @@
                     },
                     sortable: true
                 }, {
-                    title: '审核/执行信息',
+                    title: '{% translate "审核/执行信息"|escapejs %}',
                     field: 'errormessage',
                     formatter: function (value, row, index) {
                         return value.replace(/\n/g, '<br>');
                     },
                     sortable: true
                 }, {
-                    title: '扫描/影响行数',
+                    title: '{% translate "扫描/影响行数"|escapejs %}',
                     field: 'affected_rows',
                     sortable: true
                 }, {
-                    title: '执行耗时',
+                    title: '{% translate "执行耗时"|escapejs %}',
                     field: 'execute_time',
                     sortable: true
                 }, {
-                    title: '备份耗时',
+                    title: '{% translate "备份耗时"|escapejs %}',
                     field: 'backup_time',
                     sortable: true
                 }, {
-                    title: '当前阶段',
+                    title: '{% translate "当前阶段"|escapejs %}',
                     field: 'stagestatus',
                     sortable: true
                 }, {
-                    title: '操作',
+                    title: '{% translate "操作"|escapejs %}',
                     field: 'sqlsha1',
                     formatter: function (value, row, index) {
-                        let btn_percent = "<button class=\"btn btn-info btn-xs\" sqlsha1=\"" + row.sqlsha1 + "\" onclick=\"get_osc_percent(this)" + "\">查看进度</button>\n";
+                        let btn_percent = "<button class=\"btn btn-info btn-xs\" sqlsha1=\"" + row.sqlsha1 + "\" onclick=\"get_osc_percent(this)" + "\">{% translate "查看进度"|escapejs %}</button>\n";
                         let status = $("#workflow_detail_status").text();
                         if (row.sqlsha1 && status === 'workflow_executing') {
                             return btn_percent;
@@ -692,20 +826,16 @@
                 },
                 onLoadSuccess: function () {
                 },
-                onLoadError: onLoadErrorCallback,
+                onLoadError: detailLoadError,
             });
         }
 
         // 获取操作日志
         function get_logs() {
             $.ajax({
-                type: "post",
-                url: "/workflow/log/",
+                type: "get",
+                url: "/api/v1/sql-workflows/{{ audit_id }}/logs/",
                 dataType: "json",
-                data: {
-                    workflow_id: "{{ workflow_detail.id }}",
-                    workflow_type: 2,
-                },
                 complete: function () {
                 },
                 success: function (data) {
@@ -731,28 +861,28 @@
                         showToggle: false,                   //是否显示详细视图和列表视图的切换按钮
                         cardView: false,                    //是否显示详细视图
                         detailView: false,                  //是否显示父子表
-                        locale: 'zh-CN',                    //本地化
+                        locale: '{% if LANGUAGE_CODE == "en" %}en-US{% else %}zh-CN{% endif %}' ,                    //本地化
                         data: data.rows,
                         columns: [{
-                            title: '操作',
+                            title: '{% translate "操作"|escapejs %}',
                             field: 'operation_type_desc'
                         }, {
-                            title: '操作人',
+                            title: '{% translate "操作人"|escapejs %}',
                             field: 'operator_display'
                         }, {
-                            title: '操作时间',
+                            title: '{% translate "操作时间"|escapejs %}',
                             field: 'operation_time'
                         }, {
-                            title: '操作信息',
+                            title: '{% translate "操作信息"|escapejs %}',
                             field: 'operation_info'
                         }],
                         onLoadSuccess: function () {
                         },
-                        onLoadError: onLoadErrorCallback,
+                        onLoadError: detailLoadError,
                     });
                 },
                 error: function (XMLHttpRequest, textStatus, errorThrown) {
-                    alert(errorThrown);
+                    detailLoadError(XMLHttpRequest.status, XMLHttpRequest);
                 }
             })
         }
@@ -763,7 +893,7 @@
                 escape: true,
                 method: 'post',
                 contentType: "application/x-www-form-urlencoded",
-                url: "/inception/osc_control/",
+                url: "/api/v1/sql-workflows/{{ audit_id }}/osc/",
                 striped: true,                      //是否显示行间隔色
                 cache: false,                       //是否使用缓存，默认为true，所以一般情况下需要设置一下这个属性（*）
                 pagination: false,                   //是否显示分页（*）
@@ -800,7 +930,7 @@
                     });
                     return html.join('');
                 },
-                locale: 'zh-CN',                    //本地化
+                locale: '{% if LANGUAGE_CODE == "en" %}en-US{% else %}zh-CN{% endif %}' ,                    //本地化
                 toolbar: "#osc-toolbar",               //指明自定义的toolbar
                 queryParamsType: 'limit',
                 //请求服务数据时所传参数
@@ -808,7 +938,6 @@
                     function (params) {
                         return {
                             sqlsha1: $(obj).attr("sqlsha1"),
-                            workflow_id: "{{ workflow_detail.id }}",
                             command: "get"
                         }
                     },
@@ -851,7 +980,7 @@
                     $("#osc-toolbar").show();
                     $('#osc_percent').modal('show');
                 },
-                onLoadError: onLoadErrorCallback,
+                onLoadError: detailLoadError,
             });
 
         }
@@ -876,20 +1005,19 @@
                         break;
                     case 'kill_osc':
                         command = 'kill';
-                        isContinue = confirm("请确认是否立即终止？终止后需要手动清理触发器以及相关中间表！");
+                        isContinue = confirm("{% translate "请确认是否立即终止？终止后需要手动清理触发器以及相关中间表！"|escapejs %}");
                         break;
                     default:
-                        alert('命令错误！')
+                        alert('{% translate "命令错误！"|escapejs %}')
                 }
                 if (isContinue) {
                     //发送请求
                     $.ajax({
                         type: "post",
-                        url: "/inception/osc_control/",
+                        url: "/api/v1/sql-workflows/{{ audit_id }}/osc/",
                         dataType: "json",
                         data: {
                             sqlsha1: sqlsha1,
-                            workflow_id: "{{ workflow_detail.id }}",
                             command: command
                         },
                         complete: function () {
@@ -898,14 +1026,14 @@
                             if (data.msg) {
                                 alert(data.msg);
                             } else {
-                                alert('操作成功！请稍后刷新获取最新状态');
+                                alert('{% translate "操作成功！请稍后刷新获取最新状态"|escapejs %}');
                             }
                         }
                     })
                 }
 
             } else {
-                alert("请先选择要终止进程")
+                alert("{% translate "请先选择要终止进程"|escapejs %}")
             }
 
         });
@@ -913,6 +1041,7 @@
     <!--状态控制 -->
     <script>
         var workflow_id = "{{ workflow_detail.id }}";
+        var audit_id = "{{ audit_id }}";
         var status = $("#workflow_detail_status").text();
         var key;
         var retryCnt = 1;
@@ -925,7 +1054,7 @@
         });
 
         function getWorkflowStatus(workflow_id) {
-            document.getElementById("workflow_detail_disaply").innerHTML = gettext("确认中...");
+            document.getElementById("workflow_detail_disaply").innerHTML = gettext("{% translate "确认中..."|escapejs %}");
             if (retryCnt <= 120) {
                 clearTimeout(key);
                 key = setTimeout(function () {
@@ -934,19 +1063,16 @@
                 retryCnt++;
             } else {
                 retryCnt = 1;
-                alert("该工单2分钟仍然未执行完毕，请稍后尝试手动刷新本页面");
+                alert("{% translate "该工单2分钟仍然未执行完毕，请稍后尝试手动刷新本页面"|escapejs %}");
             }
 
             if (workflow_id > 0) {
                 // console.log('get workflow status');
                 $.ajax({
-                    type: "post",
+                    type: "get",
                     async: false,
-                    url: "/getWorkflowStatus/",
+                    url: "/api/v1/sql-workflows/" + audit_id + "/status/",
                     dataType: "json",
-                    data: {
-                        workflow_id: workflow_id
-                    },
                     complete: function () {
                         if (wfStatus !== -1 && wfStatus !== "workflow_executing") {
                             window.location.reload(true);
@@ -960,7 +1086,7 @@
                     }
                 });
             } else {
-                alter("参数不正确")
+                alert("{% translate "参数不正确"|escapejs %}")
             }
         }
 
@@ -988,11 +1114,11 @@
             const $btn = $(this);
             $btn.prop('disabled', true);
             const originalText = $btn.html();
-            $btn.html('<i class="fa fa-spinner fa-spin"></i> 准备下载...');
+            $btn.html('<i class="fa fa-spinner fa-spin"></i> {% translate "准备下载..."|escapejs %}');
                 
             try {
                 const workflow_id = "{{ workflow_detail.id }}";
-                const file_name = "{{ workflow_detail.file_name }}";
+                const file_name = "{{ workflow_detail.file_name|escapejs }}";
                 const filePath = `/downloadfile/?file_name=${encodeURIComponent(file_name)}&workflow_id=${workflow_id}`;
             
                 // 轻量级类型检查
@@ -1014,9 +1140,14 @@
                         window.location.href = data.url;
                         return;
                     }
-                    throw new Error('未知的响应格式');
+                    throw new Error('{% translate "未知的响应格式"|escapejs %}');
                 }
             
+                if (!typeCheck.ok) {
+                    throw new Error(typeCheck.status === 403
+                        ? '{% translate "权限错误，您没有权限查看该数据！"|escapejs %}'
+                        : '{% translate "文件下载失败：请联系管理员。"|escapejs %}');
+                }
                 // 处理文件下载
                 const a = document.createElement('a');
                 a.href = filePath;
@@ -1026,8 +1157,8 @@
                 a.click();
             
             } catch (error) {
-                console.error('下载失败:', error);
-                alert(`下载错误: ${error.message || '服务器连接失败'}`);
+                console.error('{% translate "下载失败:"|escapejs %}', error);
+                alert(`{% translate "下载错误: "|escapejs %}${error.message || '{% translate "服务器连接失败"|escapejs %}'}`);
             } finally {
                 // 恢复按钮
                 if (!$btn.prop('disabled')) return;
@@ -1040,4 +1171,3 @@
     </script>
 
 {% endblock %}
-

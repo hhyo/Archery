@@ -15,6 +15,8 @@ class EngineBase:
 
     name = "Base"
     info = "base engine"
+    support_data_masking = False
+    read_only = False
 
     def __init__(self, instance: Instance = None):
         self.conn = None
@@ -277,6 +279,15 @@ def get_engine_map():
 
 
 engine_map = get_engine_map()
+
+
+def get_workflow_engine_map():
+    """返回可用于 SQL 上线工单的引擎。"""
+    return {
+        name: engine
+        for name, engine in engine_map.items()
+        if not getattr(engine, "read_only", False)
+    }
 
 
 def get_engine(instance=None):  # pragma: no cover

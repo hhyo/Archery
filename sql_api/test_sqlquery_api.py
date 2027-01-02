@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 from rest_framework.test import APIClient
 
@@ -154,6 +156,40 @@ def test_execute_renders_non_utf8_bytes_with_simplejson(
         "msg": "ok",
         "data": {"rows": [["/70="]], "column_list": ["blob"], "affected_rows": 1},
     }
+
+
+@pytest.mark.django_db
+def test_execute_renders_decimal_as_plain_text(
+    monkeypatch, api_client, privileged_user
+):
+    values = [
+        "0.00000000",
+        "0.00000012",
+        "-1.20",
+        "173000003740634298",
+        "12345678901234567.89",
+    ]
+    monkeypatch.setattr(
+        "sql_api.api_sqlquery.execute_sql_query",
+        lambda **kwargs: {
+            "status": 0,
+            "msg": "ok",
+            "data": {"rows": [[Decimal(value) for value in values]]},
+        },
+    )
+
+    api_client.force_authenticate(user=privileged_user)
+    payload = {
+        "instance_name": "some_ins",
+        "db_name": "db1",
+        "sql_content": "select 1",
+        "limit_num": 100,
+    }
+    response = api_client.post(CANONICAL["execute"], payload, format="json")
+
+    assert response.status_code == 200
+    # Text, not JSON numbers: a browser would round the last two values.
+    assert response.json()["data"]["rows"] == [values]
 
 
 @pytest.mark.django_db

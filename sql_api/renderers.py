@@ -53,6 +53,8 @@ class SimpleJSONRenderer(JSONRenderer):
             allow_nan=not self.strict,
             separators=separators,
             default=self.default,
+            # Emit Decimal as text: JavaScript numbers would round long values.
+            use_decimal=False,
             int_as_string_bitcount=53,
         )
         # Keep DRF's default escaping so JSON stays safe if embedded into script content.

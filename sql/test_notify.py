@@ -437,6 +437,7 @@ class TestNotify(TestCase):
             notifier.request_data["audit"],
             {
                 "audit_id": self.audit_wf.audit_id,
+                "workflow_id": self.audit_wf.workflow_id,
                 "group_name": "some_group",
                 "workflow_type": 2,
                 "create_user_display": "",

@@ -9,6 +9,7 @@
 import json
 import re
 import psycopg2
+from django.utils.translation import gettext as _
 import logging
 import traceback
 import sqlparse
@@ -27,6 +28,7 @@ logger = logging.getLogger("default")
 
 class PgSQLEngine(EngineBase):
     test_query = "SELECT 1"
+    support_data_masking = True
 
     def get_connection(self, db_name=None):
         db_name = db_name or self.db_name or "postgres"
@@ -165,13 +167,13 @@ class PgSQLEngine(EngineBase):
             result["filtered_sql"] = sql.strip()
         except IndexError:
             result["bad_query"] = True
-            result["msg"] = "没有有效的SQL语句"
+            result["msg"] = _("没有有效的SQL语句")
         if re.match(r"^select|^explain", sql, re.I) is None:
             result["bad_query"] = True
-            result["msg"] = "不支持的查询语法类型!"
+            result["msg"] = _("不支持的查询语法类型!")
         if "*" in sql:
             result["has_star"] = True
-            result["msg"] += "SQL语句中含有 * "
+            result["msg"] += _("SQL语句中含有 * ")
         return result
 
     def query(

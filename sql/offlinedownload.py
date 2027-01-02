@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 import logging
 import os
+import re
 import tempfile
 import csv
 import hashlib
@@ -17,14 +18,18 @@ import gc
 import simplejson as json
 import pandas as pd
 from django.http import JsonResponse, FileResponse
+from django.utils.translation import gettext as _
 
 
 from sql.models import SqlWorkflow, AuditEntry
 from sql.engines import EngineBase
 from sql.engines.models import ReviewSet, ReviewResult
 from sql.storage import DynamicStorage
+from sql.utils.data_masking import contains_union
+from sql.utils.sql_review import can_view
 from sql.engines import get_engine
 from common.config import SysConfig
+from common.utils.extend_json_encoder import plain_decimal
 
 logger = logging.getLogger("default")
 
@@ -42,6 +47,7 @@ SQL_COUNT_ENGINES = {
 }
 
 LINE_BASED_COMMAND_ENGINES = {"redis", "memcached"}
+MQ_EXPORT_UNSUPPORTED = frozenset({"mqtt", "rabbitmq"})
 
 
 def get_single_export_statement(raw_sql, db_type):
@@ -62,6 +68,30 @@ def get_single_export_statement(raw_sql, db_type):
     return [sql] if sql else [], sql
 
 
+def restore_unmasked_types(original_rows, masked_rows):
+    """还原未命中脱敏规则时被转成字符串的原始值。
+
+    MSSQL 的 brute_mask 会把所有单元格 str() 一遍，导致未命中的数字、NULL
+    在导出（SQL/JSON 等）里变成字符串。未命中时脱敏结果等于 str(原始值)，
+    此时恢复原始值及其类型；命中规则的值仍保留掩码字符串。
+    """
+    if len(original_rows) != len(masked_rows):
+        return masked_rows
+    restored = []
+    for original_row, masked_row in zip(original_rows, masked_rows):
+        if len(original_row) != len(masked_row):
+            restored.append(masked_row)
+            continue
+        row = []
+        for original, masked in zip(original_row, masked_row):
+            if isinstance(masked, str) and masked == str(original):
+                row.append(original)
+            else:
+                row.append(masked)
+        restored.append(tuple(row))
+    return restored
+
+
 class OffLineDownLoad(EngineBase):
     """
     离线下载类，用于执行离线下载操作。
@@ -73,6 +103,24 @@ class OffLineDownLoad(EngineBase):
         :param workflow: 工单实例
         :return: 下载结果
         """
+        instance = workflow.instance
+        raw_sql = workflow.sqlworkflowcontent.sql_content
+        if instance.db_type in MQ_EXPORT_UNSUPPORTED:
+            execute_result = ReviewSet(full_sql=raw_sql)
+            execute_result.rows = [
+                ReviewResult(
+                    stage="Execute failed",
+                    error=1,
+                    errlevel=2,
+                    stagestatus="异常终止",
+                    errormessage="MQTT/RabbitMQ 不支持离线导出",
+                    sql=raw_sql,
+                )
+            ]
+            execute_result.error = "MQTT/RabbitMQ 不支持离线导出"
+            execute_result.error_count = 1
+            return execute_result
+
         with tempfile.TemporaryDirectory() as temp_dir:
             # 获取系统配置
             config = SysConfig()
@@ -82,11 +130,10 @@ class OffLineDownLoad(EngineBase):
                 int(max_execution_time_str) if max_execution_time_str else 60
             )
             # 获取前端提交的 SQL 和其他工单信息
-            full_sql = workflow.sqlworkflowcontent.sql_content
+            full_sql = raw_sql
             full_sql = sqlparse.format(full_sql, strip_comments=True)
             full_sql = sqlparse.split(full_sql)[0]
             sql = full_sql.strip()
-            instance = workflow.instance
             execute_result = ReviewSet(full_sql=sql)
             check_engine = get_engine(instance=instance)
 
@@ -95,13 +142,66 @@ class OffLineDownLoad(EngineBase):
             try:
                 # 执行 SQL 查询
                 storage = DynamicStorage()
+                query_options = {}
+                if instance.db_type == "mongo":
+                    max_export_rows_str = config.get("max_export_rows", "10000")
+                    max_export_rows = (
+                        int(max_export_rows_str) if max_export_rows_str else 10000
+                    )
+                    query_options["limit_num"] = max_export_rows + 1
                 results = check_engine.query(
                     db_name=workflow.db_name,
                     sql=sql,
                     max_execution_time=max_execution_time * 1000,
+                    **query_options,
                 )
                 if results.error:
                     raise Exception(results.error)
+                if (
+                    instance.db_type == "mongo"
+                    and results.affected_rows > max_export_rows
+                ):
+                    raise Exception(
+                        _("导出数据行数(%(rows)s)超过阈值(%(limit)s)。")
+                        % {"rows": results.affected_rows, "limit": max_export_rows}
+                    )
+
+                # 开启数据脱敏时，对导出结果集执行与在线查询一致的脱敏。
+                # 导出会落地为可下载的文件，因此脱敏失败时必须阻断导出
+                # （fail-closed），避免生成包含明文敏感数据的文件。
+                if config.get("data_masking"):
+                    if getattr(check_engine, "support_data_masking", False) is not True:
+                        raise Exception("当前数据库引擎不支持数据脱敏，已阻止本次导出")
+                    # 各引擎只对 SELECT 开头的语句脱敏，WITH、sp_helptext 等会原样返回明文
+                    if not re.match(r"select\b", sql, re.I):
+                        raise Exception(
+                            "数据脱敏只支持 SELECT 开头的查询，不支持 WITH 等其他语句，"
+                            "已阻止本次导出"
+                        )
+                    # UNION 各分支同一位置的字段可能不同，按字段脱敏会漏掉其中的敏感数据；
+                    # MSSQL 按内容脱敏，不受影响
+                    if instance.db_type != "mssql" and contains_union(sql):
+                        raise Exception(
+                            "数据脱敏不支持包含 UNION 的查询，已阻止本次导出"
+                        )
+                    original_rows = results.rows
+                    masking_sql = sql.rstrip().rstrip(";") + ";"
+                    try:
+                        results = check_engine.query_masking(
+                            db_name=workflow.db_name,
+                            sql=masking_sql,
+                            resultset=results,
+                        )
+                    except Exception as e:
+                        raise Exception(f"数据脱敏失败，已阻止本次导出：{e}") from e
+                    if results is None:
+                        raise Exception("数据脱敏失败，已阻止本次导出：未返回结果集")
+                    if results.error:
+                        raise Exception(
+                            f"数据脱敏失败，已阻止本次导出：{results.error}"
+                        )
+                    results.rows = restore_unmasked_types(original_rows, results.rows)
+
                 if results:
                     columns = results.column_list
                     result = results.rows
@@ -171,6 +271,20 @@ class OffLineDownLoad(EngineBase):
         db_name = getattr(workflow, "selected_db_name", workflow.db_name)
         check_result = ReviewSet(full_sql=full_sql)
         check_result.syntax_type = 3
+
+        if instance.db_type in MQ_EXPORT_UNSUPPORTED:
+            result = ReviewResult(
+                stage="自动审核失败",
+                errlevel=2,
+                stagestatus="检查未通过！",
+                errormessage="MQTT/RabbitMQ 不支持离线导出",
+                affected_rows=0,
+                sql=full_sql,
+            )
+            check_result.rows = [result]
+            check_result.error_count = 1
+            return check_result
+
         check_engine = get_engine(instance=instance)
         max_export_rows_str = config.get("max_export_rows", "10000")
         max_export_rows = int(max_export_rows_str) if max_export_rows_str else 10000
@@ -189,7 +303,7 @@ class OffLineDownLoad(EngineBase):
                 stage="自动审核失败",
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage=parse_error or "没有有效的查询语句",
+                errormessage=parse_error or _("没有有效的查询语句"),
                 affected_rows=0,
                 sql=full_sql,
             )
@@ -201,7 +315,7 @@ class OffLineDownLoad(EngineBase):
                 stage="自动审核失败",
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage="检测到多个查询语句，只能提交一个导出查询。",
+                errormessage=_("检测到多个查询语句，只能提交一个导出查询。"),
                 affected_rows=0,
                 sql=full_sql,
             )
@@ -236,7 +350,7 @@ class OffLineDownLoad(EngineBase):
                 stage="自动审核失败",
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage=query_check_info.get("msg") or "不支持的查询语法类型!",
+                errormessage=query_check_info.get("msg") or _("不支持的查询语法类型!"),
                 affected_rows=0,
                 sql=sql,
             )
@@ -309,7 +423,8 @@ class OffLineDownLoad(EngineBase):
             result = ReviewResult(
                 errlevel=2,
                 stagestatus="检查未通过！",
-                errormessage=f"导出数据行数({actual_rows_check})超过阈值({max_export_rows})。",
+                errormessage=_("导出数据行数(%(rows)s)超过阈值(%(limit)s)。")
+                % {"rows": actual_rows_check, "limit": max_export_rows},
                 affected_rows=actual_rows_check,
                 sql=sql,
             )
@@ -385,7 +500,9 @@ def save_csv(file_path, result, columns):
             csv_writer.writerow(columns)
 
         for row in result:
-            csv_row = ["null" if value is None else value for value in row]
+            csv_row = [
+                "null" if value is None else plain_decimal(value) for value in row
+            ]
             csv_writer.writerow(csv_row)
 
 
@@ -429,7 +546,7 @@ def save_xml(file_path, result, columns):
                 elif isinstance(value, (datetime.date, datetime.datetime)):
                     text = value.isoformat()
                 else:
-                    text = escape(str(value))
+                    text = escape(str(plain_decimal(value)))
                 f.write(f"      <column-{col_idx}>{text}</column-{col_idx}>\n")
             f.write("    </row>\n")
         f.write("  </data>\n")
@@ -448,7 +565,11 @@ def save_xlsx(file_path, result, columns):
         def generate_rows():
             for row in result:
                 yield [
-                    str(value) if value is not None and value != "NULL" else ""
+                    (
+                        str(plain_decimal(value))
+                        if value is not None and value != "NULL"
+                        else ""
+                    )
                     for value in row
                 ]
 
@@ -484,7 +605,11 @@ def save_sql(file_path, result, columns):
                         if isinstance(value, str)
                         or isinstance(value, datetime.date)
                         or isinstance(value, datetime.datetime)
-                        else "NULL" if value is None or value == "" else str(value)
+                        else (
+                            "NULL"
+                            if value is None or value == ""
+                            else str(plain_decimal(value))
+                        )
                     )
                     for value in row
                 ]
@@ -515,18 +640,23 @@ def offline_file_download(request):
     """
     workflow_id = request.GET.get("workflow_id", " ")
     if not str(workflow_id).isdigit():
-        return JsonResponse({"error": "参数错误，workflow_id必须为数字"}, status=400)
+        return JsonResponse({"error": _("参数错误，workflow_id必须为数字")}, status=400)
 
     try:
         workflow = SqlWorkflow.objects.get(id=workflow_id)
+        # 与工单详情保持一致，能查看工单的用户才能下载导出文件
+        if not can_view(request.user, workflow_id):
+            return JsonResponse(
+                {"error": _("权限错误，您没有权限查看该数据！")}, status=403
+            )
         file_name = workflow.file_name
         if not file_name:
-            return JsonResponse({"error": "该工单未生成下载文件"}, status=404)
+            return JsonResponse({"error": _("该工单未生成下载文件")}, status=404)
     except SqlWorkflow.DoesNotExist:
-        return JsonResponse({"error": "工单不存在"}, status=404)
+        return JsonResponse({"error": _("工单不存在")}, status=404)
 
     if ".." in file_name or "/" in file_name or "\\" in file_name:
-        return JsonResponse({"error": "非法的文件名"}, status=400)
+        return JsonResponse({"error": _("非法的文件名")}, status=400)
 
     action = "离线下载"
     extra_info = f"工单id：{workflow_id}，文件：{file_name}"
@@ -537,7 +667,7 @@ def offline_file_download(request):
     try:
         if not storage.exists(file_name):
             extra_info = extra_info + f"，error:文件不存在。"
-            return JsonResponse({"error": "文件不存在"}, status=404)
+            return JsonResponse({"error": _("文件不存在")}, status=404)
         elif storage.exists(file_name):
             if storage_type in ["sftp", "local"]:
                 # SFTP/LOCAL处理 - 直接提供文件流
@@ -555,7 +685,7 @@ def offline_file_download(request):
                     extra_info = extra_info + f"，error:{str(e)}"
                     logger.error(extra_info)
                     return JsonResponse(
-                        {"error": f"文件下载失败：请联系管理员。"}, status=500
+                        {"error": _("文件下载失败：请联系管理员。")}, status=500
                     )
 
             elif storage_type in ["s3c", "azure"]:
@@ -567,13 +697,13 @@ def offline_file_download(request):
                     extra_info = extra_info + f"，error:{str(e)}"
                     logger.error(extra_info)
                     return JsonResponse(
-                        {"error": f"文件下载失败：请联系管理员。"}, status=500
+                        {"error": _("文件下载失败：请联系管理员。")}, status=500
                     )
 
     except Exception as e:
         extra_info = extra_info + f"，error:{str(e)}"
         logger.error(extra_info)
-        return JsonResponse({"error": "内部错误，请联系管理员。"}, status=500)
+        return JsonResponse({"error": _("内部错误，请联系管理员。")}, status=500)
 
     finally:
         if request.method != "HEAD":

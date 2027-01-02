@@ -103,6 +103,30 @@ class TestMssql(TestCase):
         new_engine.describe_table("some_db", "some_db")
         mock_query.assert_called_once()
 
+    @patch("sql.engines.mssql.pyodbc.connect")
+    def test_get_table_meta_data(self, connect):
+        """SQL 中的占位符数量要和传入的参数数量一致"""
+        cursor = connect.return_value.cursor.return_value
+        cursor.description = (("table_name",), ("table_rows",))
+        cursor.fetchall.return_value = [("some_tb", 3)]
+        result = MssqlEngine(instance=self.ins1).get_table_meta_data(
+            "some_db", "some_tb"
+        )
+        sql, *parameters = cursor.execute.call_args.args
+        self.assertEqual(parameters, ["some_tb"] * sql.count("?"))
+        self.assertEqual(
+            result,
+            {"column_list": ["table_name", "table_rows"], "rows": ("some_tb", 3)},
+        )
+
+    @patch.object(MssqlEngine, "query")
+    def test_get_table_meta_data_error(self, mock_query):
+        """查询失败时返回数据库的报错, 而不是 list index out of range"""
+        mock_query.return_value = ResultSet()
+        mock_query.return_value.error = "permission denied"
+        with self.assertRaisesMessage(RuntimeError, "permission denied"):
+            MssqlEngine(instance=self.ins1).get_table_meta_data("some_db", "some_tb")
+
     def testQueryCheck(self):
         new_engine = MssqlEngine(instance=self.ins1)
         # 只抽查一个函数

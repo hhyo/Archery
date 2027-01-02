@@ -4,7 +4,7 @@ import simplejson as json
 import psycopg2
 
 from decimal import Decimal
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, time, timedelta
 from functools import singledispatch
 from ipaddress import IPv4Address, IPv6Address
 from uuid import UUID
@@ -12,6 +12,11 @@ from bson.objectid import ObjectId
 from bson.timestamp import Timestamp
 from bson.decimal128 import Decimal128
 from bson.regex import Regex
+
+
+def plain_decimal(value):
+    """Decimal 转为不含科学计数法的文本，保留全部小数位；其他类型原样返回"""
+    return format(value, "f") if isinstance(value, Decimal) else value
 
 
 @singledispatch
@@ -29,6 +34,11 @@ def _(o):
     return o.strftime("%Y-%m-%d")
 
 
+@convert.register(time)
+def _(o):
+    return o.isoformat()
+
+
 @convert.register(timedelta)
 def _(o):
     return o.__str__()
@@ -36,7 +46,7 @@ def _(o):
 
 @convert.register(Decimal)
 def _(o):
-    return str(o)
+    return plain_decimal(o)
 
 
 @convert.register(memoryview)

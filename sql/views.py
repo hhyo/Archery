@@ -7,14 +7,16 @@ from django.contrib.auth.models import Group
 from django.core.exceptions import PermissionDenied
 from django.shortcuts import render, get_object_or_404
 from django.http import HttpResponseRedirect, FileResponse, Http404, JsonResponse
-from django.urls import reverse
 
 from django.conf import settings
+from django.utils.translation import gettext as _, get_language
 from common.config import SysConfig
-from sql.engines import get_engine, engine_map
+from sql.engines import get_engine, engine_map, get_workflow_engine_map
 from common.utils.permission import superuser_required
 from common.utils.convert import Convert
 from sql.utils.tasks import task_info
+from sql.audit_log import audit_action_label
+from sql.utils.workflow_log_text import localize_log_info
 from sql.offlinedownload import OffLineDownLoad
 from sql.utils.resource_group import user_groups, user_instances
 
@@ -35,7 +37,6 @@ from .models import (
 )
 from sql.utils.workflow_audit import Audit, AuditV2, AuditException
 from sql.utils.sql_review import (
-    can_execute,
     can_timingtask,
     can_cancel,
     can_view,
@@ -67,7 +68,7 @@ def login(request):
             "oidc_enabled": settings.ENABLE_OIDC,
             "dingding_enabled": settings.ENABLE_DINGDING,
             "cas_enabled": settings.ENABLE_CAS,
-            "oidc_btn_name": SysConfig().get("oidc_btn_name", "以OIDC登录"),
+            "oidc_btn_name": SysConfig().get("oidc_btn_name", _("以OIDC登录")),
         },
     )
 
@@ -88,9 +89,9 @@ def twofa(request):
             auth_type = {}
             auth_type["code"] = user_auth_type
             if user_auth_type == "totp":
-                auth_type["display"] = "Google身份验证器"
+                auth_type["display"] = _("Google身份验证器")
             elif user_auth_type == "sms":
-                auth_type["display"] = "短信验证码"
+                auth_type["display"] = _("短信验证码")
             auth_types.append(auth_type)
         if "sms" in user_auth_types:
             phone = TwoFactorAuthConfig.objects.get(
@@ -225,51 +226,51 @@ def submit_sql(request):
     context = {
         "group_list": group_list,
         "enable_backup_switch": archer_config.get("enable_backup_switch"),
-        "engines": engine_map,
+        "engines": get_workflow_engine_map(),
     }
     return render(request, "sqlsubmit.html", context)
 
 
-def detail(request, workflow_id):
-    """展示SQL工单详细页面"""
+def _sqlworkflow_detail_context(request, workflow_id):
     workflow_detail = get_object_or_404(SqlWorkflow, pk=workflow_id)
     audit_handler = AuditV2(workflow=workflow_detail)
     if not can_view(request.user, workflow_id):
         raise PermissionDenied
     review_info = audit_handler.get_review_info()
+    # The detail page uses audit_id for read-only SQL content/log endpoints even
+    # when operation buttons are disabled, such as autoreview failures.
+    audit_id = None
+    try:
+        audit_detail = Audit.detail_by_workflow_id(
+            workflow_id=workflow_id,
+            workflow_type=WorkflowType.SQL_REVIEW,
+        )
+        audit_id = audit_detail.audit_id
+        last_operation_info = localize_log_info(
+            Audit.logs(audit_id=audit_id).latest("id").operation_info
+        )
+    except Exception as e:
+        logger.debug(f"无审核日志记录，错误信息{e}")
+        last_operation_info = ""
+
     # 自动审批不通过的不需要获取下列信息
     if workflow_detail.status != "workflow_autoreviewwrong":
         # 是否可审核
         is_can_review = Audit.can_review(request.user, workflow_id, 2)
-        # 是否可执行 TODO 这几个判断方法入参都修改为workflow对象，可减少多次数据库交互
-        is_can_execute = can_execute(request.user, workflow_id)
+        # 是否可执行
+        is_can_execute = audit_handler.can_execute(request.user)
         # 是否可定时执行
         is_can_timingtask = can_timingtask(request.user, workflow_id)
         # 是否可取消
         is_can_cancel = can_cancel(request.user, workflow_id)
         # 是否可查看回滚信息
         is_can_rollback = can_rollback(request.user, workflow_id)
-
-        # 获取审核日志
-        try:
-            audit_detail = Audit.detail_by_workflow_id(
-                workflow_id=workflow_id,
-                workflow_type=WorkflowType.SQL_REVIEW,
-            )
-            audit_id = audit_detail.audit_id
-            last_operation_info = (
-                Audit.logs(audit_id=audit_id).latest("id").operation_info
-            )
-        except Exception as e:
-            logger.debug(f"无审核日志记录，错误信息{e}")
-            last_operation_info = ""
     else:
         is_can_review = False
         is_can_execute = False
         is_can_timingtask = False
         is_can_cancel = False
         is_can_rollback = False
-        last_operation_info = None
 
     # 获取定时执行任务信息
     if workflow_detail.status == "workflow_timingtask":
@@ -298,6 +299,7 @@ def detail(request, workflow_id):
 
     context = {
         "workflow_detail": workflow_detail,
+        "audit_id": audit_id,
         "current_reviewers": current_reviewers,
         "last_operation_info": last_operation_info,
         "is_can_review": is_can_review,
@@ -309,6 +311,12 @@ def detail(request, workflow_id):
         "manual": manual,
         "run_date": run_date,
     }
+    return context
+
+
+def detail(request, workflow_id):
+    """展示SQL工单详细页面"""
+    context = _sqlworkflow_detail_context(request, workflow_id)
     return render(request, "detail.html", context)
 
 
@@ -319,7 +327,7 @@ def rollback(request):
         raise PermissionDenied
     download = request.GET.get("download")
     if workflow_id == "" or workflow_id is None:
-        context = {"errMsg": "workflow_id参数为空."}
+        context = {"errMsg": _("workflow_id参数为空.")}
         return render(request, "error.html", context)
     workflow = SqlWorkflow.objects.get(id=int(workflow_id))
 
@@ -349,11 +357,13 @@ def rollback(request):
         return response
     # 异步获取，并在页面展示，如果数据量大加载会缓慢
     else:
+        workflow_audit = workflow.get_audit()
         rollback_workflow_name = (
             f"【回滚工单】原工单Id:{workflow_id} ,{workflow.workflow_name}"
         )
         context = {
             "workflow_detail": workflow,
+            "audit_id": workflow_audit.audit_id if workflow_audit else None,
             "rollback_workflow_name": rollback_workflow_name,
         }
         return render(request, "rollback.html", context)
@@ -404,8 +414,7 @@ def queryapplylist(request):
     return render(request, "queryapplylist.html", context)
 
 
-def queryapplydetail(request, apply_id):
-    """查询权限申请详情页面"""
+def _queryapplydetail_context(request, apply_id):
     workflow_detail = QueryPrivilegesApply.objects.get(apply_id=apply_id)
     # 获取当前审批和审批流程
     audit_handler = AuditV2(workflow=workflow_detail)
@@ -419,7 +428,7 @@ def queryapplydetail(request, apply_id):
             audit_id = Audit.detail_by_workflow_id(
                 workflow_id=apply_id, workflow_type=1
             ).audit_id
-            last_operation_info = (
+            last_operation_info = localize_log_info(
                 Audit.logs(audit_id=audit_id).latest("id").operation_info
             )
         except Exception as e:
@@ -446,6 +455,12 @@ def queryapplydetail(request, apply_id):
         "last_operation_info": last_operation_info,
         "is_can_review": is_can_review,
     }
+    return context
+
+
+def queryapplydetail(request, apply_id):
+    """查询权限申请详情页面"""
+    context = _queryapplydetail_context(request, apply_id)
     return render(request, "queryapplydetail.html", context)
 
 
@@ -543,8 +558,7 @@ def archive(request):
     )
 
 
-def archive_detail(request, id):
-    """归档详情页面"""
+def _archive_detail_context(request, id):
     archive_config = ArchiveConfig.objects.get(pk=id)
     # 获取当前审批和审批流程、是否可审核
     audit_handler = AuditV2(
@@ -562,7 +576,7 @@ def archive_detail(request, id):
             audit_id = Audit.detail_by_workflow_id(
                 workflow_id=id, workflow_type=3
             ).audit_id
-            last_operation_info = (
+            last_operation_info = localize_log_info(
                 Audit.logs(audit_id=audit_id).latest("id").operation_info
             )
         except Exception as e:
@@ -589,6 +603,12 @@ def archive_detail(request, id):
         "last_operation_info": last_operation_info,
         "can_review": can_review,
     }
+    return context
+
+
+def archive_detail(request, id):
+    """归档详情页面"""
+    context = _archive_detail_context(request, id)
     return render(request, "archivedetail.html", context)
 
 
@@ -619,7 +639,7 @@ def config(request):
 
     # 设置OPENAI部分配置不存在时的默认值
     if not sys_config.get("default_chat_model", ""):
-        sys_config["default_chat_model"] = "gpt-3.5-turbo"
+        sys_config["default_chat_model"] = "gpt-5.6-terra"
     if not sys_config.get("default_query_template", ""):
         sys_config["default_query_template"] = (
             "你是一个熟悉 {{db_type}} 的工程师, 我会给你一些基本信息和要求, 你会生成一个查询语句给我使用, 不要返回任何注释和序号, 仅返回查询语句：{{table_schema}} \n {{user_input}}"
@@ -661,17 +681,15 @@ def workflowsdetail(request, audit_id):
     if not audit_detail:
         raise Http404("不存在对应的工单记录")
     if audit_detail.workflow_type == WorkflowType.QUERY:
-        return HttpResponseRedirect(
-            reverse("sql:queryapplydetail", args=(audit_detail.workflow_id,))
-        )
+        context = _queryapplydetail_context(request, audit_detail.workflow_id)
+        return render(request, "queryapplydetail.html", context)
     elif audit_detail.workflow_type == WorkflowType.SQL_REVIEW:
-        return HttpResponseRedirect(
-            reverse("sql:detail", args=(audit_detail.workflow_id,))
-        )
+        context = _sqlworkflow_detail_context(request, audit_detail.workflow_id)
+        return render(request, "detail.html", context)
     elif audit_detail.workflow_type == WorkflowType.ARCHIVE:
-        return HttpResponseRedirect(
-            reverse("sql:archive_detail", args=(audit_detail.workflow_id,))
-        )
+        context = _archive_detail_context(request, audit_detail.workflow_id)
+        return render(request, "archivedetail.html", context)
+    raise Http404("不支持的工单类型")
 
 
 @permission_required("sql.menu_document", raise_exception=True)
@@ -679,8 +697,11 @@ def dbaprinciples(request):
     """SQL文档页面"""
     #  读取MD文件
     file = os.path.join(settings.BASE_DIR, "docs/docs.md")
+    english_file = os.path.join(settings.BASE_DIR, "docs/docs.en.md")
+    if get_language() == "en" and os.path.isfile(english_file):
+        file = english_file
     with open(file, "r", encoding="utf-8") as f:
-        md = f.read().replace("\n", "\\n")
+        md = f.read()
     return render(request, "dbaprinciples.html", {"md": md})
 
 
@@ -688,7 +709,9 @@ def dbaprinciples(request):
 def audit(request):
     """通用审计日志页面"""
     _action_types = AuditEntry.objects.values_list("action").distinct()
-    action_types = [i[0] for i in _action_types]
+    action_types = [
+        {"value": i[0], "display": audit_action_label(i[0])} for i in _action_types
+    ]
     return render(request, "audit.html", {"action_types": action_types})
 
 
@@ -781,7 +804,7 @@ def sqlexport_pre_check(request):
 
     if not instance_name or not db_name or not sql_content:
         result["status"] = 1
-        result["msg"] = "页面提交参数可能为空"
+        result["msg"] = _("页面提交参数可能为空")
         return JsonResponse(result)
 
     try:
@@ -790,7 +813,7 @@ def sqlexport_pre_check(request):
         )
     except Instance.DoesNotExist:
         result["status"] = 1
-        result["msg"] = "你所在组未关联该实例"
+        result["msg"] = _("你所在组未关联该实例")
         return JsonResponse(result)
 
     instance.sql_content = sql_content
@@ -801,7 +824,12 @@ def sqlexport_pre_check(request):
         "warning_count": check_result.warning_count,
         "rows": check_result.to_dict(),
     }
+    if not check_result.rows:
+        # 没拿到统计结果不等于统计为零
+        result["status"] = 1
+        result["msg"] = _("未获取到导出行数统计结果")
+        return JsonResponse(result)
     if check_result.error_count:
         result["status"] = 1
-        result["msg"] = check_result.rows[0].errormessage if check_result.rows else ""
+        result["msg"] = check_result.rows[0].errormessage
     return JsonResponse(result)
