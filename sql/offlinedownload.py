@@ -142,13 +142,29 @@ class OffLineDownLoad(EngineBase):
             try:
                 # 执行 SQL 查询
                 storage = DynamicStorage()
+                query_options = {}
+                if instance.db_type == "mongo":
+                    max_export_rows_str = config.get("max_export_rows", "10000")
+                    max_export_rows = (
+                        int(max_export_rows_str) if max_export_rows_str else 10000
+                    )
+                    query_options["limit_num"] = max_export_rows + 1
                 results = check_engine.query(
                     db_name=workflow.db_name,
                     sql=sql,
                     max_execution_time=max_execution_time * 1000,
+                    **query_options,
                 )
                 if results.error:
                     raise Exception(results.error)
+                if (
+                    instance.db_type == "mongo"
+                    and results.affected_rows > max_export_rows
+                ):
+                    raise Exception(
+                        _("导出数据行数(%(rows)s)超过阈值(%(limit)s)。")
+                        % {"rows": results.affected_rows, "limit": max_export_rows}
+                    )
 
                 # 开启数据脱敏时，对导出结果集执行与在线查询一致的脱敏。
                 # 导出会落地为可下载的文件，因此脱敏失败时必须阻断导出
