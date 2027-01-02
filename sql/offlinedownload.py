@@ -590,7 +590,7 @@ def save_sql(file_path, result, columns):
     :param result: 查询结果
     :param columns: 列名
     """
-    with open(file_path, "w") as sql_file:
+    with open(file_path, "w", encoding="utf-8") as sql_file:
         for row in result:
             table_name = "your_table_name"
             if columns:
