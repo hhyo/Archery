@@ -620,6 +620,56 @@ class OracleEngine(EngineBase):
                     return True
             return False
 
+    @staticmethod
+    def get_names(text):
+        """提取文本中的名称，双引号内的保持原样，其余转为大写"""
+        return [
+            quoted or name.upper()
+            for quoted, name in re.findall(r'"([^"]+)"|([\w$#]+)', text)
+        ]
+
+    @classmethod
+    def get_full_name(cls, name, db_name):
+        """返回[属主, 对象名]，未写属主时取当前库"""
+        return ([db_name] + cls.get_names(name))[-2:]
+
+    @classmethod
+    def is_index_dropped(cls, sql, earlier_sqls, db_name):
+        """sql 要创建的索引，是否已被工单中前面的语句删除"""
+        pattern = r'(create|create\s+unique|drop)\s+index\s+((?:"[^"]+"|[^\s;"])+)'
+        created = re.match(pattern, sql, re.I)
+        if not created:
+            return False
+        index = cls.get_full_name(created.group(2), db_name)
+        for earlier_sql in reversed(earlier_sqls):
+            earlier = re.match(pattern, earlier_sql, re.I)
+            if earlier and index == cls.get_full_name(earlier.group(2), db_name):
+                # 以最近一次操作为准，删除后又重建的索引仍然存在
+                return earlier.group(1).lower() == "drop"
+        return False
+
+    @classmethod
+    def is_column_added(cls, sql, error, earlier_sqls, db_name):
+        """update 因字段不存在而报错时，该字段是否由工单中前面的语句新增到同一张表"""
+        name = r'((?:"[^"]+"|[^\s;(),"])+)'
+        column = re.match(r'ORA-00904: (?:"[^"]+"\.)*"([^"]+)"', error)
+        updated = re.match(rf"update\s+{name}", sql, re.I)
+        if not column or not updated:
+            return False
+        table = cls.get_full_name(updated.group(1), db_name)
+        for earlier_sql in earlier_sqls:
+            added = re.match(
+                rf"alter\s+table\s+{name}\s+add\b(.+)", earlier_sql, re.I | re.S
+            )
+            if added and table == cls.get_full_name(added.group(1), db_name):
+                # 只取列定义位置的名称，不取约束和默认值中的文字
+                columns = re.findall(
+                    rf'(?:^|[(,])\s*{name}\s+["a-z]', added.group(2), re.I
+                )
+                if column.group(1) in cls.get_names(" ".join(columns)):
+                    return True
+        return False
+
     def explain_check(self, db_name=None, sql="", close_conn=False):
         # 使用explain进行支持的SQL语法审核，连接需不中断，防止数据库不断fork进程的大批量消耗
         result = {"msg": "", "rows": 0}
@@ -752,6 +802,7 @@ class OracleEngine(EngineBase):
         line = 1
         # 保存SQL中的新建对象
         object_name_list = set()
+        earlier_sqls = []
         critical_ddl_regex = config.get("critical_ddl_regex", "")
         p = re.compile(critical_ddl_regex)
         check_result.syntax_type = 2  # TODO 工单类型 0、其他 1、DDL，2、DML
@@ -767,6 +818,8 @@ class OracleEngine(EngineBase):
                 else:
                     object_name = f"""{db_name}.{object_name}"""
                 object_name_list.add(object_name)
+                # 驳回原因是否会随前面语句的执行而消失
+                resolvable = False
                 # 禁用语句
                 if re.match(r"^select|^with|^explain", sql_lower):
                     result = ReviewResult(
@@ -854,6 +907,17 @@ class OracleEngine(EngineBase):
                                 errormessage=result_set["msg"],
                                 sql=sqlitem.statement,
                             )
+                            resolvable = self.is_column_added(
+                                sql_nolower, result_set["msg"], earlier_sqls, db_name
+                            )
+                            if resolvable:
+                                # 字段尚不存在，无法估算影响行数，按全表行数计入自动审批的行数限制
+                                table = sql_nolower.split()[1]
+                                result_set = self.explain_check(
+                                    db_name=db_name, sql=f"select * from {table}"
+                                )
+                                result.affected_rows = result_set["rows"]
+                                resolvable = not result_set["msg"]
                         else:
                             # 对create table\create index\create unique index语法做对象存在性检测
                             if re.match(
@@ -893,6 +957,10 @@ class OracleEngine(EngineBase):
                                         stagestatus=f"""{object_name}对象已经存在！""",
                                         errormessage=f"""{object_name}对象已经存在！""",
                                         sql=sqlitem.statement,
+                                        affected_rows=result_set["rows"],
+                                    )
+                                    resolvable = self.is_index_dropped(
+                                        sql_nolower, earlier_sqls, db_name
                                     )
                                 else:
                                     object_name_list.add(object_name)
@@ -1089,10 +1157,17 @@ class OracleEngine(EngineBase):
                             affected_rows=0,
                             execute_time=0,
                         )
+                # 驳回的语句不带执行信息，execute_workflow 会拒绝执行，仅这类语句例外
+                if resolvable:
+                    result.stmt_type = sqlitem.stmt_type
+                    result.object_owner = sqlitem.object_owner
+                    result.object_type = sqlitem.object_type
+                    result.object_name = sqlitem.object_name
                 # 判断工单类型
                 if get_syntax_type(sql=sqlitem.statement, db_type="oracle") == "DDL":
                     check_result.syntax_type = 1
                 check_result.rows += [result]
+                earlier_sqls.append(sql_nolower)
                 line += 1
         except Exception as e:
             logger.warning(
@@ -1118,6 +1193,12 @@ class OracleEngine(EngineBase):
         """
         review_content = workflow.sqlworkflowcontent.review_content
         review_result = json.loads(review_content)
+        for row in review_result:
+            # 没有执行信息的是被驳回且不能执行的语句，此时整个工单都不执行
+            if "stmt_type" not in row:
+                raise Exception(
+                    f"第{row['id']}条语句审核未通过，工单未执行，请处理后重新提交：{row['errormessage']}"
+                )
         sqlitemList = get_exec_sqlitem_list(review_result, workflow.db_name)
 
         sql = workflow.sqlworkflowcontent.sql_content
